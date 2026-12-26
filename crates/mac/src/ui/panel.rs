@@ -29,9 +29,11 @@ define_class!(
 
         #[unsafe(method_id(hitTest:))]
         fn hit_test(&self, p: NSPoint) -> Option<Retained<NSView>> {
-            let v: Option<Retained<NSView>> = unsafe { msg_send![super(self), hitTest: p] };
             let only_buttons = self.ivars().get();
-            v.filter(|v| !std::ptr::eq(&**v, self as &NSView) && (!only_buttons || v.downcast_ref::<NSButton>().is_some()))
+            // A message that is gone is only transparent, its button must not take clicks.
+            let gone = only_buttons && self.alphaValue() < 0.01;
+            let v: Option<Retained<NSView>> = unsafe { msg_send![super(self), hitTest: p] };
+            v.filter(|v| !gone && !std::ptr::eq(&**v, self as &NSView) && (!only_buttons || v.downcast_ref::<NSButton>().is_some()))
         }
 
         #[unsafe(method(mouseDown:))]

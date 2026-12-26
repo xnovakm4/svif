@@ -4,7 +4,7 @@ use super::*;
 use crate::ui::widgets::ns;
 use objc2_uniform_type_identifiers::UTType;
 use svif_core::lang::{fill, tr};
-use svif_core::update::{Updates, Version, version};
+use svif_core::update::{Updates, Version, is_reminder_due, version};
 
 const ID: &str = "cz.svif.viewer";
 const REPOSITORY: &str = "https://github.com/xnovakm4/svif";
@@ -200,6 +200,8 @@ pub(super) struct State {
     /// Being downloaded and installed.
     working: bool,
     new: Option<Version>,
+    /// What the user has seen and when, in case it cannot be written down.
+    told: Option<(Version, u64)>,
 }
 
 fn show(v: Version) -> String {
@@ -220,6 +222,8 @@ fn ask_github() -> Result<String, String> {
     let end = run(
         "/usr/bin/curl",
         &[
+            // Settings of the user could turn off checks or add something about them.
+            "-q",
             "-fsSL",
             "--proto",
             "=https",
@@ -249,6 +253,7 @@ fn download(tag: &str, dir: &Path) -> Result<PathBuf, String> {
     run(
         "/usr/bin/curl",
         &[
+            os("-q"),
             os("-fsSL"),
             os("--proto"),
             os("=https"),
@@ -398,17 +403,29 @@ impl App {
                     }
                     on
                 };
-                if let Some(v) = new.filter(|_| on && speak && a.may_speak()) {
+                if let Some(v) = new.filter(|v| on && speak && !a.is_told(*v) && a.may_speak()) {
                     a.say(
                         &fill(tr().update_found, &[("version", &show(v))]),
                         Some(Command::Update),
                         12.0,
                     );
-                    in_background(move || {
-                        remember(&file, |u| u.offered = seconds());
+                    // Browsing replaces the message, then it is offered the next time.
+                    after(4.0, move |a| {
+                        if a.ui.hud.offers(Command::Update) && a.has_keyboard() {
+                            a.told(v);
+                        }
                     });
                 }
             });
+        });
+    }
+
+    /// The user has seen that there is this version.
+    fn told(&'static self, v: Version) {
+        let (file, now) = (self.updates_file(), seconds());
+        self.m.borrow_mut().updates.told = Some((v, now));
+        in_background(move || {
+            remember(&file, |u| u.offered = now);
         });
     }
 
@@ -421,10 +438,16 @@ impl App {
         (self.ui.hud.for_test(), self.updates_file())
     }
 
+    fn is_told(&self, v: Version) -> bool {
+        let told = self.m.borrow().updates.told;
+        told.is_some_and(|(w, t)| w == v && !is_reminder_due(t, seconds()))
+    }
+
     /// Nobody is in the middle of something. Otherwise it waits for the next time.
     fn may_speak(&self) -> bool {
         let m = self.m.borrow();
         m.visible
+            && self.has_keyboard()
             && m.is_free()
             && !m.adjusting
             && m.slide_at.is_none()
@@ -443,13 +466,13 @@ impl App {
             let r = latest();
             let have = present();
             if let Some(v) = r.as_ref().ok().and_then(|t| version(t)) {
-                let now = seconds();
-                remember(&file, |u| {
-                    u.answered(v, now);
-                    u.offered = now;
-                });
+                remember(&file, |u| u.answered(v, seconds()));
             }
             on_main(move |a| {
+                let new = r.as_ref().ok().and_then(|t| version(t)).filter(|v| *v > have);
+                if r.is_ok() {
+                    a.m.borrow_mut().updates.new = new;
+                }
                 if !a.m.borrow().visible {
                     return;
                 }
@@ -457,10 +480,11 @@ impl App {
                     Ok(t) => t,
                     Err(e) => return a.message(&e, false),
                 };
-                let new = version(&tag).filter(|v| *v > have);
-                a.m.borrow_mut().updates.new = new;
                 match (new, bundle()) {
-                    (Some(_), _) => a.offer(tag),
+                    (Some(v), _) => {
+                        a.offer(tag);
+                        a.told(v);
+                    }
                     // Installed already, only this one is still the old one.
                     (None, Some(p)) if have > running() => a.installed(p),
                     _ => a.message(

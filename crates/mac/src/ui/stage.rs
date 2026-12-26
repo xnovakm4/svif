@@ -429,6 +429,11 @@ impl Hud {
         }
     }
 
+    /// Whether the message with the button for `c` can be seen.
+    pub fn offers(&self, c: Command) -> bool {
+        self.visible.get() && !self.button.isHidden() && self.button.tag() == c.tag()
+    }
+
     pub fn hide(&self, animate: bool) {
         if !self.visible.replace(false) {
             return;

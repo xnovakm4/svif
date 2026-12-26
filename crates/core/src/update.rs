@@ -46,6 +46,11 @@ fn is_over(time: u64, length: u64, now: u64) -> bool {
     time > now || now - time >= length
 }
 
+/// Whether a version offered at `time` may be offered again.
+pub fn is_reminder_due(time: u64, now: u64) -> bool {
+    is_over(time, REMIND, now)
+}
+
 impl Updates {
     /// Whatever is not understood is as if it never happened.
     pub fn parse(s: &str) -> Updates {
@@ -104,7 +109,7 @@ impl Updates {
     /// The version to speak about without being asked.
     pub fn to_offer(&self, have: Version, now: u64) -> Option<Version> {
         self.newer(have)
-            .filter(|f| self.skipped != Some(*f) && is_over(self.offered, REMIND, now))
+            .filter(|f| self.skipped != Some(*f) && is_reminder_due(self.offered, now))
     }
 }
 

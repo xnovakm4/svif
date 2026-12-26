@@ -1746,6 +1746,18 @@ fn studio(s: &mut Vec<Step>) {
 fn updates(s: &mut Vec<Step>) {
     use crate::command::Command::*;
     const LOOK: f64 = 0.8;
+    thread_local! { static SPOT: Cell<(f64, f64)> = Cell::default(); }
+    fn on_button(a: &App) -> bool {
+        let (x, y) = SPOT.get();
+        let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
+        app.windowWithWindowNumber(a.probe().window)
+            .and_then(|w| w.contentView())
+            .and_then(|v| v.hitTest(NSPoint::new(x, y)))
+            .is_some_and(|v| {
+                v.downcast_ref::<NSButton>()
+                    .is_some_and(|b| b.tag() == Update.tag())
+            })
+    }
     s.push(Box::new(|a| {
         let _ = std::fs::remove_file(a.updates_for_test(false).1);
         // While the user is busy it waits.
@@ -1764,6 +1776,20 @@ fn updates(s: &mut Vec<Step>) {
         LOOK
     }));
     s.push(Box::new(|a| {
+        // Replaced at once, so nobody has read it.
+        check(a.updates_for_test(false).0.is_some(), "it is offered");
+        a.run(ZoomIn, 0.0);
+        check(
+            a.updates_for_test(false).0.is_none(),
+            "zooming replaces the message",
+        );
+        1.5
+    }));
+    s.push(Box::new(|a| {
+        a.updates_for_test(true);
+        LOOK
+    }));
+    s.push(Box::new(|a| {
         shoot(a, "offer");
         let Some((text, r)) = a.updates_for_test(false).0 else {
             check(false, "the new version is offered");
@@ -1777,19 +1803,8 @@ fn updates(s: &mut Vec<Step>) {
         );
         // A button follows the mouse by itself until it is released, so it is only checked
         // that the click gets there.
-        let mtm = MainThreadMarker::new().unwrap();
-        let app = NSApplication::sharedApplication(mtm);
-        let w = app.windowWithWindowNumber(a.probe().window);
-        let hit = w
-            .and_then(|w| w.contentView())
-            .and_then(|v| v.hitTest(NSPoint::new(x, h - y)));
-        check(
-            hit.is_some_and(|v| {
-                v.downcast_ref::<NSButton>()
-                    .is_some_and(|b| b.tag() == Update.tag())
-            }),
-            "a click reaches its button",
-        );
+        SPOT.set((x, h - y));
+        check(on_button(a), "a click reaches its button");
         a.run(Update, 0.0);
         LOOK
     }));
@@ -1827,6 +1842,23 @@ fn updates(s: &mut Vec<Step>) {
         check(
             a.updates_for_test(false).1.exists(),
             "and turning it on asks at once",
+        );
+        // This process remembers that it was told, so another version comes.
+        unsafe { std::env::set_var("SVIF_LATEST", "v9.9.10") };
+        let _ = std::fs::remove_file(a.updates_for_test(false).1);
+        a.updates_for_test(true);
+        LOOK
+    }));
+    s.push(Box::new(|a| {
+        check(on_button(a), "another version is offered");
+        12.5
+    }));
+    s.push(Box::new(|a| {
+        check(!on_button(a), "a message that is gone takes no clicks");
+        let text = std::fs::read_to_string(a.updates_for_test(false).1).unwrap_or_default();
+        check(
+            text.contains("found = 9.9.10") && !text.contains("offered = 0"),
+            "and counts as seen",
         );
         0.1
     }));

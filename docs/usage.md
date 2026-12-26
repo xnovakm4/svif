@@ -166,7 +166,8 @@ description. Svif reads the file when it starts, a new language also applies aft
 
 Svif goes to the network only for its own updates:
 
-- An installed Svif asks GitHub for the latest release, at most once a day and shortly after you open or return to it.
+- An installed Svif asks GitHub for the latest release once a day, shortly after you open or return to it. Without an
+  answer it tries again when you return, after ten minutes at the earliest.
   When there is a new one, a short message offers it, and again after a week. Settings → **Look for Updates
   Automatically** turns this off.
 - **Check for Updates…** asks right away.
