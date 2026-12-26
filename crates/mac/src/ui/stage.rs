@@ -534,16 +534,18 @@ impl Help {
     pub fn new(mtm: MainThreadMarker) -> Help {
         let island = Island::new(mtm, RADIUS);
         const W: f64 = 760.0;
+        // All of it has to fit into the smallest window.
+        const ROW: f64 = 26.0;
         let help = help();
         let half = help.len().div_ceil(2);
         let col = (W - 52.0 - 32.0) / 2.0;
         let title = label(mtm, &font(20.0, Weight::Semibold), &ink());
         set_text(&title, tr().controls);
-        title.setFrame(rect(24.0, 20.0, 300.0, 28.0));
+        title.setFrame(rect(24.0, 18.0, 300.0, 28.0));
         island.content.addSubview(&title);
         for (i, (k, v)) in help.iter().enumerate() {
             let x = 24.0 + (i / half) as f64 * (col + 32.0);
-            let y = 62.0 + (i % half) as f64 * 31.0;
+            let y = 58.0 + (i % half) as f64 * ROW;
             let (a, b) = (
                 label(mtm, &font(13.0, Weight::Regular), &ink()),
                 label(mtm, &font(13.0, Weight::Regular), &dim()),
@@ -551,17 +553,17 @@ impl Help {
             set_text(&a, k);
             set_text(&b, v);
             a.sizeToFit();
-            a.setFrameOrigin(NSPoint::new(x, y + 6.0));
+            a.setFrameOrigin(NSPoint::new(x, y + 4.0));
             let used = a.frame().size.width + 8.0;
             b.setAlignment(NSTextAlignment::Right);
-            b.setFrame(rect(x + used, y + 6.0, col - used, a.frame().size.height));
+            b.setFrame(rect(x + used, y + 4.0, col - used, a.frame().size.height));
             island.content.addSubview(&a);
             island.content.addSubview(&b);
             island
                 .content
-                .addSubview(&separator(mtm, rect(x + 2.0, y + 30.0, col - 4.0, 1.0)));
+                .addSubview(&separator(mtm, rect(x + 2.0, y + ROW - 1.0, col - 4.0, 1.0)));
         }
-        island.resize(W, 62.0 + half as f64 * 31.0 + 24.0);
+        island.resize(W, 58.0 + half as f64 * ROW + 16.0);
         island.set_blur(false);
         island.view.setHidden(true);
         Help {

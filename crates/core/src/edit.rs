@@ -16,6 +16,8 @@ pub struct Edit {
     pub angle: f32,
     /// Whole pixels of the turned and straightened image.
     pub crop: Option<Rect>,
+    /// The crop before straightening, and the angle it was made at.
+    pub chosen: Option<(Rect, f32)>,
     /// Size of the result in pixels.
     pub size: Option<Size>,
     pub look: Look,
@@ -117,7 +119,10 @@ impl Edit {
     pub fn rotate(&mut self, quarters: u8, image: Size) {
         for _ in 0..quarters % 4 {
             let t = self.frame(image);
-            self.crop = self.crop.map(|c| Rect::new(t.h - c.bottom(), c.x, c.h, c.w));
+            let turn = |c: Rect, h: f64| Rect::new(h - c.bottom(), c.x, c.h, c.w);
+            self.crop = self.crop.map(|c| turn(c, t.h));
+            let plain = turned(image, self.turn);
+            self.chosen = self.chosen.map(|(c, a)| (turn(c, straightened(plain, a).h), a));
             self.size = self.size.map(|s| Size::new(s.h, s.w));
             self.turn = (self.turn + 1) % 4;
         }
@@ -125,32 +130,50 @@ impl Edit {
 
     /// Turns the displayed image over, left to right or upside down.
     pub fn turn_over(&mut self, upside_down: bool, image: Size) {
-        let t = self.frame(image);
-        self.crop = self.crop.map(|c| {
+        let over = |c: Rect, t: Size| {
             if upside_down {
                 Rect::new(c.x, t.h - c.bottom(), c.w, c.h)
             } else {
                 Rect::new(t.w - c.right(), c.y, c.w, c.h)
             }
-        });
+        };
+        let t = self.frame(image);
+        self.crop = self.crop.map(|c| over(c, t));
+        let plain = turned(image, self.turn);
+        self.chosen = self
+            .chosen
+            .map(|(c, a)| (over(c, straightened(plain, a)), -a + 0.0));
         self.flip = !self.flip;
         self.turn = (4 - self.turn % 4 + if upside_down { 2 } else { 0 }) % 4;
-        self.angle = -self.angle;
+        self.angle = -self.angle + 0.0;
     }
 
-    /// The crop keeps its place, as far as it fits.
+    /// The crop keeps its place, as far as it fits. It always starts from the crop as it was
+    /// chosen, so moving the angle there and back changes nothing.
     pub fn straighten(&mut self, angle: f32, image: Size) {
-        let before = self.frame(image);
         // No negative zero, equal edits have to compare as equal.
-        self.angle = (angle.clamp(-MAX_ANGLE, MAX_ANGLE) * 10.0).round() / 10.0 + 0.0;
+        let angle = (angle.clamp(-MAX_ANGLE, MAX_ANGLE) * 10.0).round() / 10.0 + 0.0;
+        let chosen = self.chosen.or(self.crop.map(|c| (c, self.angle)));
+        self.angle = angle;
+        self.chosen = None;
+        let Some((c, before)) = chosen else { return };
+        if before == angle {
+            self.crop = Some(c);
+            return;
+        }
+        let was = straightened(turned(image, self.turn), before);
         let t = self.frame(image);
-        self.crop = self.crop.map(|c| {
-            let k = (t.w / c.w).min(t.h / c.h).min(1.0);
-            let (w, h) = ((c.w * k).floor().max(1.0), (c.h * k).floor().max(1.0));
-            let x = c.x + (c.w - w) / 2.0 + (t.w - before.w) / 2.0;
-            let y = c.y + (c.h - h) / 2.0 + (t.h - before.h) / 2.0;
-            Rect::new(x.round().clamp(0.0, t.w - w), y.round().clamp(0.0, t.h - h), w, h)
-        });
+        let k = (t.w / c.w).min(t.h / c.h).min(1.0);
+        let (w, h) = ((c.w * k).floor().max(1.0), (c.h * k).floor().max(1.0));
+        let x = c.x + (c.w - w) / 2.0 + (t.w - was.w) / 2.0;
+        let y = c.y + (c.h - h) / 2.0 + (t.h - was.h) / 2.0;
+        self.crop = Some(Rect::new(
+            x.round().clamp(0.0, t.w - w),
+            y.round().clamp(0.0, t.h - h),
+            w,
+            h,
+        ));
+        self.chosen = chosen;
     }
 
     /// Cuts `r`, given in pixels of the result so far.
@@ -162,6 +185,7 @@ impl Edit {
         let y = (p.y + r.y * ky).round().clamp(0.0, t.h - 1.0);
         let w = (r.w * kx).round().clamp(1.0, t.w - x);
         let h = (r.h * ky).round().clamp(1.0, t.h - y);
+        self.chosen = None;
         self.crop = (w < t.w || h < t.h).then_some(Rect::new(x, y, w, h));
         let resized = self.size.is_some();
         self.size = None;
@@ -615,6 +639,24 @@ mod tests {
         assert!(e.is_precious() && e.recipe(Orientation::default()).unwrap().angle == 5.0);
         let mirrored = Orientation::default().flipped();
         assert_eq!(e.recipe(mirrored).unwrap().angle, -5.0);
+        // There and back, also with turning in between.
+        for turns in 0..4 {
+            let mut e = Edit::default();
+            e.cut(Rect::new(500., 200., 5000., 3500.), I);
+            let start = e;
+            for a in (0..200).chain((0..200).rev()) {
+                e.straighten(a as f32 / 10.0, I);
+                assert!(e.suits(I));
+            }
+            assert_eq!(e, start);
+            e.straighten(12.0, I);
+            e.rotate(turns, I);
+            e.turn_over(turns == 2, I);
+            e.straighten(0.0, I);
+            e.turn_over(turns == 2, I);
+            e.rotate(4 - turns, I);
+            assert_eq!(e, start, "{turns}");
+        }
         let mut e = Edit::default();
         e.straighten(-0.01, I);
         assert!(e.is_empty() && e.angle.is_sign_positive());

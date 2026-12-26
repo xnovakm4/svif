@@ -497,7 +497,8 @@ impl App {
         }
         self.replace_shown();
         self.message(&fill(tr().saved_as, &[("name", &file_name(&to))]), false);
-        if stayed && in_list {
+        // Whoever went on changing the photo stays at it.
+        if stayed && taken && in_list {
             self.show_file(to);
         }
     }

@@ -104,6 +104,8 @@ fn render(gpu: &Gpu, s: &Source, edit: &Edit, deep: bool, alpha: bool) -> Option
     let own = CGImage::color_space(Some(&original)).filter(|s| {
         CGColorSpace::model(Some(s)) == CGColorSpaceModel::RGB && CGColorSpace::supports_output(s)
     });
+    // New colours may need more than the space of the original has, on screen they have it.
+    let own = own.filter(|s| edit.look.is_empty() || s.is_wide_gamut_rgb());
     let image = match edit.recipe(s.orientation) {
         Some(r) => develop(gpu, &original, s.size, &r)?,
         None => original,
@@ -392,6 +394,35 @@ mod tests {
         assert!(tiff(&gpu, &from, &e).unwrap().length() > 1000);
         let i = picture(&gpu, &from, &e).unwrap();
         assert_eq!(CGImage::width(Some(&i)), size.w as usize);
+        // Strong colours of an ordinary photo are the same as on screen.
+        let srgb = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB })).unwrap();
+        let red = d.join("red.png");
+        unsafe {
+            let c = CGBitmapContextCreate(
+                std::ptr::null_mut(),
+                64,
+                64,
+                8,
+                0,
+                Some(&srgb),
+                CGImageAlphaInfo::NoneSkipLast.0,
+            )
+            .unwrap();
+            CGContext::set_fill_color_space(Some(&c), Some(&srgb));
+            CGContext::set_fill_color(Some(&c), [230. / 255., 60. / 255., 40. / 255., 1.].as_ptr());
+            CGContext::fill_rect(Some(&c), area(64., 64.));
+            let i = CGBitmapContextCreateImage(Some(&c)).unwrap();
+            let u = CFURL::from_file_path(&red).unwrap();
+            let o = CGImageDestination::with_url(&u, &CFString::from_str("public.png"), 1, None).unwrap();
+            o.add_image(&i, None);
+            assert!(o.finalize());
+        }
+        let mut e = Edit::default();
+        e.look.set(svif_core::look::Control::Saturation, 60.);
+        let to = d.join("red_edit.png");
+        save(&gpu, &red, &e, &to).unwrap();
+        let h = crate::thumbs::histogram(&to).unwrap();
+        assert!(h[0][63] > 0 && h[1][12..17].iter().sum::<u32>() > 0, "{h:?}");
         // The camera held upright: the file says "turn right" itself.
         let up = d.join("up.jpg");
         sample(&up, "public.jpeg", 6);

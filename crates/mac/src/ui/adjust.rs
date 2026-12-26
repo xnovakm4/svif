@@ -20,6 +20,8 @@ use svif_core::look::{Control, Curve, Tone};
 pub const ANGLE: isize = Control::ALL.len() as isize;
 
 const WIDTH: f64 = 300.0;
+/// What the panel takes of the width.
+pub const ADJUST_PLACE: f64 = WIDTH + 2.0 * GAP;
 const ROW: f64 = 26.0;
 const VALUE: f64 = 52.0;
 const CURVE: f64 = 150.0;
@@ -110,7 +112,11 @@ impl CurveView {
 
     fn set(&self, channel: usize, c: Curve) {
         let s = self.ivars();
-        if s.channel.replace(channel) != channel || s.curve.replace(c) != c {
+        let other = s.channel.replace(channel) != channel;
+        if other {
+            s.held.set(None);
+        }
+        if (s.curve.replace(c) != c) | other {
             self.setNeedsDisplay(true);
         }
     }
@@ -398,15 +404,16 @@ impl Adjust {
         }
     }
 
-    pub fn layout(&self, s: NSSize) {
+    /// `top` is taken by something else.
+    pub fn layout(&self, s: NSSize, top: f64) {
         // The rest is reached by scrolling.
         let h = (self.height + 6.0 + FOOT)
-            .min(s.height - 2.0 * GAP)
+            .min(s.height - top - 2.0 * GAP)
             .max(FOOT + 60.0);
         self.island.resize(WIDTH, h);
         self.scroll.setFrame(rect(0.0, 6.0, WIDTH, h - FOOT - 6.0));
         self.foot.setFrameOrigin(NSPoint::new(0.0, h - FOOT));
-        let y = ((s.height - h) / 2.0).max(GAP).round();
+        let y = ((s.height - h) / 2.0).max(top + GAP).round();
         self.slide.place(
             NSPoint::new(s.width - GAP - WIDTH, y),
             NSPoint::new(s.width + 60.0, y),

@@ -11,7 +11,7 @@ use crate::gpu::{Content, Gpu, Refined, Scene};
 use crate::loader::{Event, Loader, Pic};
 use crate::menu;
 use crate::thumbs::{Job, Thumbs, load_info};
-use crate::ui::adjust::Adjust;
+use crate::ui::adjust::{ADJUST_PLACE, Adjust};
 use crate::ui::bottom::{self, Bottom};
 use crate::ui::browser::Browser;
 use crate::ui::crop::Crop;
@@ -120,6 +120,8 @@ struct Undo {
     /// Where it was among all files, for files that were opened together.
     index: usize,
     listing: u64,
+    /// Changes that were not saved.
+    edit: Edit,
 }
 
 struct Model {
@@ -255,6 +257,8 @@ pub struct App {
     awake: RefCell<Option<Retained<ProtocolObject<dyn NSObjectProtocol>>>>,
     /// Applications in the menu that is open.
     apps: RefCell<Vec<PathBuf>>,
+    /// Requests to copy the image, only the last one counts.
+    copies: Cell<u32>,
 }
 
 /// Folders next to the images.
@@ -451,6 +455,7 @@ impl App {
             playing: RefCell::new(None),
             awake: RefCell::new(None),
             apps: RefCell::new(vec![]),
+            copies: Cell::new(0),
         };
         a.apply_blur();
         a
@@ -465,6 +470,7 @@ impl App {
     /// From Finder, by dropping or from the menu. A photo is there to be seen, so thumbnails
     /// give way to the full screen.
     pub fn open(&'static self, paths: Vec<PathBuf>) {
+        self.stop_slides();
         // Nothing of it may be hidden by a filter chosen earlier.
         self.m.borrow_mut().kind = Kind::All;
         let photo = paths.first().is_some_and(|p| !p.is_dir());
@@ -935,7 +941,7 @@ impl App {
         self.ui.bottom.layout(size);
         self.ui.empty.layout(size);
         self.ui.crop.layout(size);
-        self.ui.adjust.layout(size);
+        self.place_adjust();
         self.ui.browser.layout(size);
         self.ui.help.layout(size);
         self.ui.hud.place(size, self.ui.bottom.slide.open.get());
@@ -1247,7 +1253,7 @@ impl App {
                                 self.develop_huge(s.key, picture.clone(), r);
                             }
                             // The previous version stays until this one is ready.
-                            if let Some((k, d)) = old.filter(|o| o.0 == s.key) {
+                            if let Some((k, d)) = old.filter(|o| o.0.0 == s.key.0) {
                                 picture = d.picture.clone();
                                 kept = Some((k, d));
                             }
@@ -1288,8 +1294,11 @@ impl App {
         });
         let mut m = self.m.borrow_mut();
         m.refined = new.refined.or(refined);
-        if let Some(d) = key.zip(new.developed) {
-            m.developed = Some(d);
+        if let Some((k, mut d)) = key.zip(new.developed) {
+            if !m.dragging {
+                d.trim();
+            }
+            m.developed = Some((k, d));
         }
     }
 
@@ -1302,7 +1311,7 @@ impl App {
                 {
                     let mut m = a.m.borrow_mut();
                     m.developing = false;
-                    let Some(d) = d else { return };
+                    let Some(d) = d.filter(|_| m.visible) else { return };
                     if m.shown.as_ref().is_none_or(|s| s.key != key) {
                         // Another image may be waiting for its turn.
                         drop(m);
@@ -1521,6 +1530,7 @@ impl App {
                 self.view_changed(0.0);
             }
         }
+        self.place_adjust();
         let (open, pinned, times, adjusting) = {
             let mut m = self.m.borrow_mut();
             let usable = m.visible && !m.list.is_empty() && !m.grid && m.crop.is_none();
@@ -1567,6 +1577,19 @@ impl App {
         self.ui.hud.place(size, open[Edge::Bottom.index()]);
         self.sync_cursor();
         self.arm();
+    }
+
+    /// Under the pinned thumbnails when both would not fit next to each other.
+    fn place_adjust(&self) {
+        let size = self.ui.stage.frame().size;
+        let strip = self.ui.top.slide.frame();
+        let top = if self.m.borrow().panels.is_pinned(Edge::Top) && strip.right() > size.width - ADJUST_PLACE
+        {
+            strip.bottom()
+        } else {
+            0.0
+        };
+        self.ui.adjust.layout(size, top);
     }
 
     fn fill_panel(&'static self, e: Edge) {
@@ -2146,10 +2169,15 @@ impl App {
                     let mut m = self.m.borrow_mut();
                     let index = m.all.iter().position(|f| f.path == file.original).unwrap_or(0);
                     let listing = m.listing;
-                    m.edits.remove(&file.original);
+                    // The changes come back with the file.
+                    let edit = m.edits.remove(&file.original).unwrap_or_default();
                     m.all.retain(|f| f.path != file.original);
-                    m.forget_steps(&file.original);
-                    m.trashed.push(Undo { file, index, listing });
+                    m.trashed.push(Undo {
+                        file,
+                        index,
+                        listing,
+                        edit,
+                    });
                     m.steps.push(adjust::Step::Trash);
                     m.list.remove(id);
                     m.settle_mark();
@@ -2191,6 +2219,9 @@ impl App {
     fn restored(&'static self, u: Undo) {
         let path = u.file.original;
         self.hud(tr().restored);
+        if !u.edit.is_empty() {
+            self.m.borrow_mut().edits.insert(path.clone(), u.edit);
+        }
         let (fixed, here, generation) = {
             let m = self.m.borrow();
             (m.fixed, m.folder.as_deref() == path.parent(), m.listing)
@@ -2723,6 +2754,8 @@ impl App {
     }
 
     pub fn right_down(&'static self, e: &NSEvent) {
+        // A command from the menu belongs to the photo that was clicked.
+        self.stop_slides();
         self.pointer_at(e.timestamp(), self.at(e), true);
         self.m.borrow_mut().zoomed_with_right = false;
     }
@@ -2937,6 +2970,11 @@ define_class!(
         #[unsafe(method(applicationDidResignActive:))]
         fn inactive(&self, _n: &NSNotification) {
             with(|a| a.cancel_input());
+        }
+
+        #[unsafe(method(applicationDidHide:))]
+        fn hidden(&self, _n: &NSNotification) {
+            with(|a| a.stop_slides());
         }
 
         #[unsafe(method(applicationDidChangeScreenParameters:))]

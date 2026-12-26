@@ -301,4 +301,4 @@ impl Loader {
 
 #[cfg(test)]
 #[path = "loader_tests.rs"]
-mod tests;
+pub mod tests;

@@ -232,15 +232,15 @@ impl Panels {
     pub fn mouse_left(&mut self, now: f64, p: Point, cfg: &Config) -> bool {
         self.candidate = None;
         self.last = None;
-        let to = self.map.crossed(p).filter(|e| !self.is_open(*e));
+        let to = self.map.crossed(p).filter(|e| !self.is_pinned(*e));
         if let Some(e) = to
             && cfg.shared_return > 0.0
             && !self.down
             && now >= self.guard_until
         {
-            self.hot = Some(e);
+            // The same when it is open already, a slow approach must not get less time.
             self.leaving = Some(now + cfg.shared_return - cfg.close_delay);
-            return true;
+            return self.hot.replace(e) != Some(e);
         }
         if self.hot.is_some() && self.leaving.is_none() {
             self.leaving = Some(now);
@@ -427,9 +427,10 @@ mod tests {
         assert!(!p.tick(5.0, &cfg));
         // Gone for good, it closes.
         p.mouse_left(5.1, Point::new(3500., 600.), &cfg);
-        assert!(p.tick(5.5, &cfg));
-        p.mouse_left(6.0, Point::new(3500., 600.), &cfg);
-        assert!(p.tick(7.1, &cfg));
+        assert!(!p.tick(6.0, &cfg));
+        assert!(p.tick(6.2, &cfg));
+        p.mouse_left(6.3, Point::new(3500., 600.), &cfg);
+        assert!(p.tick(7.4, &cfg));
         // Far from the panel, where the cursor only passes by, and in an ordinary window.
         assert!(!p.mouse_left(8.0, Point::new(3500., 100.), &cfg));
         p.map = EdgeMap::window(Size::new(800., 600.));

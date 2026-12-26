@@ -61,6 +61,13 @@ pub struct Developed {
     steps: Vec<Texture>,
 }
 
+impl Developed {
+    /// The slider was released, the next change may take a little longer.
+    pub fn trim(&mut self) {
+        self.steps.clear();
+    }
+}
+
 // Metal resources may be used from any thread, and the result is published only when finished.
 unsafe impl Send for Developed {}
 
@@ -77,6 +84,8 @@ pub struct Pixels {
 
 /// Side of the squares that images in memory are divided into.
 const TILE: usize = 3072;
+/// Larger pictures are sharpened in squares in the preview too.
+const DETAIL_AT_ONCE: usize = 32 << 20;
 
 impl Gpu {
     fn params(&self, r: &Recipe, whole: Size, frame: Size, scale: f64, opaque: bool) -> Params {
@@ -125,7 +134,10 @@ impl Gpu {
         let k = self.kernels();
         let (w, h) = (source.width(), source.height());
         steps.retain(|t| t.width() == w && t.height() == h);
+        // Two for the blur, and one more to clean noise into.
+        let order = |i: usize| if p.sharp != 0.0 { i } else { 0 };
         let mut step = |i: usize| {
+            let i = order(i);
             while steps.len() <= i {
                 let usage = MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite;
                 steps.push(self.texture(source.pixelFormat(), w, h, false, usage)?);
@@ -156,12 +168,12 @@ impl Gpu {
         };
         let mut now = source.clone();
         if p.noise > 0.0 {
-            let to = step(0)?;
+            let to = step(2)?;
             run(&k.clean, &[&now, &to], p)?;
             now = to;
         }
         if p.sharp != 0.0 {
-            let (a, b, c) = (step(1)?, step(2)?, step(3)?);
+            let (a, b) = (step(0)?, step(1)?);
             run(
                 &k.blur,
                 &[&now, &a],
@@ -181,8 +193,8 @@ impl Gpu {
             now = if p.sharp < 0.0 {
                 b
             } else {
-                run(&k.sharpen, &[&now, &c, &b], p)?;
-                c
+                run(&k.sharpen, &[&now, &a, &b], p)?;
+                a
             };
         }
         run(&k.finish, &[&now, out], p)
@@ -232,7 +244,25 @@ impl Gpu {
         let mut v = self.params(r, p.pixels, frame, p.pixels.w / p.stored.w, p.opaque);
         v.size = [p.pixels.w as i32, p.pixels.h as i32];
         v.limit = [frame.w as i32, frame.h as i32];
-        self.encode(cb, &plain, &out, &v, &self.tables(r)?, &mut steps)?;
+        let tables = self.tables(r)?;
+        if r.look.has_detail() && w * h > DETAIL_AT_ONCE {
+            // The steps in between would need several times the memory of the picture.
+            for t in squares(w, h) {
+                let (from, to) = (Side::Texture(&plain), Side::Texture(&out));
+                self.tile(
+                    cb,
+                    (from, p.pixels),
+                    (to, frame),
+                    t,
+                    unorm,
+                    &v,
+                    &tables,
+                    &mut steps,
+                )?;
+            }
+        } else {
+            self.encode(cb, &plain, &out, &v, &tables, &mut steps)?;
+        }
         let e = cb.blitCommandEncoder()?;
         e.generateMipmapsForTexture(&view);
         e.endEncoding();
@@ -288,6 +318,91 @@ impl Gpu {
         })
     }
 
+    /// One square of the result, `x`, `y`, `w`, `h`.
+    #[allow(clippy::too_many_arguments)]
+    fn tile(
+        &self,
+        cb: &Commands,
+        (from, whole): (Side, Size),
+        (to, frame): (Side, Size),
+        (x, y, w, h): (usize, usize, usize, usize),
+        format: MTLPixelFormat,
+        base: &Params,
+        tables: &Buffer,
+        steps: &mut Vec<Texture>,
+    ) -> Option<()> {
+        // What the filters read around each pixel.
+        let around = 6.0
+            + if base.sharp != 0.0 {
+                (3.0 * base.sigma as f64).ceil() + 2.0
+            } else {
+                0.0
+            };
+        let (cos, sin) = (base.turn[0] as f64, base.turn[1] as f64);
+        // The square turned back, with its surroundings.
+        let (hw, hh) = (w as f64 / 2.0, h as f64 / 2.0);
+        let (cx, cy) = (x as f64 + hw - frame.w / 2.0, y as f64 + hh - frame.h / 2.0);
+        let (mx, my) = (
+            cx * cos + cy * sin + whole.w / 2.0,
+            cy * cos - cx * sin + whole.h / 2.0,
+        );
+        let rx = hw * cos.abs() + hh * sin.abs() + around;
+        let ry = hw * sin.abs() + hh * cos.abs() + around;
+        let limit = |v: f64, n: f64| v.clamp(0.0, n) as usize;
+        let (x0, y0) = (
+            limit((mx - rx).floor(), whole.w),
+            limit((my - ry).floor(), whole.h),
+        );
+        let (x1, y1) = (limit((mx + rx).ceil(), whole.w), limit((my + ry).ceil(), whole.h));
+        let (sw, sh) = (x1.checked_sub(x0)?, y1.checked_sub(y0)?);
+        let usage = MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite;
+        let source = self.texture(format, sw, sh, false, usage)?;
+        let out = self.texture(format, w, h, false, usage)?;
+        let v = Params {
+            from: [x0 as f32, y0 as f32],
+            to: [x as f32, y as f32],
+            size: [sw as i32, sh as i32],
+            // Behind the border of the result its last pixels repeat.
+            limit: [
+                w.min(frame.w as usize - x) as i32,
+                h.min(frame.h as usize - y) as i32,
+            ],
+            ..*base
+        };
+        let size = |width, height| MTLSize {
+            width,
+            height,
+            depth: 1,
+        };
+        let origin = |x, y| MTLOrigin { x, y, z: 0 };
+        let e = cb.blitCommandEncoder()?;
+        unsafe {
+            match from {
+                Side::Memory { buffer, row, bpp } => e.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                    buffer, y0 * row + x0 * bpp, row, 0, size(sw, sh), &source, 0, 0, origin(0, 0),
+                ),
+                Side::Texture(t) => e.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                    t, 0, 0, origin(x0, y0), size(sw, sh), &source, 0, 0, origin(0, 0),
+                ),
+            }
+        }
+        e.endEncoding();
+        self.encode(cb, &source, &out, &v, tables, steps)?;
+        let e = cb.blitCommandEncoder()?;
+        unsafe {
+            match to {
+                Side::Memory { buffer, row, bpp } => e.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
+                    &out, 0, 0, origin(0, 0), size(w, h), buffer, y * row + x * bpp, row, 0,
+                ),
+                Side::Texture(t) => e.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                    &out, 0, 0, origin(0, 0), size(w, h), t, 0, 0, origin(x, y),
+                ),
+            }
+        }
+        e.endEncoding();
+        Some(())
+    }
+
     /// Goes through the image in squares. `scale` is the size of the image against its file.
     pub fn develop_pixels(&self, s: &Pixels, r: &Recipe, scale: f64) -> Option<Pixels> {
         let whole = Size::new(s.w as f64, s.h as f64);
@@ -303,66 +418,30 @@ impl Gpu {
         let buffer = self.buffer(row.checked_mul(h)?)?;
         let base = self.params(r, whole, frame, scale, s.opaque);
         let tables = self.tables(r)?;
-        // What the filters read around each pixel.
-        let around = 6.0
-            + if base.sharp != 0.0 {
-                (3.0 * base.sigma as f64).ceil() + 2.0
-            } else {
-                0.0
-            };
-        let (cos, sin) = (base.turn[0] as f64, base.turn[1] as f64);
         let mut steps = vec![];
-        for y in (0..h).step_by(TILE) {
-            for x in (0..w).step_by(TILE) {
-                let (tw, th) = (TILE.min(w - x), TILE.min(h - y));
-                // The square turned back, with its surroundings.
-                let (hw, hh) = (tw as f64 / 2.0, th as f64 / 2.0);
-                let (cx, cy) = (x as f64 + hw - frame.w / 2.0, y as f64 + hh - frame.h / 2.0);
-                let (mx, my) = (
-                    cx * cos + cy * sin + whole.w / 2.0,
-                    cy * cos - cx * sin + whole.h / 2.0,
-                );
-                let rx = hw * cos.abs() + hh * sin.abs() + around;
-                let ry = hw * sin.abs() + hh * cos.abs() + around;
-                let limit = |v: f64, n: usize| v.clamp(0.0, n as f64) as usize;
-                let (x0, y0) = (limit((mx - rx).floor(), s.w), limit((my - ry).floor(), s.h));
-                let (x1, y1) = (limit((mx + rx).ceil(), s.w), limit((my + ry).ceil(), s.h));
-                let (sw, sh) = (x1.checked_sub(x0)?, y1.checked_sub(y0)?);
-                let usage = MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite;
-                let source = self.texture(format, sw, sh, false, usage)?;
-                let out = self.texture(format, tw, th, false, usage)?;
-                let v = Params {
-                    from: [x0 as f32, y0 as f32],
-                    to: [x as f32, y as f32],
-                    size: [sw as i32, sh as i32],
-                    limit: [tw as i32, th as i32],
-                    ..base
-                };
-                let size = |width, height| MTLSize {
-                    width,
-                    height,
-                    depth: 1,
-                };
-                let zero = MTLOrigin { x: 0, y: 0, z: 0 };
-                self.upload(|cb| {
-                    let e = cb.blitCommandEncoder()?;
-                    unsafe {
-                        e.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
-                            &s.buffer, y0 * s.row + x0 * bpp, s.row, 0, size(sw, sh), &source, 0, 0, zero,
-                        )
-                    };
-                    e.endEncoding();
-                    self.encode(cb, &source, &out, &v, &tables, &mut steps)?;
-                    let e = cb.blitCommandEncoder()?;
-                    unsafe {
-                        e.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
-                            &out, 0, 0, zero, size(tw, th), &buffer, y * row + x * bpp, row, 0,
-                        )
-                    };
-                    e.endEncoding();
-                    Some(())
-                })?;
-            }
+        for t in squares(w, h) {
+            let from = Side::Memory {
+                buffer: &s.buffer,
+                row: s.row,
+                bpp,
+            };
+            let to = Side::Memory {
+                buffer: &buffer,
+                row,
+                bpp,
+            };
+            self.upload(|cb| {
+                self.tile(
+                    cb,
+                    (from, whole),
+                    (to, frame),
+                    t,
+                    format,
+                    &base,
+                    &tables,
+                    &mut steps,
+                )
+            })?;
         }
         Some(Pixels {
             buffer,
@@ -373,6 +452,24 @@ impl Gpu {
             opaque: s.opaque,
         })
     }
+}
+
+enum Side<'a> {
+    Memory {
+        buffer: &'a Buffer,
+        row: usize,
+        bpp: usize,
+    },
+    Texture(&'a Texture),
+}
+
+fn squares(w: usize, h: usize) -> impl Iterator<Item = (usize, usize, usize, usize)> {
+    let row = move |y| {
+        (0..w)
+            .step_by(TILE)
+            .map(move |x| (x, y, TILE.min(w - x), TILE.min(h - y)))
+    };
+    (0..h).step_by(TILE).flat_map(row)
 }
 
 #[cfg(test)]
@@ -457,12 +554,26 @@ mod tests {
     /// The preview is made at once, the copy in squares. Both must be the same.
     #[test]
     fn preview_equals_the_copy() {
+        compare(3500, 700, &recipes());
+    }
+
+    /// A picture that is large enough to be sharpened in squares in the preview.
+    #[test]
+    fn large_preview_equals_the_copy() {
+        let _alone = crate::loader::tests::ALONE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let r = recipes();
+        compare(7001, 4999, &[r[2], r[4]]);
+    }
+
+    fn compare(w: usize, h: usize, recipes: &[Recipe]) {
         let gpu = Gpu::new().unwrap();
-        let p = noisy(&gpu, 3500, 700);
+        let p = noisy(&gpu, w, h);
         let shown = picture(&gpu, &p);
-        for r in recipes() {
+        for r in recipes {
             let cb = gpu.frame().unwrap();
-            let d = gpu.develop(&cb, &shown, &r, None).unwrap();
+            let d = gpu.develop(&cb, &shown, r, None).unwrap();
             cb.commit();
             cb.waitUntilCompleted();
             assert!(cb.error().is_none());
@@ -471,7 +582,7 @@ mod tests {
             };
             // The helper returns BGRA as RGBA, so it swaps this one.
             let a = read_back(&gpu, t);
-            let c = gpu.develop_pixels(&p, &r, 1.0).unwrap();
+            let c = gpu.develop_pixels(&p, r, 1.0).unwrap();
             assert_eq!(d.picture.pixels, Size::new(c.w as f64, c.h as f64));
             let q = c.buffer.contents().as_ptr() as *const u8;
             let mut worst = 0;

@@ -54,7 +54,8 @@ fn budget_holds_with_png() {
 }
 
 /// The device reports the memory of the whole process, so the tests must take turns.
-static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// These tests measure the memory of the whole process.
+pub static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn browse(preview_above: f64, uti: &str) {
     let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());

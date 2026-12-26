@@ -34,6 +34,10 @@ impl Model {
         match self.steps.last_mut() {
             Some(Step::Edit(s)) if gesture != 0 && s.gesture == gesture && s.path == path => {
                 s.after = after;
+                // Back where the drag began.
+                if s.before == after {
+                    self.steps.pop();
+                }
             }
             _ => {
                 if self.steps.len() >= STEPS
@@ -68,7 +72,8 @@ impl Model {
     }
 
     fn is_here(&self, p: &Path) -> bool {
-        self.all.iter().any(|f| f.path == p)
+        // Most steps of other folders end here, without going through all files.
+        (self.fixed || self.folder.as_deref() == p.parent()) && self.all.iter().any(|f| f.path == p)
     }
 
     /// The last step that has to do with this folder.

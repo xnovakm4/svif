@@ -401,6 +401,20 @@ fn window(s: &mut Vec<Step>) {
             a.probe().windowed && a.probe().frame.w == 1000.0,
             "the window remembers its size",
         );
+        // The panel next to the pinned thumbnails, and the overview in the smallest window.
+        a.resize_for_test(1100.0, 760.0);
+        a.run(crate::command::Command::Adjust, 0.0);
+        0.8
+    }));
+    s.push(Box::new(move |a| {
+        shoot(a, "window-adjust");
+        a.run(crate::command::Command::Adjust, 0.0);
+        a.resize_for_test(900.0, 560.0);
+        a.run(crate::command::Command::Help, 0.0);
+        0.6
+    }));
+    s.push(Box::new(move |a| {
+        shoot(a, "window-help");
         0.0
     }));
 }
@@ -792,6 +806,22 @@ fn adjust(s: &mut Vec<Step>) {
             format!("dragging bends the curve: {:?}", c.points()),
         );
         shoot(a, "curve");
+        a.run(CurveRed, 0.0);
+        let r = a.adjust_for_test().0.curve_for_test();
+        let h = a.probe().frame.h;
+        let (x, y) = (
+            r.origin.x + r.size.width * 0.25,
+            h - r.origin.y - r.size.height * 0.25,
+        );
+        mouse(a, NSEventType::LeftMouseDown, x, y);
+        mouse(a, NSEventType::LeftMouseUp, x, y);
+        let c = a.edit_for_test().look.curves;
+        check(
+            c[1].points().len() == 3 && (c[1].points()[1].1 - 0.25).abs() < 0.03 && c[0].points().len() == 3,
+            format!("red has a curve of its own: {:?}", c[1].points()),
+        );
+        a.run(Undo, 0.0);
+        a.run(CurveAll, 0.0);
         a.run(Undo, 0.0);
         check(a.edit_for_test().is_empty(), "the curve is one step too");
         a.slider_changed(crate::ui::adjust::ANGLE, 0.35, false);
@@ -1147,6 +1177,7 @@ fn files(s: &mut Vec<Step>, dir: PathBuf) {
     }));
     s.push(Box::new(|a| {
         check(a.probe().len as f64 == T.get(), "and disappears again");
+        a.run(Command::Negative, 0.0);
         a.run(Command::Trash, 0.0);
         0.8
     }));
@@ -1166,6 +1197,9 @@ fn files(s: &mut Vec<Step>, dir: PathBuf) {
     s.push(Box::new(move |a| {
         let p = a.probe();
         check(p.len as f64 == T.get(), format!("undo brings back {}", p.name));
+        check(a.edit_for_test().look.negative, "with its changes");
+        a.run(Command::Undo, 0.0);
+        check(a.edit_for_test().is_empty(), "which can be undone");
         for f in std::fs::read_dir(&d3)
             .unwrap()
             .flatten()

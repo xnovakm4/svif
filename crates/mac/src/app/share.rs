@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::ui::widgets::more;
-use objc2::AnyThread;
+use objc2::{AnyThread, DefinedClass};
 use objc2_core_foundation::{CFMutableData, CFRetained};
 use objc2_core_graphics::CGImage;
 use objc2_uniform_type_identifiers::UTType;
@@ -20,6 +20,62 @@ impl<T> Sent<T> {
 const MARGIN: f64 = 18.0;
 /// Tag of the last item in the menu with applications.
 pub const OTHER: isize = 100_000;
+
+define_class!(
+    /// One page with one picture, for any paper chosen in the print dialog.
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "SvifPage"]
+    #[ivars = Retained<NSImage>]
+    struct Page;
+
+    impl Page {
+        #[unsafe(method(knowsPageRange:))]
+        fn pages(&self, range: *mut NSRange) -> bool {
+            unsafe { *range = NSRange::new(1, 1) };
+            true
+        }
+
+        #[unsafe(method(rectForPage:))]
+        fn page(&self, _n: isize) -> NSRect {
+            if let Some(o) = NSPrintOperation::currentOperation(self.mtm()) {
+                self.setFrameSize(o.printInfo().paperSize());
+            }
+            self.bounds()
+        }
+
+        /// The system would centre the paper in what the printer can reach.
+        #[unsafe(method(locationOfPrintRect:))]
+        fn place(&self, _r: NSRect) -> NSPoint {
+            NSPoint::ZERO
+        }
+
+        #[unsafe(method(drawRect:))]
+        fn draw(&self, _r: NSRect) {
+            let paper = self.bounds().size;
+            // The printer may need more on one side, the photo stays in the middle anyway.
+            let (mut mx, mut my) = (MARGIN, MARGIN);
+            if let Some(o) = NSPrintOperation::currentOperation(self.mtm()) {
+                let a = o.printInfo().imageablePageBounds();
+                mx = mx.max(a.origin.x).max(paper.width - a.origin.x - a.size.width);
+                my = my.max(a.origin.y).max(paper.height - a.origin.y - a.size.height);
+            }
+            let image = self.ivars().size();
+            let k = ((paper.width - 2.0 * mx) / image.width).min((paper.height - 2.0 * my) / image.height);
+            let (w, h) = (image.width * k, image.height * k);
+            self.ivars()
+                .drawInRect(ui::rect((paper.width - w) / 2.0, (paper.height - h) / 2.0, w, h));
+        }
+    }
+);
+
+impl Page {
+    fn new(mtm: MainThreadMarker, i: &CGImage, paper: NSSize) -> Retained<Self> {
+        let image = NSImage::initWithCGImage_size(NSImage::alloc(), i, NSSize::ZERO);
+        let v = Self::alloc(mtm).set_ivars(image);
+        unsafe { msg_send![super(v), initWithFrame: ui::rect(0.0, 0.0, paper.width, paper.height)] }
+    }
+}
 
 impl App {
     // ---- Slideshow ----------------------------------------------------------------------------
@@ -93,9 +149,16 @@ impl App {
         };
         self.message(tr().copying, false);
         let gpu = self.canvas.gpu.clone();
+        // Whatever is copied meanwhile, here or elsewhere, is newer and stays.
+        let count = NSPasteboard::generalPasteboard().changeCount();
+        let turn = self.copies.get() + 1;
+        self.copies.set(turn);
         in_background(move || {
             let r = crate::save::tiff(&gpu, &path, &edit).map(Sent);
             on_main(move |a| match r {
+                Ok(_)
+                    if a.copies.get() != turn || NSPasteboard::generalPasteboard().changeCount() != count => {
+                }
                 Ok(d) => a.put_image(d.take()),
                 Err(e) => a.message(&e, false),
             });
@@ -146,26 +209,12 @@ impl App {
         } else {
             NSPaperOrientation::Portrait
         });
-        // The printer may need more on one side, the photo stays in the middle anyway.
-        let (page, area) = (info.paperSize(), info.imageablePageBounds());
-        let right = page.width - area.origin.x - area.size.width;
-        let top = page.height - area.origin.y - area.size.height;
-        let (mx, my) = (
-            MARGIN.max(area.origin.x).max(right),
-            MARGIN.max(area.origin.y).max(top),
-        );
-        info.setLeftMargin(mx);
-        info.setRightMargin(mx);
-        info.setTopMargin(my);
-        info.setBottomMargin(my);
-        info.setHorizontalPagination(NSPrintingPaginationMode::Fit);
-        info.setVerticalPagination(NSPrintingPaginationMode::Fit);
-        info.setHorizontallyCentered(true);
-        info.setVerticallyCentered(true);
-        let image = NSImage::initWithCGImage_size(NSImage::alloc(), i, NSSize::ZERO);
-        let view = NSImageView::imageViewWithImage(&image, self.mtm);
-        view.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
-        view.setFrame(ui::rect(0.0, 0.0, page.width - 2.0 * mx, page.height - 2.0 * my));
+        // The view covers the whole paper and keeps the margins itself.
+        info.setLeftMargin(0.0);
+        info.setRightMargin(0.0);
+        info.setTopMargin(0.0);
+        info.setBottomMargin(0.0);
+        let view = Page::new(self.mtm, i, info.paperSize());
         #[cfg(feature = "selftest")]
         {
             // Into a file, without any question.
@@ -187,6 +236,11 @@ impl App {
             }
             return;
         }
+        // The size of the paper is usually the first thing to choose for a photo.
+        let panel = op.printPanel();
+        panel.setOptions(
+            panel.options() | NSPrintPanelOptions::ShowsPaperSize | NSPrintPanelOptions::ShowsOrientation,
+        );
         self.cancel_input();
         unsafe {
             op.runOperationModalForWindow_delegate_didRunSelector_contextInfo(
