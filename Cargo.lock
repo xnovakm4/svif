@@ -917,7 +917,7 @@ dependencies = [
 
 [[package]]
 name = "svif"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "block2",
  "dispatch2",
@@ -943,7 +943,7 @@ dependencies = [
 
 [[package]]
 name = "svif-core"
-version = "0.6.2"
+version = "0.6.3"
 
 [[package]]
 name = "syn"

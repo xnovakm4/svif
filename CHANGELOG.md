@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.3
 
 - Photos of the same size and time keep their own changes after they exchange their names.
 - A copy, print or clipboard picture is made only from the version of the photo that you saw. When another program has

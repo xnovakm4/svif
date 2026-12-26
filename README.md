@@ -45,7 +45,8 @@ even after a restart.
 - Healing brush, clone brush and red-eye removal
 - Pen, lines, arrows, shapes and text that stay movable until a copy is saved
 - Space around the photo in a chosen color
-- History of the last 500 steps of every photo, click any of them to go back to it. Unsaved changes are remembered after quitting
+- History of the last 500 steps of every photo, click any of them to go back to it. Unsaved changes are remembered after quitting,
+  also when the photo is renamed, moved to another disk or restored from a backup
 - Copies as JPEG, PNG, HEIC or TIFF, with the date, camera and place kept
 
 **Working with the rest of the Mac**
