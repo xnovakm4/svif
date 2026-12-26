@@ -92,6 +92,7 @@ commands!(
     SaveAll,
     Revert,
     Play,
+    Mute,
     PinTop,
     PinLeft,
     PinRight,
@@ -129,6 +130,7 @@ commands!(
     ShowPictures,
     ShowRaw,
     ShowDrawings,
+    ShowVideos,
     Find,
     Parent,
 );

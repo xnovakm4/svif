@@ -42,18 +42,23 @@ pub fn display_p3() -> CFRetained<CGColorSpace> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
-    Jpeg { progressive: bool },
+    Jpeg {
+        progressive: bool,
+    },
     Heif,
     Tiff,
     Png,
     Raw,
     Vector,
+    /// One picture of a video.
+    Video,
     Other,
 }
 
 enum Stored {
     Pixels(CFRetained<CGImageSource>),
     Vector(Vector),
+    Video(std::path::PathBuf),
 }
 
 pub struct Source {
@@ -76,6 +81,17 @@ impl Source {
                 size: v.size,
                 orientation: Orientation::from_exif(1),
                 content: Stored::Vector(v),
+            });
+        }
+        if svif_core::list::is_video(path) {
+            let facts = crate::media::facts(path)?;
+            return Some(Source {
+                props: dict(&[]),
+                format: Format::Video,
+                // Already upright.
+                size: facts.size,
+                orientation: Orientation::from_exif(1),
+                content: Stored::Video(path.to_path_buf()),
             });
         }
         let url = CFURL::from_file_path(path)?;
@@ -135,7 +151,12 @@ impl Source {
             // Only this step skips the slow part of a progressive file.
             Format::Jpeg { progressive: true } if hurry && ratio >= 2.0 => 8,
             // One eighth is slower than one quarter for ordinary files.
-            Format::Jpeg { .. } | Format::Heif | Format::Tiff | Format::Raw | Format::Vector => {
+            Format::Jpeg { .. }
+            | Format::Heif
+            | Format::Tiff
+            | Format::Raw
+            | Format::Vector
+            | Format::Video => {
                 if ratio >= 4.0 {
                     4
                 } else if ratio >= 2.0 {
@@ -155,6 +176,10 @@ impl Source {
             Stored::Vector(v) => {
                 let side = |v: f64| (v / reduce.max(1) as f64).round() as usize;
                 return v.draw(side(self.size.w), side(self.size.h));
+            }
+            Stored::Video(p) => {
+                let side = self.size.w.max(self.size.h) / reduce.max(1) as f64;
+                return crate::media::picture(p, side.ceil() as i32);
             }
         };
         let no = CFBoolean::new(false);
@@ -188,7 +213,7 @@ impl Source {
     pub fn full_image(&self) -> Option<CFRetained<CGImage>> {
         match &self.content {
             Stored::Pixels(s) => unsafe { s.image_at_index(0, None) },
-            Stored::Vector(_) => self.image(1),
+            Stored::Vector(_) | Stored::Video(_) => self.image(1),
         }
     }
 
@@ -204,6 +229,7 @@ impl Source {
                     (self.size.h * k).round() as usize,
                 );
             }
+            Stored::Video(p) => return crate::media::picture(p, side),
         };
         let yes = CFBoolean::new(true);
         let side = CFNumber::new_i32(side);

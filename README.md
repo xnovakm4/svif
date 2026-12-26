@@ -28,6 +28,7 @@ even after a restart.
 - Details over the photo, and a panel with a histogram, camera, exposure, lens and place
 - Slideshow
 - Videos in photos with sound: Live Photos, Google and Samsung motion photos
+- Videos among the photos: MP4, MOV, MKV, AVI, WebM, WMV and others, played with FFmpeg
 
 **Browsing folders**
 
@@ -107,10 +108,16 @@ cd svif
 scripts/bundle.sh     # creates dist/Svif.app
 ```
 
-Rust and the Command Line Tools are enough, Xcode is not needed. More in [CONTRIBUTING.md](CONTRIBUTING.md)
+Rust and the Command Line Tools are enough, Xcode is not needed. The first build downloads the source of FFmpeg from
+ffmpeg.org and builds its libraries, which takes about a minute. More in [CONTRIBUTING.md](CONTRIBUTING.md)
 and in the [description of the code](docs/architecture.md). What comes next is in [TODO.md](TODO.md).
 
 ## License
 
 [MIT](LICENSE). The application contains the licenses of the libraries it uses in
 `Contents/Resources/THIRD_PARTY_LICENSES.txt`.
+
+Svif uses libraries of the [FFmpeg](https://ffmpeg.org) project under the
+[LGPLv2.1](https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html). They are separate files in the application, their
+source is attached to every [release](https://github.com/xnovakm4/svif/releases), and you can replace them with your
+own build: [docs/ffmpeg.md](docs/ffmpeg.md).

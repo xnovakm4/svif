@@ -1,0 +1,825 @@
+//! Plays a video file. FFmpeg reads and decodes it on a thread of its own, the system shows
+//! the pictures and plays the sound in step with each other.
+
+use crate::media::{Facts, Item, Media, RATE, Stop};
+use block2::RcBlock;
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
+use objc2_av_foundation::*;
+use objc2_core_audio_types::{
+    AudioStreamBasicDescription, kAudioFormatFlagsNativeFloatPacked, kAudioFormatLinearPCM,
+};
+use objc2_core_foundation::{CFDictionary, CFMutableDictionary, CFNumber, CFRetained, CFString, CFType};
+use objc2_core_media::*;
+use objc2_core_video::*;
+use objc2_foundation::{NSNotification, NSNotificationCenter};
+use std::collections::VecDeque;
+use std::ffi::c_void;
+use std::path::PathBuf;
+use std::ptr::{self, NonNull};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+/// Decoded pictures that wait for their turn may take this much memory.
+const WAITING_BYTES: usize = 192 << 20;
+/// And at most this many, or this long a part of the video.
+const WAITING: usize = 32;
+const WAITING_TIME: f64 = 0.75;
+/// The system gets pictures only this long before they are shown. It would take any number
+/// of them, and they are large.
+const AHEAD: f64 = 0.25;
+/// And sound this long before it is heard.
+const AHEAD_SOUND: f64 = 2.0;
+/// Pieces of sound that wait. The system takes them long before they are heard.
+const WAITING_SOUND: usize = 256;
+/// The clock of the video counts in these parts of a second.
+const TICKS: i32 = 90_000;
+
+pub enum Event {
+    /// The file is open, playing begins.
+    Opened(Facts),
+    /// The first picture is on its way to the screen.
+    Shown,
+    Ended,
+    Failed(String),
+}
+
+struct Control {
+    /// Where to go, and whether exactly there.
+    seek: Option<(f64, bool)>,
+    playing: bool,
+    volume: f32,
+    muted: bool,
+    quit: bool,
+}
+
+struct Shared {
+    control: Mutex<Control>,
+    wake: Condvar,
+    /// Bits of the time in seconds that is on screen.
+    position: AtomicU64,
+    stop: Mutex<Option<Stop>>,
+}
+
+impl Shared {
+    fn control(&self) -> std::sync::MutexGuard<'_, Control> {
+        self.control.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn set_position(&self, t: f64) {
+        self.position.store(t.to_bits(), Ordering::Relaxed);
+    }
+}
+
+pub struct Player {
+    pub layer: Retained<AVSampleBufferDisplayLayer>,
+    shared: Arc<Shared>,
+    flushed: Retained<ProtocolObject<dyn NSObjectProtocol>>,
+}
+
+/// What the thread shows the video with. The system lets these be used from any one thread at
+/// a time.
+struct Out {
+    video: Retained<AVSampleBufferVideoRenderer>,
+    clock: Retained<AVSampleBufferRenderSynchronizer>,
+}
+unsafe impl Send for Out {}
+
+impl Player {
+    /// Starts to play at once. `event` is called on the thread of the video.
+    pub fn new(path: PathBuf, volume: f32, muted: bool, event: impl Fn(Event) + Send + 'static) -> Player {
+        let shared = Arc::new(Shared {
+            control: Mutex::new(Control {
+                seek: None,
+                playing: true,
+                volume,
+                muted,
+                quit: false,
+            }),
+            wake: Condvar::new(),
+            position: AtomicU64::new(0),
+            stop: Mutex::new(None),
+        });
+        let (layer, out) = unsafe {
+            let layer = AVSampleBufferDisplayLayer::new();
+            // The layer has the shape of the video, pixels that are not square are stretched.
+            if let Some(g) = AVLayerVideoGravityResize {
+                layer.setVideoGravity(g);
+            }
+            let video = layer.sampleBufferRenderer();
+            let clock = AVSampleBufferRenderSynchronizer::new();
+            clock.addRenderer(ProtocolObject::from_ref(&*video));
+            (layer, Out { video, clock })
+        };
+        // Other headphones or loudspeakers: the system threw away the sound it had, and wants
+        // it again from where the video is.
+        let s = shared.clone();
+        let again = RcBlock::new(move |_: NonNull<NSNotification>| {
+            let mut c = s.control();
+            if c.seek.is_none() {
+                c.seek = Some((f64::from_bits(s.position.load(Ordering::Relaxed)), true));
+            }
+            drop(c);
+            s.wake.notify_all();
+        });
+        let flushed = unsafe {
+            NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
+                Some(AVSampleBufferAudioRendererWasFlushedAutomaticallyNotification),
+                None,
+                None,
+                &again,
+            )
+        };
+        let s = shared.clone();
+        let run = move || run(&s, &path, out, &event);
+        std::thread::Builder::new()
+            .name("video".into())
+            .spawn(run)
+            .expect("a thread");
+        Player {
+            layer,
+            shared,
+            flushed,
+        }
+    }
+
+    /// Seconds from the start of what is on screen.
+    pub fn position(&self) -> f64 {
+        f64::from_bits(self.shared.position.load(Ordering::Relaxed))
+    }
+
+    pub fn is_playing(&self) -> bool {
+        self.shared.control().playing
+    }
+
+    pub fn set_playing(&self, on: bool) {
+        self.shared.control().playing = on;
+        self.shared.wake.notify_all();
+    }
+
+    /// `exact` shows the very picture of that time, which takes longer. Without it the nearest
+    /// one before that can be shown at once, for dragging.
+    pub fn seek(&self, t: f64, exact: bool) {
+        self.shared.control().seek = Some((t.max(0.0), exact));
+        self.shared.set_position(t.max(0.0));
+        self.shared.wake.notify_all();
+    }
+
+    pub fn set_sound(&self, volume: f32, muted: bool) {
+        let mut c = self.shared.control();
+        (c.volume, c.muted) = (volume, muted);
+        drop(c);
+        self.shared.wake.notify_all();
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        self.shared.control().quit = true;
+        // A read from a disk that does not answer ends too.
+        if let Some(s) = &*self.shared.stop.lock().unwrap_or_else(|e| e.into_inner()) {
+            s.stop();
+        }
+        self.shared.wake.notify_all();
+        unsafe {
+            let o: &AnyObject = self.flushed.as_ref();
+            NSNotificationCenter::defaultCenter().removeObserver(o);
+        }
+    }
+}
+
+fn time(t: f64) -> CMTime {
+    unsafe { CMTime::with_seconds(t.max(0.0), TICKS) }
+}
+
+/// Buffers that the system can show without copying them.
+fn pool(w: usize, h: usize, format: u32) -> Option<CFRetained<CVPixelBufferPool>> {
+    unsafe {
+        let attrs = CFMutableDictionary::<CFString, CFType>::empty();
+        attrs.set(
+            kCVPixelBufferPixelFormatTypeKey,
+            &CFNumber::new_i32(format as i32),
+        );
+        attrs.set(kCVPixelBufferWidthKey, &CFNumber::new_i32(w as i32));
+        attrs.set(kCVPixelBufferHeightKey, &CFNumber::new_i32(h as i32));
+        attrs.set(
+            kCVPixelBufferIOSurfacePropertiesKey,
+            &CFDictionary::<CFString, CFType>::empty(),
+        );
+        let mut out: *mut CVPixelBufferPool = ptr::null_mut();
+        let r = CVPixelBufferPool::create(None, None, Some(attrs.as_opaque()), NonNull::from(&mut out));
+        NonNull::new(out)
+            .filter(|_| r == 0)
+            .map(|p| CFRetained::from_raw(p))
+    }
+}
+
+/// What the numbers of the standard H.273 are called by the system. Unknown ones are guessed
+/// from the size, as players do.
+fn tag(b: &CVPixelBuffer, color: (i32, i32, i32), height: i32) {
+    let hd = height >= 720;
+    let (matrix, primaries, transfer) = unsafe {
+        let matrix = match color.0 {
+            1 => kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+            5 | 6 => kCVImageBufferYCbCrMatrix_ITU_R_601_4,
+            9 | 10 => kCVImageBufferYCbCrMatrix_ITU_R_2020,
+            _ if hd => kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+            _ => kCVImageBufferYCbCrMatrix_ITU_R_601_4,
+        };
+        let primaries = match color.1 {
+            1 => kCVImageBufferColorPrimaries_ITU_R_709_2,
+            5 => kCVImageBufferColorPrimaries_EBU_3213,
+            6 | 7 => kCVImageBufferColorPrimaries_SMPTE_C,
+            9 => kCVImageBufferColorPrimaries_ITU_R_2020,
+            12 => kCVImageBufferColorPrimaries_P3_D65,
+            _ if hd => kCVImageBufferColorPrimaries_ITU_R_709_2,
+            _ => kCVImageBufferColorPrimaries_SMPTE_C,
+        };
+        let transfer = match color.2 {
+            16 => kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ,
+            18 => kCVImageBufferTransferFunction_ITU_R_2100_HLG,
+            13 => kCVImageBufferTransferFunction_sRGB,
+            _ => kCVImageBufferTransferFunction_ITU_R_709_2,
+        };
+        (matrix, primaries, transfer)
+    };
+    let mode = CVAttachmentMode::ShouldPropagate;
+    unsafe {
+        b.set_attachment(kCVImageBufferYCbCrMatrixKey, matrix, mode);
+        b.set_attachment(kCVImageBufferColorPrimariesKey, primaries, mode);
+        b.set_attachment(kCVImageBufferTransferFunctionKey, transfer, mode);
+    }
+}
+
+fn sound_format() -> Option<CFRetained<CMFormatDescription>> {
+    let mut d = AudioStreamBasicDescription {
+        mSampleRate: RATE as f64,
+        mFormatID: kAudioFormatLinearPCM,
+        mFormatFlags: kAudioFormatFlagsNativeFloatPacked,
+        mBytesPerPacket: 8,
+        mFramesPerPacket: 1,
+        mBytesPerFrame: 8,
+        mChannelsPerFrame: 2,
+        mBitsPerChannel: 32,
+        mReserved: 0,
+    };
+    unsafe {
+        let mut out: *const CMFormatDescription = ptr::null();
+        let r = CMAudioFormatDescriptionCreate(
+            None,
+            NonNull::from(&mut d),
+            0,
+            ptr::null(),
+            0,
+            ptr::null(),
+            None,
+            NonNull::from(&mut out),
+        );
+        NonNull::new(out as *mut CMFormatDescription)
+            .filter(|_| r == 0)
+            .map(|p| CFRetained::from_raw(p))
+    }
+}
+
+fn sound(samples: &[f32], at: f64, format: &CMFormatDescription) -> Option<CFRetained<CMSampleBuffer>> {
+    let bytes = size_of_val(samples);
+    if bytes == 0 {
+        return None;
+    }
+    unsafe {
+        // The block gets memory of its own and frees it by itself.
+        let mut block: *mut CMBlockBuffer = ptr::null_mut();
+        let r = CMBlockBuffer::create_with_memory_block(
+            None,
+            ptr::null_mut(),
+            bytes,
+            None,
+            ptr::null(),
+            0,
+            bytes,
+            kCMBlockBufferAssureMemoryNowFlag,
+            NonNull::from(&mut block),
+        );
+        let block = NonNull::new(block)
+            .filter(|_| r == 0)
+            .map(|p| CFRetained::from_raw(p))?;
+        let from = NonNull::new(samples.as_ptr() as *mut c_void)?;
+        if CMBlockBuffer::replace_data_bytes(from, &block, 0, bytes) != 0 {
+            return None;
+        }
+        let mut out: *mut CMSampleBuffer = ptr::null_mut();
+        let r = CMAudioSampleBufferCreateReadyWithPacketDescriptions(
+            None,
+            &block,
+            format,
+            (samples.len() / 2) as isize,
+            CMTime::new((at * RATE as f64).round() as i64, RATE),
+            ptr::null(),
+            NonNull::from(&mut out),
+        );
+        NonNull::new(out)
+            .filter(|_| r == 0)
+            .map(|p| CFRetained::from_raw(p))
+    }
+}
+
+/// Decoded pictures and sound on their way to the system.
+struct Feed {
+    media: Media,
+    /// For pictures of this size.
+    pool: Option<(CFRetained<CVPixelBufferPool>, (i32, i32))>,
+    described: Option<CFRetained<CMFormatDescription>>,
+    sounds: Option<CFRetained<CMFormatDescription>>,
+    /// With the time each of them ends.
+    pictures: VecDeque<(CFRetained<CMSampleBuffer>, f64)>,
+    /// With the time each of them starts.
+    pieces: VecDeque<(CFRetained<CMSampleBuffer>, f64)>,
+    /// The file has no more.
+    done: bool,
+    /// When the last thing given to the system ends.
+    end: f64,
+    /// The time of the first picture since the last jump, once the system has it.
+    first: Option<f64>,
+    /// And of the first sound.
+    first_sound: Option<f64>,
+    /// Pictures and sound, each with its own count of time.
+    joins: [Join; 2],
+}
+
+/// Recordings joined into one file start their time again in the middle of it, or leave a
+/// part of it out. The player needs time that goes on.
+#[derive(Clone, Copy, Default)]
+struct Join {
+    /// Added to the times of the file.
+    shift: f64,
+    /// Where the last piece ended, in the time of the file.
+    end: Option<f64>,
+}
+
+impl Join {
+    fn time(&mut self, at: f64, length: f64) -> f64 {
+        if let Some(end) = self.end
+            && (at < end - 1.0 || at > end + 10.0)
+        {
+            self.shift += end - at;
+        }
+        self.end = Some(at + length);
+        at + self.shift
+    }
+}
+
+impl Feed {
+    fn picture(
+        &mut self,
+        at: f64,
+        length: f64,
+        width: i32,
+        height: i32,
+    ) -> Option<CFRetained<CMSampleBuffer>> {
+        let facts = &self.media.facts;
+        if self.pool.as_ref().is_none_or(|p| p.1 != (width, height)) {
+            let format = if facts.full_range {
+                kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+            } else {
+                kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            };
+            self.pool = Some((pool(width as usize, height as usize, format)?, (width, height)));
+            self.described = None;
+        }
+        let (color, length) = (facts.color, if length > 0.0 { length } else { 0.0 });
+        unsafe {
+            let mut b: *mut CVPixelBuffer = ptr::null_mut();
+            let r =
+                CVPixelBufferPool::create_pixel_buffer(None, &self.pool.as_ref()?.0, NonNull::from(&mut b));
+            let b = NonNull::new(b)
+                .filter(|_| r == 0)
+                .map(|p| CFRetained::from_raw(p))?;
+            if CVPixelBufferLockBaseAddress(&b, CVPixelBufferLockFlags(0)) != 0 {
+                return None;
+            }
+            let plane = |i: usize| {
+                (
+                    CVPixelBufferGetBaseAddressOfPlane(&b, i) as *mut u8,
+                    CVPixelBufferGetBytesPerRowOfPlane(&b, i),
+                    CVPixelBufferGetHeightOfPlane(&b, i),
+                )
+            };
+            let (y, c) = (plane(0), plane(1));
+            let fits = !y.0.is_null()
+                && !c.0.is_null()
+                && y.2 >= height as usize
+                && c.2 >= (height as usize).div_ceil(2)
+                && y.1 <= i32::MAX as usize
+                && c.1 <= i32::MAX as usize;
+            let ok = fits
+                && self.media.picture_into(
+                    [y.0, c.0],
+                    [y.1 as i32, c.1 as i32],
+                    [height as usize, (height as usize).div_ceil(2)],
+                );
+            CVPixelBufferUnlockBaseAddress(&b, CVPixelBufferLockFlags(0));
+            if !ok {
+                return None;
+            }
+            tag(&b, color, height);
+            if self.described.is_none() {
+                let mut d: *const CMFormatDescription = ptr::null();
+                let r = CMVideoFormatDescriptionCreateForImageBuffer(None, &b, NonNull::from(&mut d));
+                self.described = NonNull::new(d as *mut CMFormatDescription)
+                    .filter(|_| r == 0)
+                    .map(|p| CFRetained::from_raw(p));
+            }
+            let mut timing = CMSampleTimingInfo {
+                duration: if length > 0.0 {
+                    time(length)
+                } else {
+                    kCMTimeInvalid
+                },
+                presentationTimeStamp: time(at),
+                decodeTimeStamp: kCMTimeInvalid,
+            };
+            let mut s: *mut CMSampleBuffer = ptr::null_mut();
+            let r = CMSampleBuffer::create_ready_with_image_buffer(
+                None,
+                &b,
+                self.described.as_deref()?,
+                NonNull::from(&mut timing),
+                NonNull::from(&mut s),
+            );
+            NonNull::new(s)
+                .filter(|_| r == 0)
+                .map(|p| CFRetained::from_raw(p))
+        }
+    }
+
+    /// How many decoded pictures may wait.
+    fn room(&self) -> usize {
+        let (w, h) = self.pool.as_ref().map_or(self.media.facts.coded, |p| p.1);
+        let bytes = (w.max(1) as usize * h.max(1) as usize * 3 / 2).max(1);
+        (WAITING_BYTES / bytes).clamp(3, WAITING)
+    }
+
+    /// Gives the system what it is ready to take and decodes more. `now` is the time on
+    /// screen. False when there was nothing to do.
+    fn pump(
+        &mut self,
+        out: &Out,
+        audio: Option<&AVSampleBufferAudioRenderer>,
+        now: f64,
+    ) -> Result<bool, String> {
+        let mut worked = false;
+        // Not for ever in one go, the commands of the user wait.
+        let until = Instant::now() + Duration::from_millis(30);
+        loop {
+            unsafe {
+                while out.video.isReadyForMoreMediaData()
+                    && let Some((s, end)) = self.pictures.pop_front_if(|p| {
+                        self.first.is_none() || p.0.presentation_time_stamp().seconds() < now + AHEAD
+                    })
+                {
+                    out.video.enqueueSampleBuffer(&s);
+                    self.first.get_or_insert(s.presentation_time_stamp().seconds());
+                    self.end = self.end.max(end);
+                    worked = true;
+                }
+                if let Some(a) = audio {
+                    while a.isReadyForMoreMediaData()
+                        && let Some((s, _)) = self.pieces.pop_front_if(|p| p.1 < now + AHEAD_SOUND)
+                    {
+                        a.enqueueSampleBuffer(&s);
+                        worked = true;
+                    }
+                }
+            }
+            let ahead = match (self.pictures.front(), self.pictures.back()) {
+                (Some(a), Some(b)) => b.1 - a.1,
+                _ => 0.0,
+            };
+            let full = self.pictures.len() >= self.room()
+                || (ahead > WAITING_TIME && self.pictures.len() >= 3)
+                || self.pieces.len() >= WAITING_SOUND;
+            if self.done || full || Instant::now() > until {
+                return Ok(worked);
+            }
+            worked = true;
+            match self.media.next()? {
+                None => self.done = true,
+                Some(Item::Picture {
+                    at,
+                    length,
+                    width,
+                    height,
+                }) => {
+                    // One that cannot be shown is left out, the next one may be fine.
+                    let length = if length > 0.0 { length } else { 0.04 };
+                    let at = self.joins[0].time(at, length);
+                    if let Some(s) = self.picture(at, length, width, height) {
+                        self.pictures.push_back((s, at + length));
+                    }
+                }
+                Some(Item::Sound { at, samples }) => {
+                    let at = self.joins[1].time(at, samples.len() as f64 / 2.0 / RATE as f64);
+                    let piece = self.sounds.as_deref().and_then(|f| sound(&samples, at, f));
+                    if let Some(s) = piece.filter(|_| audio.is_some()) {
+                        self.end = self.end.max(at + samples.len() as f64 / 2.0 / RATE as f64);
+                        self.first_sound.get_or_insert(at);
+                        self.pieces.push_back((s, at));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn run(shared: &Shared, path: &std::path::Path, out: Out, event: &dyn Fn(Event)) {
+    let media = match Media::open(path, true) {
+        Ok(m) => m,
+        Err(e) => return event(Event::Failed(e)),
+    };
+    *shared.stop.lock().unwrap_or_else(|e| e.into_inner()) = Some(media.stop());
+    // The file is closed here, not by whoever lets go of the player on the main thread.
+    let forget = || drop(shared.stop.lock().unwrap_or_else(|e| e.into_inner()).take());
+    if shared.control().quit {
+        return forget();
+    }
+    let facts = media.facts.clone();
+    event(Event::Opened(facts.clone()));
+    // Without a sound the clock of the computer leads. A renderer of sound that gets nothing
+    // would hold the video back.
+    let audio = facts.sound.then(|| unsafe {
+        let a = AVSampleBufferAudioRenderer::new();
+        out.clock.addRenderer(ProtocolObject::from_ref(&*a));
+        a
+    });
+    let mut feed = Feed {
+        media,
+        pool: None,
+        described: None,
+        sounds: sound_format(),
+        pictures: VecDeque::new(),
+        pieces: VecDeque::new(),
+        done: false,
+        end: 0.0,
+        first: None,
+        first_sound: None,
+        joins: [Join::default(); 2],
+    };
+    // The clock is set when the first picture after a jump is known.
+    let mut start = Some(0.0);
+    let (mut running, mut shown, mut ended) = (false, false, false);
+    let mut sound_set = None;
+    // When the time moved the last time, to notice that it does not.
+    let mut moved = (Instant::now(), -1.0);
+    // The system takes a new time of the clock a moment later. Until then it tells the old one,
+    // which must not be believed: where the clock was set to, and when.
+    let mut set: Option<(f64, Instant)> = None;
+    let read = |set: &mut Option<(f64, Instant)>| {
+        let now = unsafe { out.clock.currentTime().seconds() };
+        match *set {
+            Some((t, when)) => {
+                let since = when.elapsed().as_secs_f64();
+                if now >= t - 0.05 && now <= t + since + 0.05 {
+                    *set = None;
+                    now
+                } else {
+                    t
+                }
+            }
+            None => now,
+        }
+    };
+    let failed = loop {
+        let (seek, playing, level) = {
+            let mut c = shared.control();
+            if c.quit {
+                break None;
+            }
+            (c.seek.take(), c.playing, (c.volume, c.muted))
+        };
+        if let Some(a) = audio.as_deref().filter(|_| sound_set != Some(level)) {
+            unsafe {
+                a.setVolume(level.0);
+                a.setMuted(level.1);
+            }
+            sound_set = Some(level);
+        }
+        if let Some((t, exact)) = seek {
+            unsafe { out.clock.setRate(0.0) };
+            running = false;
+            match feed.media.seek(t, exact) {
+                // It cannot jump and goes on from where it was, with what it has decoded.
+                Err(e) if e.is_empty() => shared.set_position(read(&mut set).max(0.0)),
+                Err(e) => break Some(e),
+                Ok(reached) => {
+                    unsafe {
+                        out.video.flush();
+                        if let Some(a) = &audio {
+                            a.flush();
+                        }
+                    }
+                    ended = false;
+                    feed.pictures.clear();
+                    feed.pieces.clear();
+                    (feed.done, feed.first, feed.first_sound, feed.end) = (false, None, None, 0.0);
+                    feed.joins = [Join::default(); 2];
+                    // With nothing there the video is over.
+                    feed.done = reached.is_none();
+                    start = Some(reached.unwrap_or(facts.duration));
+                }
+            }
+        }
+        let at = match start {
+            Some(t) => feed
+                .first_sound
+                .or(feed.first)
+                .map_or(t, |s| s.min(feed.first.unwrap_or(s))),
+            None => read(&mut set),
+        };
+        let worked = match feed.pump(&out, audio.as_deref(), at) {
+            Ok(w) => w,
+            Err(e) => break Some(e),
+        };
+        let now = if let Some(t) = start {
+            // The picture comes first, then the clock, so that the sound does not run ahead.
+            // A video whose pictures begin long after its sound starts with the sound.
+            if feed.first.is_some() || feed.done || !worked {
+                // Sound that begins before the pictures is heard too.
+                let t = match (feed.first, feed.first_sound) {
+                    (Some(p), Some(s)) => p.min(s),
+                    (p, s) => p.or(s).unwrap_or(t),
+                };
+                unsafe { out.clock.setRate_time(if playing { 1.0 } else { 0.0 }, time(t)) };
+                running = playing;
+                start = None;
+                set = Some((t, Instant::now()));
+                moved = (Instant::now(), t);
+            }
+            t
+        } else {
+            let wanted = playing && !ended;
+            if wanted != running {
+                unsafe { out.clock.setRate(if wanted { 1.0 } else { 0.0 }) };
+                running = wanted;
+                moved.0 = Instant::now();
+            }
+            read(&mut set)
+        };
+        if !shown && start.is_none() && feed.first.is_some() {
+            shown = true;
+            event(Event::Shown);
+        }
+        if now.is_finite() {
+            let last = if facts.duration > 0.0 {
+                facts.duration
+            } else {
+                f64::MAX
+            };
+            // Not over the place somebody has just asked for.
+            if shared.control().seek.is_none() {
+                shared.set_position(now.clamp(0.0, last));
+            }
+        }
+        if start.is_none() && running {
+            if now != moved.1 {
+                moved = (Instant::now(), now);
+            } else if moved.0.elapsed() > Duration::from_millis(1500) {
+                // The system waits for more sound than there is. Go on without waiting.
+                unsafe {
+                    out.clock.setDelaysRateChangeUntilHasSufficientMediaData(false);
+                    out.clock.setRate_time(1.0, time(now));
+                }
+                set = Some((now, Instant::now()));
+                moved.0 = Instant::now();
+            }
+        }
+        let over = feed.done && feed.pictures.is_empty() && feed.pieces.is_empty();
+        if over && !ended && start.is_none() && now >= feed.end - 0.02 {
+            ended = true;
+            if running {
+                unsafe { out.clock.setRate(0.0) };
+                running = false;
+            }
+            event(Event::Ended);
+        }
+        let c = shared.control();
+        if c.seek.is_none() && !c.quit {
+            // Soon again while there is something to decode, the system takes pictures one by one.
+            let wait = if worked {
+                2
+            } else if running {
+                8
+            } else {
+                40
+            };
+            drop(shared.wake.wait_timeout(c, Duration::from_millis(wait)));
+        }
+    };
+    unsafe {
+        out.clock.setRate(0.0);
+        out.video.flush();
+        if let Some(a) = &audio {
+            a.flush();
+        }
+    }
+    forget();
+    drop(feed);
+    if let Some(e) = failed.filter(|_| !shared.control().quit) {
+        event(Event::Failed(e));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    /// `SVIF_CLIPS=folder cargo test -p svif clips_run -- --ignored --nocapture`, without sound.
+    #[test]
+    #[ignore]
+    fn clips_run() {
+        let Some(dir) = std::env::var_os("SVIF_CLIPS") else {
+            return;
+        };
+        let mut files: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        files.sort();
+        let wait = |s: f64| std::thread::sleep(Duration::from_secs_f64(s));
+        for f in files {
+            let name = f.file_name().unwrap().to_string_lossy().into_owned();
+            let (tx, rx) = mpsc::channel();
+            let p = Player::new(f.clone(), 1.0, true, move |e| drop(tx.send(e)));
+            let facts = match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+                Event::Opened(f) => f,
+                Event::Failed(e) => {
+                    println!("{name}: {e}");
+                    continue;
+                }
+                _ => panic!("{name}: another event first"),
+            };
+            let since = Instant::now();
+            assert!(
+                matches!(rx.recv_timeout(Duration::from_secs(9)), Ok(Event::Shown)),
+                "{name}: not shown"
+            );
+            // Pictures that begin later than the sound.
+            let late = since.elapsed().as_secs_f64();
+            wait(0.7);
+            let a = p.position();
+            assert!(
+                a > 0.2 + late.min(3.0) * 0.5 && a < 1.2 + late,
+                "{name}: at {a} after 0.7 s"
+            );
+            p.set_playing(false);
+            wait(0.15);
+            let b = p.position();
+            wait(0.25);
+            assert_eq!(p.position(), b, "{name}: moves while it is paused");
+            // A jump while it stands, then it goes on from there.
+            let to = facts.duration * 0.6;
+            p.seek(to, true);
+            wait(0.3);
+            let c = p.position();
+            assert!((c - to).abs() < 0.1, "{name}: jumped to {c}, not {to}");
+            p.set_playing(true);
+            wait(0.4);
+            let d = p.position();
+            // A damaged file ends where its damage is.
+            let whole = !name.starts_with("corrupt") && !name.starts_with("truncated");
+            assert!((d > c + 0.2 || !whole) && d < c + 0.7, "{name}: {d} after {c}");
+            // To the end.
+            let left = facts.duration - d;
+            let ended = loop {
+                match rx.recv_timeout(Duration::from_secs_f64(left + 3.0)) {
+                    Ok(Event::Ended) => break true,
+                    Ok(Event::Failed(e)) => panic!("{name}: {e}"),
+                    Ok(_) => {}
+                    Err(_) => break false,
+                }
+            };
+            let e = p.position();
+            assert!(ended, "{name}: no end, at {e} of {}", facts.duration);
+            assert!(
+                !whole || (e - facts.duration).abs() < 0.35,
+                "{name}: ended at {e} of {}",
+                facts.duration
+            );
+            // And once more from the start.
+            p.seek(0.0, true);
+            wait(0.5);
+            let g = p.position();
+            // The one whose pictures begin late goes back to its first picture.
+            assert!(
+                g > 0.15 && (g < 0.9 || name.starts_with("late")),
+                "{name}: {g} after the second start"
+            );
+            println!(
+                "{name}: {a:.2} {b:.2} | {c:.2} {d:.2} | end {e:.2} of {:.2} | {g:.2}",
+                facts.duration
+            );
+        }
+    }
+}

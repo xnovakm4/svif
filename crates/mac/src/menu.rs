@@ -158,18 +158,19 @@ pub fn use_language() {
 }
 
 pub const SORTS: [Command; 4] = [SortName, SortDate, SortSize, SortType];
-pub const KINDS: [Command; 4] = [ShowAll, ShowPictures, ShowRaw, ShowDrawings];
+pub const KINDS: [Command; 5] = [ShowAll, ShowPictures, ShowRaw, ShowDrawings, ShowVideos];
 
 /// Names for the menu and for the bar over the thumbnails.
 pub fn sort_names() -> [&'static str; 4] {
     [tr().sort_name, tr().sort_date, tr().sort_size, tr().sort_type]
 }
-pub fn kind_names() -> [&'static str; 4] {
+pub fn kind_names() -> [&'static str; 5] {
     [
         tr().show_all,
         tr().show_pictures,
         tr().show_raw,
         tr().show_drawings,
+        tr().show_videos,
     ]
 }
 
@@ -210,7 +211,8 @@ fn changes(m: &NSMenu) {
 pub fn main_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
     let bar = NSMenu::new(mtm);
     let app = sub(&bar, mtm, "Svif");
-    system(&app, tr().about, sel!(orderFrontStandardAboutPanel:), "", CMD);
+    system(&app, tr().about, sel!(svifAbout:), "", CMD);
+    system(&app, tr().licenses, sel!(svifLicenses:), "", CMD);
     rule(&app, mtm);
     settings(&app, mtm);
     plain(&app, &more(tr().install), Install);

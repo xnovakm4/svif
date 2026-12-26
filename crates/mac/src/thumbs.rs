@@ -187,6 +187,7 @@ fn look_inside(dir: &Path) -> Option<(Vec<PathBuf>, (usize, usize))> {
             images.push(p);
         }
     }
+    svif_core::list::without_companions(&mut images);
     let n = images.len();
     // The exact order of Finder is not worth sorting thousands of names here.
     images.sort_unstable();
@@ -463,6 +464,23 @@ impl Thumbs {
 
 /// Reads the EXIF data. Takes a few milliseconds, so never on the main thread.
 pub fn load_info(path: &Path) -> Option<Info> {
+    if svif_core::list::is_video(path) {
+        let f = crate::media::facts(path)?;
+        let m = std::fs::metadata(path).ok();
+        return Some(Info {
+            size: Some(f.size),
+            bytes: m.map_or(0, |m| m.len()),
+            kind: kind_name(path),
+            folder: folder_name(path),
+            video: Some(svif_core::info::Video {
+                seconds: f.duration,
+                frames_per_second: f.frames_per_second,
+                video: f.video,
+                audio: f.audio,
+            }),
+            ..Info::default()
+        });
+    }
     let s = Source::open(path)?;
     let text = |d: &Option<CFRetained<CFDictionary>>, k: &CFString| {
         get(d.as_deref()?, k)?
@@ -527,19 +545,27 @@ pub fn load_info(path: &Path) -> Option<Info> {
                     "W",
                 ))
             },
-            kind: path
-                .extension()
-                .and_then(|e| UTType::typeWithFilenameExtension(&NSString::from_str(&e.to_string_lossy())))
-                .and_then(|t| t.localizedDescription())
-                .map(|s| s.to_string()),
-            folder: path.parent().map(|d| {
-                let home =
-                    std::env::home_dir().and_then(|h| Some(Path::new("~").join(d.strip_prefix(h).ok()?)));
-                home.as_deref().unwrap_or(d).display().to_string()
-            }),
+            kind: kind_name(path),
+            folder: folder_name(path),
             histogram: None,
             vector: s.format == Format::Vector,
             motion: svif_core::motion::find(path),
+            video: None,
         })
     }
+}
+
+/// The kind of the file as the system names it.
+fn kind_name(path: &Path) -> Option<String> {
+    path.extension()
+        .and_then(|e| UTType::typeWithFilenameExtension(&NSString::from_str(&e.to_string_lossy())))
+        .and_then(|t| t.localizedDescription())
+        .map(|s| s.to_string())
+}
+
+fn folder_name(path: &Path) -> Option<String> {
+    path.parent().map(|d| {
+        let home = std::env::home_dir().and_then(|h| Some(Path::new("~").join(d.strip_prefix(h).ok()?)));
+        home.as_deref().unwrap_or(d).display().to_string()
+    })
 }

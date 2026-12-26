@@ -22,6 +22,10 @@ scripts/bundle.sh                          # create dist/Svif.app
 scripts/install.sh                         # the same and move it to ~/Applications
 ```
 
+The first build needs `scripts/ffmpeg.sh` (the scripts above run it): it downloads the source of FFmpeg and builds the
+libraries that play videos, see [docs/ffmpeg.md](docs/ffmpeg.md). Code of Svif must not be copied from FFmpeg, and
+FFmpeg must stay a set of separate libraries built without GPL parts.
+
 Please run `scripts/check.sh` before a pull request. To have it run by itself before every push:
 
 ```sh

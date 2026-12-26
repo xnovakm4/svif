@@ -12,6 +12,8 @@ if git grep -nF "$HOME/"; then
   print -u2 "Remove the paths above, the repository is public."
   exit 1
 fi
+step "FFmpeg"
+scripts/ffmpeg.sh
 step "Clippy"
 cargo clippy --locked --workspace --all-targets --features svif/selftest -- -D warnings
 cargo clippy --locked --workspace --all-targets -- -D warnings

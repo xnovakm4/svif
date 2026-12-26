@@ -55,13 +55,13 @@ impl Browser {
             grey(24.0, 1.0).setFill();
             NSBezierPath::fillRect(b);
         });
-        let popup = |x: f64, names: [&str; 4], commands: [Command; 4], tip: &str| {
+        let popup = |x: f64, names: &[&str], commands: &[Command], tip: &str| {
             let p = NSPopUpButton::initWithFrame_pullsDown(
                 NSPopUpButton::alloc(mtm),
                 rect(x, 9.0, 60.0, 26.0),
                 false,
             );
-            for (n, c) in names.into_iter().zip(commands) {
+            for (n, c) in names.iter().zip(commands) {
                 p.addItemWithTitle(&ns(n));
                 if let Some(i) = p.lastItem() {
                     i.setTag(c.tag());
@@ -78,7 +78,7 @@ impl Browser {
             right.addSubview(&p);
             p
         };
-        let sort = popup(12.0, menu::sort_names(), menu::SORTS, tr().sort);
+        let sort = popup(12.0, &menu::sort_names(), &menu::SORTS, tr().sort);
         let x = 12.0 + sort.frame().size.width + 4.0;
         let order = Button::new(
             mtm,
@@ -89,7 +89,7 @@ impl Browser {
             rect(x, 7.0, 32.0, 30.0),
         );
         right.addSubview(&order);
-        let kind = popup(x + 44.0, menu::kind_names(), menu::KINDS, tr().show_only);
+        let kind = popup(x + 44.0, &menu::kind_names(), &menu::KINDS, tr().show_only);
         let x = x + 44.0 + kind.frame().size.width + 12.0;
         let search = NSSearchField::initWithFrame(
             NSSearchField::alloc(mtm),
@@ -324,6 +324,7 @@ impl Browser {
             Kind::Pictures => Command::ShowPictures,
             Kind::Raw => Command::ShowRaw,
             Kind::Drawings => Command::ShowDrawings,
+            Kind::Videos => Command::ShowVideos,
         };
         self.sort.selectItemWithTag(sort.tag());
         self.kind.selectItemWithTag(kind.tag());

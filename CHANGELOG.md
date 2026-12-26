@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Videos: MP4, MOV, MKV, AVI, WebM, WMV, FLV, MPEG and others are listed among the photos with a picture and a
+  thumbnail, and play with sound after P or a click on the round button. A bar shows the place and the loudness; Space
+  pauses, the arrows jump by 5 seconds and change the loudness, M turns the sound off. The window with folders can show
+  only videos. Videos cannot be edited.
+- A `.mov` or `.mp4` that is the video of a photo of the same name is no longer listed as a file of its own.
+- Svif now contains libraries of the FFmpeg project under the LGPLv2.1, as separate files that can be replaced. Their
+  license and the way they were built are in the application, their source is attached to the release. See
+  `docs/ffmpeg.md`. The application is about 9 MB larger.
+- Svif > Licenses opens the licenses of everything inside.
 - Thumbnails are kept on the disk, in `~/Library/Caches/Svif/thumbnails`. A folder you have seen before shows at once, also
   after a restart, and smaller sizes are made from larger ones without reading the photo again. A photo is known by its
   name, size, time and the start of its content, so its thumbnails stay good after it was moved. Thumbnails not used for 90 days are removed, and

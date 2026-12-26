@@ -157,7 +157,9 @@ impl Model {
     pub(super) fn keep_unusual(&self, files: &mut Vec<FoundFile>) {
         for (i, f) in self.all.iter().enumerate() {
             let p = &f.path;
-            if !svif_core::list::is_image(p) && !files.iter().any(|g| g.path == *p) && p.exists() {
+            // Also the video of a photo that was opened by itself, a listing leaves it out.
+            let unusual = !svif_core::list::is_image(p) || svif_core::list::is_companion(p);
+            if unusual && !files.iter().any(|g| g.path == *p) && p.exists() {
                 files.insert(i.min(files.len()), f.clone());
             }
         }

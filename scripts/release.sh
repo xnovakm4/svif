@@ -33,4 +33,14 @@ if [[ -n $(git status --porcelain) || $(git rev-parse HEAD) != $head ]]; then
 fi
 rm -f dist/Svif.zip
 ditto -c -k --keepParent dist/Svif.app dist/Svif.zip
-gh release create "v$version" dist/Svif.zip --target "$head" --title "Svif $version" --notes "$notes"
+# The LGPL: whoever gets the libraries of FFmpeg gets their exact source from the same place.
+source=$(scripts/ffmpeg.sh --source)
+if [[ $(shasum -a 256 "$source" | cut -d' ' -f1) != $(scripts/ffmpeg.sh --sha) ]]; then
+  print -u2 "The source of FFmpeg is not the one the libraries were built from."
+  exit 1
+fi
+mkdir -p dist
+cp ffmpeg/lgpl.patch dist/ffmpeg-lgpl.patch
+cp scripts/ffmpeg.sh dist/ffmpeg-build.sh
+notes+=$'\n\n'"Svif uses libraries of the [FFmpeg](https://ffmpeg.org) project under the LGPLv2.1. Their source (\`${source:t}\`), the change made to it (\`ffmpeg-lgpl.patch\`) and the script that builds them (\`ffmpeg-build.sh\`; put it with the patch into an empty folder and run \`zsh ffmpeg-build.sh\`) are attached below, more in [docs/ffmpeg.md](https://github.com/xnovakm4/svif/blob/main/docs/ffmpeg.md)."
+gh release create "v$version" dist/Svif.zip "$source" dist/ffmpeg-lgpl.patch dist/ffmpeg-build.sh --target "$head" --title "Svif $version" --notes "$notes"

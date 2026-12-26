@@ -79,6 +79,17 @@ const RAW: &[&str] = &[
     "rwl", "3fr", "fff", "iiq", "erf", "mrw", "dcr", "mos",
 ];
 const DRAWINGS: &[&str] = &["svg", "svgz", "pdf", "ai"];
+/// Not "ts": most files with that name are programs.
+const VIDEOS: &[&str] = &[
+    "mp4", "m4v", "mov", "mkv", "webm", "avi", "wmv", "asf", "flv", "f4v", "mpg", "mpeg", "mpe", "vob",
+    "mts", "m2ts", "m2t", "3gp", "3g2", "ogv", "rm", "rmvb", "mxf", "divx", "dv", "wtv",
+];
+/// A photo with one of these and a video of the same name next to it are one moving photo, as
+/// `motion::find` says.
+const MOVING: (&[&str], &[&str]) = (
+    &["heic", "heif", "hif", "jpg", "jpeg"],
+    &["mov", "MOV", "mp4", "MP4"],
+);
 
 /// What the browser shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -88,6 +99,7 @@ pub enum Kind {
     Pictures,
     Raw,
     Drawings,
+    Videos,
 }
 
 impl Kind {
@@ -97,6 +109,7 @@ impl Kind {
             Kind::Pictures => PICTURES,
             Kind::Raw => RAW,
             Kind::Drawings => DRAWINGS,
+            Kind::Videos => VIDEOS,
         };
         list.contains(&&*extension(p))
     }
@@ -178,13 +191,41 @@ fn extension(p: &Path) -> String {
         .unwrap_or_default()
 }
 
+/// The video of a moving photo: a photo of the same name lies next to it.
+pub fn is_companion(p: &Path) -> bool {
+    let ext = p.extension().and_then(|e| e.to_str());
+    ext.is_some_and(|e| MOVING.1.contains(&e))
+        && MOVING
+            .0
+            .iter()
+            .any(|e| p.with_extension(e).is_file() || p.with_extension(e.to_uppercase()).is_file())
+}
+
+/// Leaves out the videos of moving photos, as a listing of the folder does.
+pub fn without_companions(files: &mut Vec<PathBuf>) {
+    let photos: std::collections::HashSet<PathBuf> = files
+        .iter()
+        .filter(|p| MOVING.0.contains(&&*extension(p)))
+        .map(|p| p.with_extension(""))
+        .collect();
+    files.retain(|p| {
+        let ext = p.extension().and_then(|e| e.to_str());
+        !(ext.is_some_and(|e| MOVING.1.contains(&e)) && photos.contains(&p.with_extension("")))
+    });
+}
+
 pub fn is_image(p: &Path) -> bool {
     let hidden = p.file_name().is_none_or(|n| n.to_string_lossy().starts_with('.'));
     !hidden
         && p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-            let mut all = PICTURES.iter().chain(RAW).chain(DRAWINGS);
+            let mut all = PICTURES.iter().chain(RAW).chain(DRAWINGS).chain(VIDEOS);
             all.any(|x| x.eq_ignore_ascii_case(e))
         })
+}
+
+/// Played, not only looked at.
+pub fn is_video(p: &Path) -> bool {
+    VIDEOS.contains(&&*extension(p))
 }
 
 pub struct Listing {
@@ -208,10 +249,21 @@ pub fn read_folder(dir: &Path, order: &dyn NameOrder, opened: Option<&Path>) -> 
         let ino = std::fs::symlink_metadata(p).ok()?.ino();
         entries.iter().find(|e| e.ino() == ino).map(|e| e.path())
     });
+    // The video of a moving photo is played from the photo, it is not one more file.
+    let photos: std::collections::HashSet<PathBuf> = entries
+        .iter()
+        .map(|e| e.path())
+        .filter(|p| MOVING.0.contains(&&*extension(p)))
+        .map(|p| p.with_extension(""))
+        .collect();
+    let belongs = |p: &Path| {
+        let ext = p.extension().and_then(|e| e.to_str());
+        ext.is_some_and(|e| MOVING.1.contains(&e)) && photos.contains(&p.with_extension(""))
+    };
     let mut v: Vec<(String, FoundFile)> = Vec::new();
     for e in entries {
         let path = e.path();
-        if !is_image(&path) && wanted.as_deref() != Some(&path) {
+        if (!is_image(&path) || belongs(&path)) && wanted.as_deref() != Some(&path) {
             continue;
         }
         // Follows symbolic links, unlike DirEntry::metadata.
@@ -627,6 +679,7 @@ mod tests {
         assert_eq!(names(only(Kind::Pictures, "")), "ab");
         assert_eq!(names(only(Kind::Raw, "")), "c");
         assert_eq!(names(only(Kind::Drawings, "")), "d");
+        assert_eq!(names(only(Kind::Videos, "")), "");
         assert_eq!(names(only(Kind::All, "B")), "bd");
         assert_eq!(names(only(Kind::All, " svg  D ")), "d");
         assert_eq!(names(only(Kind::Raw, "b")), "");

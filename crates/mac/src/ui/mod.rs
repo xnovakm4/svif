@@ -5,6 +5,7 @@ pub mod bottom;
 pub mod browser;
 pub mod canvas;
 pub mod crop;
+pub mod film;
 pub mod grid;
 pub mod history;
 pub mod icons;

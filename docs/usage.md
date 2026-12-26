@@ -48,6 +48,29 @@ and its key.
 Some phones save a few seconds of video with a photo. Such a photo has a round button in the upper right corner. Click
 it or press P to play the video with its sound. At the end, or after another click, the photo comes back.
 
+## Videos
+
+Videos are among the photos, with a picture from their first tenth. A video has the same round button in the upper right
+corner: click it or press P to play it. A bar at the bottom of the video shows where it is, and hides when the mouse
+rests.
+
+| Key | What it does |
+| --- | --- |
+| P | play, and pause |
+| Space | pause and go on, at the end play again |
+| ← → | 5 seconds back and forward, with Shift 30 seconds |
+| ↑ ↓ | louder and quieter |
+| M | sound off and on |
+| Esc | back to the picture of the video |
+
+While a video is open the arrows belong to it. Page Up and Page Down, the wheel and Esc followed by an arrow go to
+another file. A video can be made larger and moved like a photo, it cannot be edited. The view menu of the window with
+folders can show only videos. A `.mov` or `.mp4` that belongs to a photo of the same name is not listed, it is the
+video of that photo.
+
+Videos with high dynamic range are shown without it. AV1 plays only on a Mac that decodes it by itself (M3 and
+newer).
+
 ## Window with folders
 
 Enter switches between the full screen and a window, G switches the window between thumbnails and one
@@ -189,6 +212,9 @@ F and Cmd+W only hide Svif, the next photo then opens faster. Esc closes a panel
 - **Drawings:** SVG, SVGZ, PDF (first page) and AI saved with a PDF inside. They are drawn on white.
 - **Videos in photos:** a `.mov` or `.mp4` of the same name next to the photo, Google Motion Photos and Samsung
   motion photos, with sound.
+- **Videos:** MP4, M4V, MOV, MKV, WebM, AVI, WMV, ASF, FLV, MPG, MPEG, M2TS, MTS, VOB, 3GP, OGV, MXF, DV and others,
+  with H.264, HEVC, VP8, VP9, AV1, MPEG-1, 2 and 4, DivX and Xvid, WMV, ProRes, DNxHD, Theora, MJPEG and the usual
+  kinds of sound. FFmpeg plays them, see [ffmpeg.md](ffmpeg.md).
 
 ## Settings
 

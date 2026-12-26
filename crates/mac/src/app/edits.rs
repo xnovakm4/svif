@@ -1,7 +1,9 @@
 //! Changing the photo: turning, cropping, resizing and saving a copy. And its short video.
 
 use super::*;
+use crate::media::Facts;
 use crate::memory;
+use crate::player::{Event, Player};
 use crate::save::Work;
 use crate::ui::crop::{SHAPES, SIZE_TAG};
 use crate::ui::panel::place_turned;
@@ -19,15 +21,48 @@ use svif_core::motion::Motion;
 const REACH: f64 = 12.0;
 
 pub struct Playing {
-    player: Retained<AVPlayer>,
-    layer: Retained<AVPlayerLayer>,
-    end: Retained<ProtocolObject<dyn NSObjectProtocol>>,
+    shows: Shows,
+    id: FileId,
+    /// How the video is turned on the photo.
+    turn: Orientation,
+    layer: Retained<CALayer>,
     /// Copy of a video that is stored inside the photo.
     copy: Option<PathBuf>,
     serial: u64,
     /// The photo is coming back.
     ending: bool,
 }
+
+enum Shows {
+    /// The short video of a photo, played by the system.
+    Photo {
+        player: Retained<AVPlayer>,
+        layer: Retained<AVPlayerLayer>,
+        end: Retained<ProtocolObject<dyn NSObjectProtocol>>,
+    },
+    /// A video file, decoded by FFmpeg.
+    File(Film),
+}
+
+struct Film {
+    player: Player,
+    /// Known once the file is open.
+    facts: Option<Facts>,
+    /// Where the whole picture is, in the view of the video.
+    whole: NSRect,
+    shown: bool,
+    ended: bool,
+    /// When the mouse moved the last time, the bar hides a while after.
+    stirred: f64,
+    /// The slider is being dragged, and where to.
+    dragging: bool,
+    target: f64,
+}
+
+/// The bar of a video hides this long after the mouse stopped.
+const BAR_TIME: f64 = 2.5;
+/// One press of an arrow, and with Shift.
+const JUMP: (f64, f64) = (5.0, 30.0);
 
 /// How the photo and its video change into each other.
 const BLEND: f64 = 0.22;
@@ -679,7 +714,27 @@ impl App {
         self.playing.borrow().as_ref().is_some_and(|p| !p.ending)
     }
 
+    /// A video file is on screen, not the short video of a photo.
+    pub(super) fn is_film(&self) -> bool {
+        let p = self.playing.borrow();
+        p.as_ref()
+            .is_some_and(|p| !p.ending && matches!(p.shows, Shows::File(_)))
+    }
+
+    fn film<T>(&self, f: impl FnOnce(&mut Film) -> T) -> Option<T> {
+        match self.playing.borrow_mut().as_mut().filter(|p| !p.ending) {
+            Some(Playing {
+                shows: Shows::File(film),
+                ..
+            }) => Some(f(film)),
+            _ => None,
+        }
+    }
+
     pub(super) fn play(&'static self) {
+        if self.is_film() {
+            return self.pause_film();
+        }
         if self.is_playing() {
             return self.end_video(None);
         }
@@ -696,6 +751,9 @@ impl App {
         else {
             return;
         };
+        if svif_core::list::is_video(&path) {
+            return self.play_film(id, path);
+        }
         in_background(move || {
             let found = svif_core::motion::find(&path).map(|m| match m {
                 Motion::Beside(p) => Some((p, false)),
@@ -709,54 +767,58 @@ impl App {
         });
     }
 
+    /// Where a video over the photo goes, in points: the visible part, the whole picture
+    /// around it, and how the photo is turned.
+    fn video_place(&self, id: FileId) -> Option<(NSRect, NSRect, Orientation)> {
+        let m = self.m.borrow();
+        let wanted = m.visible
+            && !m.grid
+            && m.is_free()
+            && m.slide_at.is_none()
+            && m.shown.as_ref().is_some_and(|s| s.key.0 == id);
+        let image = m.plain_size().filter(|_| wanted)?;
+        let (k, top) = m.display.as_ref().map_or((1.0, 0.0), |d| (d.scale, d.image_top));
+        let e = m.edit(id);
+        let v = m.view.draw_rect();
+        let w = e.whole(v, image);
+        Some((
+            ui::rect(v.x / k, v.y / k + top, v.w / k, v.h / k),
+            ui::rect((w.x - v.x) / k, (w.y - v.y) / k, w.w / k, w.h / k),
+            e.orient(Orientation::default()),
+        ))
+    }
+
+    /// The layer of a video goes over the photo, not seen yet.
+    fn lay_video(&self, layer: &CALayer, part: NSRect, whole: NSRect, turn: Orientation) -> u64 {
+        let view = &self.ui.video;
+        view.setFrame(part);
+        ui::still(|| {
+            place_turned(layer, whole, turn);
+            layer.setOpacity(0.0);
+            if let Some(root) = view.layer() {
+                root.setMasksToBounds(true);
+                root.addSublayer(layer);
+            }
+        });
+        view.setHidden(false);
+        static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        COUNT.fetch_add(1, Ordering::Relaxed)
+    }
+
     fn play_file(&'static self, id: FileId, file: PathBuf, copy: bool) {
-        let wanted = {
-            let m = self.m.borrow();
-            m.visible
-                && !m.grid
-                && m.is_free()
-                && m.slide_at.is_none()
-                && m.shown.as_ref().is_some_and(|s| s.key.0 == id)
-        };
-        let url = files::url(&file).filter(|_| wanted && !self.is_playing());
-        let Some(url) = url else {
+        let place = self.video_place(id).filter(|_| !self.is_playing());
+        let Some(((part, whole, turn), url)) = place.zip(files::url(&file)) else {
             if copy {
                 let _ = std::fs::remove_file(&file);
             }
             return;
-        };
-        // In points: the visible result, and the whole image around it.
-        let (part, whole, turn) = {
-            let m = self.m.borrow();
-            let Some(image) = m.plain_size() else { return };
-            let (k, top) = m.display.as_ref().map_or((1.0, 0.0), |d| (d.scale, d.image_top));
-            let e = m.edit(id);
-            let v = m.view.draw_rect();
-            let w = e.whole(v, image);
-            (
-                ui::rect(v.x / k, v.y / k + top, v.w / k, v.h / k),
-                ui::rect((w.x - v.x) / k, (w.y - v.y) / k, w.w / k, w.h / k),
-                e.orient(Orientation::default()),
-            )
         };
         let (player, layer) = unsafe {
             let p = AVPlayer::playerWithURL(&url, self.mtm);
             let l = AVPlayerLayer::playerLayerWithPlayer(Some(&p));
             (p, l)
         };
-        let view = &self.ui.video;
-        view.setFrame(part);
-        ui::still(|| {
-            place_turned(&layer, whole, turn);
-            layer.setOpacity(0.0);
-            if let Some(root) = view.layer() {
-                root.setMasksToBounds(true);
-                root.addSublayer(&layer);
-            }
-        });
-        view.setHidden(false);
-        static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let serial = COUNT.fetch_add(1, Ordering::Relaxed);
+        let serial = self.lay_video(&layer, part, whole, turn);
         let done = RcBlock::new(move |_: NonNull<NSNotification>| {
             with(|a| a.end_video(Some(serial)));
         });
@@ -773,10 +835,12 @@ impl App {
         unsafe {
             player.setMuted(true);
         }
+        let plain: &CALayer = &layer;
         *self.playing.borrow_mut() = Some(Playing {
-            player,
-            layer,
-            end,
+            layer: plain.retain(),
+            shows: Shows::Photo { player, layer, end },
+            id,
+            turn,
             copy: copy.then_some(file),
             serial,
             ending: false,
@@ -788,23 +852,26 @@ impl App {
     /// Runs the video once its first picture is ready, so that the sound does not come first.
     /// `opened` is when the file was ready, its picture has to come soon after.
     fn start_video(&'static self, serial: u64, limit: f64, opened: Option<f64>) {
-        let state = self
-            .playing
-            .borrow()
-            .as_ref()
-            .filter(|p| p.serial == serial && !p.ending)
-            .map(|p| unsafe {
-                let status = p.player.currentItem().map(|i| i.status());
+        let state = match self.playing.borrow().as_ref() {
+            Some(Playing {
+                shows: Shows::Photo { player, layer, .. },
+                serial: s,
+                ending: false,
+                ..
+            }) if *s == serial => unsafe {
+                let status = player.currentItem().map(|i| i.status());
                 let ready = status == Some(AVPlayerItemStatus::ReadyToPlay);
                 let failed = status.is_none_or(|s| s == AVPlayerItemStatus::Failed);
-                (
+                Some((
                     failed || now() > limit || opened.is_some_and(|t| now() > t + 4.0),
                     ready,
-                    p.layer.isReadyForDisplay(),
-                    p.player.clone(),
-                    p.layer.clone(),
-                )
-            });
+                    layer.isReadyForDisplay(),
+                    player.clone(),
+                    layer.clone(),
+                ))
+            },
+            _ => None,
+        };
         match state {
             None => {}
             Some((true, ..)) => {
@@ -827,9 +894,277 @@ impl App {
         }
     }
 
+    // A video file. Its still picture is on screen like a photo, the video plays over it.
+
+    fn play_film(&'static self, id: FileId, file: PathBuf) {
+        let Some((part, whole, _)) = self.video_place(id) else {
+            return;
+        };
+        let (volume, muted) = self.cfg(|c| (c.video_volume as f32, c.video_muted));
+        let muted = muted || cfg!(feature = "selftest");
+        // The number of the video is known only after its layer is in place. Its events are
+        // looked at on this thread, later than that.
+        let serial = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let known = serial.clone();
+        let player = Player::new(file, volume, muted, move |e| {
+            let known = known.clone();
+            on_main(move |a| a.film_event(known.load(Ordering::Acquire), e));
+        });
+        let layer: &CALayer = &player.layer;
+        let layer = layer.retain();
+        let n = self.lay_video(&layer, part, whole, Orientation::default());
+        serial.store(n, Ordering::Release);
+        *self.playing.borrow_mut() = Some(Playing {
+            layer,
+            shows: Shows::File(Film {
+                player,
+                facts: None,
+                whole,
+                shown: false,
+                ended: false,
+                stirred: now(),
+                dragging: false,
+                target: 0.0,
+            }),
+            id,
+            turn: Orientation::default(),
+            copy: None,
+            serial: n,
+            ending: false,
+        });
+        self.sync_motion();
+        self.sync_film();
+        after(PATIENCE, move |a| {
+            // A disk that does not answer.
+            let stuck = a.playing.borrow().as_ref().is_some_and(|p| p.serial == n)
+                && a.film(|f| !f.shown) == Some(true);
+            if stuck {
+                a.stop_video();
+                a.message(tr().video_failed, false);
+            }
+        });
+    }
+
+    fn film_event(&'static self, serial: u64, e: Event) {
+        if self.playing.borrow().as_ref().is_none_or(|p| p.serial != serial) {
+            return;
+        }
+        match e {
+            Event::Opened(facts) => {
+                // The pictures come as they are stored, turned ones are put upright here.
+                let turn = Orientation {
+                    mirror: false,
+                    quarter: facts.quarters,
+                };
+                let lost = facts.sound_lost;
+                if let Some(p) = self.playing.borrow_mut().as_mut()
+                    && let Shows::File(f) = &p.shows
+                {
+                    p.turn = turn;
+                    ui::still(|| place_turned(&p.layer, f.whole, turn));
+                }
+                self.film(|f| f.facts = Some(facts));
+                if lost {
+                    self.hud(tr().video_no_sound);
+                }
+            }
+            Event::Shown => {
+                let layer = self.playing.borrow().as_ref().map(|p| p.layer.clone());
+                if let Some(l) = layer {
+                    blend(&l, 1.0);
+                }
+                self.film(|f| (f.shown, f.stirred) = (true, now()));
+                self.film_tick(serial);
+            }
+            Event::Ended => {
+                self.film(|f| f.ended = true);
+                self.sync_motion();
+            }
+            Event::Failed(why) => {
+                self.stop_video();
+                return self.message(&format!("{} ({why})", tr().video_failed), false);
+            }
+        }
+        self.sync_film();
+    }
+
+    /// Keeps the bar of the video up to date while it plays.
+    fn film_tick(&'static self, serial: u64) {
+        if self
+            .playing
+            .borrow()
+            .as_ref()
+            .is_none_or(|p| p.serial != serial || p.ending)
+        {
+            return;
+        }
+        // The button went up somewhere the slider did not see it.
+        let lost = self.film(|f| (f.dragging && NSEvent::pressedMouseButtons() == 0).then_some(f.target));
+        if let Some(Some(t)) = lost {
+            self.film_slider(t, true);
+        }
+        self.sync_film();
+        after(0.1, move |a| a.film_tick(serial));
+    }
+
+    /// Space, P and the button: stop and go on. At the end, once more from the start.
+    fn pause_film(&'static self) {
+        self.film(|f| {
+            if f.ended {
+                f.ended = false;
+                f.player.seek(0.0, true);
+                f.player.set_playing(true);
+            } else {
+                f.player.set_playing(!f.player.is_playing());
+            }
+            f.stirred = now();
+        });
+        self.sync_motion();
+        self.sync_film();
+    }
+
+    /// To a place given as a part of the whole length. `last` when the slider was let go.
+    pub fn film_slider(&'static self, part: f64, last: bool) {
+        self.film(|f| {
+            let length = f.facts.as_ref().map_or(0.0, |x| x.duration);
+            if length > 0.0 {
+                // The nearest picture that can be shown at once while it is dragged.
+                f.player.seek(part.clamp(0.0, 1.0) * length, last);
+                f.ended = false;
+            }
+            (f.dragging, f.target) = (!last, part);
+            f.stirred = now();
+        });
+        self.sync_film();
+    }
+
+    fn film_jump(&'static self, by: f64) {
+        self.film(|f| {
+            let length = f.facts.as_ref().map_or(0.0, |x| x.duration);
+            let to = (f.player.position() + by).max(0.0);
+            f.player
+                .seek(if length > 0.0 { to.min(length) } else { to }, true);
+            f.ended = false;
+            f.stirred = now();
+        });
+        self.sync_film();
+    }
+
+    /// `volume` from 0 to 1 and whether it is silent, None keeps what there is.
+    pub fn film_sound(&'static self, volume: Option<f64>, mute: Option<bool>) {
+        let (v, muted) = self.cfg(|c| (c.video_volume, c.video_muted));
+        let v = volume.map_or(v, |x| x.clamp(0.0, 1.0));
+        let muted = mute.unwrap_or(muted);
+        {
+            let mut m = self.m.borrow_mut();
+            (m.cfg.video_volume, m.cfg.video_muted) = (v, muted);
+        }
+        self.film_sound_changed.set(true);
+        self.film(|f| {
+            f.player.set_sound(v as f32, muted || cfg!(feature = "selftest"));
+            f.stirred = now();
+        });
+        self.sync_film();
+    }
+
+    pub(super) fn keep_film_sound(&'static self) {
+        if self.film_sound_changed.replace(false) {
+            let (v, muted) = self.cfg(|c| (c.video_volume, c.video_muted));
+            self.configure(move |c| (c.video_volume, c.video_muted) = (v, muted));
+        }
+    }
+
+    /// Keys of a video file that plays. False when the key is not one of them.
+    pub(super) fn film_key(&'static self, e: &NSEvent) -> bool {
+        if !self.is_film() {
+            return false;
+        }
+        let shift = e.modifierFlags().contains(NSEventModifierFlags::Shift);
+        let far = if shift { JUMP.1 } else { JUMP.0 };
+        let volume = self.cfg(|c| c.video_volume);
+        match e.keyCode() {
+            49 if !e.isARepeat() => self.pause_film(),
+            49 => {}
+            123 => self.film_jump(-far),
+            124 => self.film_jump(far),
+            // Turning it up is a wish to hear something.
+            126 => self.film_sound(Some(volume + 0.1), Some(false)),
+            125 => self.film_sound(Some(volume - 0.1), None),
+            _ => return false,
+        }
+        true
+    }
+
+    /// The mouse moved, the bar of the video comes back.
+    pub(super) fn stir_film(&'static self) {
+        if self.film(|f| f.stirred = now()).is_some() && self.ui.film.view.isHidden() {
+            self.sync_film();
+        }
+    }
+
+    /// Shows the bar of the video as the video is.
+    pub(super) fn sync_film(&self) {
+        let (volume, muted) = self.cfg(|c| (c.video_volume, c.video_muted));
+        let state = self.film(|f| {
+            let playing = f.player.is_playing() && !f.ended;
+            let length = f.facts.as_ref().map_or(0.0, |x| x.duration);
+            (
+                // Never in the way of a video that plays and nobody touches.
+                f.shown && (!playing || f.dragging || now() - f.stirred < BAR_TIME),
+                crate::ui::film::State {
+                    at: if f.ended && length > 0.0 {
+                        length
+                    } else {
+                        f.player.position()
+                    },
+                    length,
+                    playing,
+                    volume,
+                    muted,
+                    sound: f.facts.as_ref().is_none_or(|x| x.sound),
+                    dragging: f.dragging,
+                },
+            )
+        });
+        match state {
+            Some((true, s)) => {
+                self.ui.film.set(&s);
+                self.ui
+                    .film
+                    .place(self.ui.video.frame(), self.ui.stage.frame().size);
+                self.ui.film.view.setHidden(false);
+            }
+            _ => self.ui.film.view.setHidden(true),
+        }
+    }
+
+    /// The video file stands on a picture: paused or at its end.
+    pub(super) fn film_stands(&self) -> bool {
+        self.film(|f| !f.player.is_playing() || f.ended) == Some(true)
+    }
+
+    /// The picture moved or changed its size. A video file follows it, the short video of
+    /// a photo ends.
+    pub(super) fn move_video(&self) {
+        let film = match self.playing.borrow().as_ref() {
+            Some(p) if !p.ending && matches!(p.shows, Shows::File(_)) => {
+                Some((p.id, p.turn, p.layer.clone()))
+            }
+            _ => None,
+        };
+        let place = film.and_then(|(id, turn, layer)| Some((self.video_place(id)?, turn, layer)));
+        let Some(((part, whole, _), turn, layer)) = place else {
+            return self.stop_video();
+        };
+        self.ui.video.setFrame(part);
+        ui::still(|| place_turned(&layer, whole, turn));
+        self.film(|f| f.whole = whole);
+        self.sync_film();
+    }
+
     /// Goes back to the photo. `serial` when it comes from a video that may be gone already.
     pub(super) fn end_video(&'static self, serial: Option<u64>) {
-        let (serial, player, layer) = {
+        let (serial, layer) = {
             let mut p = self.playing.borrow_mut();
             let Some(p) = p
                 .as_mut()
@@ -838,16 +1173,32 @@ impl App {
                 return;
             };
             p.ending = true;
-            (p.serial, p.player.clone(), p.layer.clone())
+            match &p.shows {
+                Shows::Photo { player, .. } => unsafe { player.pause() },
+                Shows::File(f) => f.player.set_playing(false),
+            }
+            (p.serial, p.layer.clone())
         };
-        unsafe { player.pause() };
         blend(&layer, 0.0);
         self.sync_motion();
+        self.sync_film();
         after(BLEND, move |a| {
             if a.playing.borrow().as_ref().is_some_and(|p| p.serial == serial) {
                 a.stop_video();
             }
         });
+    }
+
+    /// Stops a video that does not belong to this file.
+    pub(super) fn stop_video_of_other(&self, current: Option<FileId>) {
+        let other = self
+            .playing
+            .borrow()
+            .as_ref()
+            .is_some_and(|p| Some(p.id) != current);
+        if other {
+            self.stop_video();
+        }
     }
 
     /// At once, the photo is about to change.
@@ -856,13 +1207,17 @@ impl App {
             return;
         };
         self.ui.video.setHidden(true);
-        unsafe {
-            p.player.pause();
-            let end: &AnyObject = p.end.as_ref();
-            NSNotificationCenter::defaultCenter().removeObserver(end);
+        self.ui.film.view.setHidden(true);
+        p.layer.removeFromSuperlayer();
+        match p.shows {
+            Shows::Photo { player, end, .. } => unsafe {
+                player.pause();
+                let end: &AnyObject = end.as_ref();
+                NSNotificationCenter::defaultCenter().removeObserver(end);
+            },
+            // Its thread ends by itself. The loudness stays for the next video and the next start.
+            Shows::File(_) => after(0.0, |a| a.keep_film_sound()),
         }
-        let l: &CALayer = &p.layer;
-        l.removeFromSuperlayer();
         if let Some(f) = p.copy {
             let _ = std::fs::remove_file(f);
         }
@@ -904,23 +1259,46 @@ impl App {
     /// Whether the video has a sound.
     #[cfg(feature = "selftest")]
     pub fn video_sounds(&self) -> bool {
-        let p = self.playing.borrow();
-        let item = p.as_ref().and_then(|p| unsafe { p.player.currentItem() });
-        item.is_some_and(|i| unsafe {
-            i.tracks().iter().any(|t| {
-                t.assetTrack()
-                    .is_some_and(|t| Some(&*t.mediaType()) == AVMediaTypeAudio)
-            })
-        })
+        match self.playing.borrow().as_ref().map(|p| &p.shows) {
+            Some(Shows::Photo { player, .. }) => unsafe { player.currentItem() }.is_some_and(|i| unsafe {
+                i.tracks().iter().any(|t| {
+                    t.assetTrack()
+                        .is_some_and(|t| Some(&*t.mediaType()) == AVMediaTypeAudio)
+                })
+            }),
+            Some(Shows::File(f)) => f.facts.as_ref().is_some_and(|x| x.sound),
+            None => false,
+        }
     }
 
     /// The video runs and its first frame is on screen.
     #[cfg(feature = "selftest")]
     pub fn video_runs(&self) -> bool {
-        self.playing
+        match self
+            .playing
             .borrow()
             .as_ref()
-            .is_some_and(|p| unsafe { p.player.rate() > 0.0 && p.layer.isReadyForDisplay() })
+            .filter(|p| !p.ending)
+            .map(|p| &p.shows)
+        {
+            Some(Shows::Photo { player, layer, .. }) => unsafe {
+                player.rate() > 0.0 && layer.isReadyForDisplay()
+            },
+            Some(Shows::File(f)) => f.shown && f.player.is_playing() && !f.ended,
+            None => false,
+        }
+    }
+
+    /// Where a video file is, its length, and whether it stands at its end.
+    #[cfg(feature = "selftest")]
+    pub fn film_for_test(&self) -> Option<(f64, f64, bool)> {
+        self.film(|f| {
+            (
+                f.player.position(),
+                f.facts.as_ref().map_or(0.0, |x| x.duration),
+                f.ended,
+            )
+        })
     }
 }
 

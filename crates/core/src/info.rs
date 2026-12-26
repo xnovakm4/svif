@@ -38,6 +38,49 @@ pub struct Info {
     pub vector: bool,
     /// The phone saved a few seconds of video as well.
     pub motion: Option<Motion>,
+    /// The file is a video, the picture is one of its frames.
+    pub video: Option<Video>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Video {
+    /// Zero when the file does not say.
+    pub seconds: f64,
+    pub frames_per_second: f64,
+    /// Names of the formats, "h264" and "aac". No sound is an empty one.
+    pub video: String,
+    pub audio: String,
+}
+
+/// "1:05" or "1:02:03".
+pub fn clock(seconds: f64) -> String {
+    let s = if seconds.is_finite() {
+        seconds.max(0.0) as u64
+    } else {
+        0
+    };
+    let (h, m, s) = (s / 3600, s / 60 % 60, s % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+impl Video {
+    /// "1:05" when the length is known.
+    fn length(&self) -> Option<String> {
+        positive(Some(self.seconds)).map(clock)
+    }
+
+    /// "video 1:05, P plays it"
+    fn hint(&self) -> String {
+        let length = self.length().unwrap_or_default();
+        format!(
+            "▶ {}",
+            fill(tr().video_hint, &[("length", &length)]).replace("  ", " ")
+        )
+    }
 }
 
 /// Number in the chosen language, no trailing zeros.
@@ -67,6 +110,9 @@ impl Info {
         let Some(s) = self.size else { return String::new() };
         if self.vector {
             return tr().vector.into();
+        }
+        if self.video.is_some() {
+            return format!("{} × {}", s.w, s.h);
         }
         let mp = s.w * s.h / 1e6;
         format!("{} × {}, {} MP", s.w, s.h, num(mp, if mp < 10.0 { 1 } else { 0 }))
@@ -134,6 +180,7 @@ impl Info {
             if i.motion.is_some() {
                 lines.push(format!("▶ {}", tr().has_video));
             }
+            lines.extend(i.video.as_ref().map(Video::hint));
         }
         lines.retain(|l| !l.is_empty());
         lines.join("\n")
@@ -153,12 +200,26 @@ impl Info {
         if i.motion.is_some() {
             v.push(format!("▶ {}", tr().has_video));
         }
+        v.extend(i.video.as_ref().and_then(Video::length).map(|l| format!("▶ {l}")));
         v.retain(|p| !p.is_empty());
         v.join("  ·  ")
     }
 
     pub fn rows(&self) -> Vec<(&'static str, String)> {
         let mut v = vec![];
+        if let Some(i) = &self.video {
+            v.extend(i.length().map(|l| (tr().duration, l)));
+            let rate =
+                positive(Some(i.frames_per_second)).map(|f| fill(tr().per_second, &[("n", &num(f, 2))]));
+            let picture: Vec<String> = [Some(i.video.clone()), rate].into_iter().flatten().collect();
+            v.push((tr().video, picture.join(", ")));
+            let sound = if i.audio.is_empty() {
+                tr().no_sound.into()
+            } else {
+                i.audio.clone()
+            };
+            v.push((tr().sound, sound));
+        }
         if let Some(d) = text(&self.date).map(format_date) {
             v.push((tr().taken, d));
         }

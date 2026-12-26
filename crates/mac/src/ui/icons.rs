@@ -20,6 +20,9 @@ pub const CROP: &str = "M6 2.5V14h11.5M2.5 6H14v11.5";
 pub const RESIZE: &str = "M11.5 3.5h5v5M16.5 3.5l-6 6M8.5 16.5h-5v-5M3.5 16.5l6-6";
 pub const SAVE: &str = "M10 3.5v9M6 9l4 4 4-4M4 16.5h12";
 pub const PLAY: &str = "M7 4.5v11l8.5-5.5z";
+pub const PAUSE: &str = "M7 4.5v11M13 4.5v11";
+pub const SOUND: &str = "M3.5 8h3l4-3.5v11l-4-3.5h-3zM13.5 7.5a3.5 3.5 0 0 1 0 5M15.5 5.5a6.3 6.3 0 0 1 0 9";
+pub const SILENT: &str = "M3.5 8h3l4-3.5v11l-4-3.5h-3zM13.5 8l4 4M17.5 8l-4 4";
 pub const REVERT: &str = "M5 5l10 10M15 5 5 15";
 
 pub const FLIP_ACROSS: &str = "M10 3v14M7.5 6 3 14h4.5zM12.5 6 17 14h-4.5z";

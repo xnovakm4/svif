@@ -67,6 +67,9 @@ menu_view = View
 menu_go = Go
 menu_help = Help
 about = About Svif
+licenses = Licenses
+uses_ffmpeg = This software uses libraries from the FFmpeg project under the LGPLv2.1.
+no_licenses = The licenses are in the built application
 hide = Hide Svif
 hide_others = Hide Others
 quit = Quit Svif
@@ -84,6 +87,7 @@ show_all = All Images
 show_pictures = Photos and Pictures
 show_raw = RAW
 show_drawings = Drawings and PDF
+show_videos = Videos
 find = Find
 parent = Enclosing Folder
 panel_thumbs = Thumbnails Panel
@@ -165,6 +169,12 @@ folder = Folder
 colors = Colors
 file_size = Size
 has_video = video, P plays it
+video_hint = video {length}, P plays it
+duration = Length
+video = Video
+sound = Sound
+no_sound = none
+per_second = {n} frames per second
 
 ## Messages
 no_access = Svif has no access to this folder
@@ -228,6 +238,15 @@ height = Height
 photo_changed = The photo has changed meanwhile, please try again
 no_video = There is no video in this photo
 video_failed = The video cannot be played
+video_no_sound = The sound of this video cannot be played
+film_play = Play
+film_pause = Pause
+film_mute = Mute
+film_unmute = Sound On
+film_place = Place in the video
+film_volume = Volume
+key_space = Space
+not_for_video = Videos can only be played
 
 ## Light and colors
 light = Light

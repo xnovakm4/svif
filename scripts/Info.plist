@@ -56,10 +56,39 @@
 			<key>LSItemContentTypes</key><array><string>public.camera-raw-image</string></array>
 		</dict>
 		<dict>
+			<key>CFBundleTypeName</key><string>Video</string>
+			<key>CFBundleTypeRole</key><string>Viewer</string>
+			<key>LSHandlerRank</key><string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.mpeg-4</string><string>com.apple.quicktime-movie</string><string>public.avi</string>
+				<string>org.matroska.mkv</string><string>org.webmproject.webm</string><string>public.mpeg</string>
+				<string>com.microsoft.windows-media-wmv</string><string>com.adobe.flash.video</string>
+				<string>public.3gpp</string><string>public.3gpp2</string><string>com.apple.m4v-video</string>
+				<string>com.microsoft.advanced-systems-format</string><string>public.dv-movie</string>
+				<string>com.real.realmedia</string><string>org.smpte.mxf</string>
+				<string>public.mpeg-2-transport-stream</string><string>public.avchd-mpeg-2-transport-stream</string>
+			</array>
+		</dict>
+		<dict>
 			<key>CFBundleTypeName</key><string>Folder</string>
 			<key>CFBundleTypeRole</key><string>Viewer</string>
 			<key>LSHandlerRank</key><string>Alternate</string>
 			<key>LSItemContentTypes</key><array><string>public.folder</string></array>
+		</dict>
+	</array>
+	<!-- macOS does not know Matroska by itself. -->
+	<key>UTImportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeIdentifier</key><string>org.matroska.mkv</string>
+			<key>UTTypeDescription</key><string>Matroska video</string>
+			<key>UTTypeConformsTo</key><array><string>public.movie</string></array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key><array><string>mkv</string></array>
+				<key>public.mime-type</key><array><string>video/x-matroska</string></array>
+			</dict>
 		</dict>
 	</array>
 </dict>

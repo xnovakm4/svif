@@ -1,0 +1,37 @@
+--- libavcodec/ac3dsp.c.orig	2026-12-26 20:14:34
++++ libavcodec/ac3dsp.c	2026-12-26 20:14:34
+@@ -397,7 +397,7 @@
+     c->downmix               = NULL;
+     c->downmix_fixed         = NULL;
+ 
+-#if ARCH_AARCH64
++#if 0 /* Svif: GPL-headed aarch64 ac3dsp files left out of the LGPL build */
+     ff_ac3dsp_init_aarch64(c);
+ #elif ARCH_ARM
+     ff_ac3dsp_init_arm(c);
+--- libavcodec/aarch64/Makefile.orig	2026-12-26 20:14:34
++++ libavcodec/aarch64/Makefile	2026-12-26 20:14:34
+@@ -1,5 +1,4 @@
+ # subsystems
+-OBJS-$(CONFIG_AC3DSP)                   += aarch64/ac3dsp_init_aarch64.o
+ OBJS-$(CONFIG_FDCTDSP)                  += aarch64/fdctdsp_init_aarch64.o
+ OBJS-$(CONFIG_H264CHROMA)               += aarch64/h264chroma_init_aarch64.o
+ OBJS-$(CONFIG_H264DSP)                  += aarch64/h264dsp_init_aarch64.o
+@@ -46,7 +45,6 @@
+ # subsystems
+ NEON-OBJS-$(CONFIG_AAC_DECODER)         += aarch64/sbrdsp_neon.o
+ NEON-OBJS-$(CONFIG_AAC_ENCODER)         += aarch64/aacencdsp_neon.o
+-NEON-OBJS-$(CONFIG_AC3DSP)              += aarch64/ac3dsp_neon.o
+ NEON-OBJS-$(CONFIG_FDCTDSP)             += aarch64/fdctdsp_neon.o
+ NEON-OBJS-$(CONFIG_H264CHROMA)          += aarch64/h264cmc_neon.o
+ NEON-OBJS-$(CONFIG_H264DSP)             += aarch64/h264dsp_neon.o              \
+--- libavutil/aarch64/Makefile.orig	2026-12-26 20:14:34
++++ libavutil/aarch64/Makefile	2026-12-26 20:14:34
+@@ -3,7 +3,6 @@
+         aarch64/float_dsp_init.o                                      \
+         aarch64/tx_float_init.o                                       \
+ 
+-ARMV8-OBJS += aarch64/crc.o
+ 
+ NEON-OBJS += aarch64/aes.o                                            \
+              aarch64/base64.o                                         \

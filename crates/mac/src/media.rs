@@ -1,0 +1,481 @@
+//! Video files, read and decoded by FFmpeg through the small C layer in `shim/`. Only this
+//! file knows its functions. Everything here may be slow: never on the main thread.
+
+use objc2_core_foundation::{CFData, CFRetained};
+use objc2_core_graphics::*;
+use std::ffi::{CStr, CString, c_char};
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+use std::ptr::NonNull;
+use std::sync::{Arc, Once};
+use svif_core::geom::Size;
+
+#[repr(C)]
+struct SvifOpenOptions {
+    struct_size: u32,
+    flags: u32,
+    audio_rate: i32,
+    threads: i32,
+    max_side: i32,
+    reserved: i32,
+    format_allowlist: *const c_char,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SvifInfo {
+    duration: f64,
+    start_time: f64,
+    frame_rate: f64,
+    width: i32,
+    height: i32,
+    coded_width: i32,
+    coded_height: i32,
+    rotation: i32,
+    sar_num: i32,
+    sar_den: i32,
+    has_audio: i32,
+    audio_rate: i32,
+    src_sample_rate: i32,
+    src_channels: i32,
+    bit_depth: i32,
+    color_matrix: i32,
+    color_primaries: i32,
+    color_transfer: i32,
+    full_range: i32,
+    seekable: i32,
+    audio_dropped: i32,
+    reserved: i32,
+    format_name: [c_char; 32],
+    video_codec: [c_char; 32],
+    audio_codec: [c_char; 32],
+    pix_fmt: [c_char; 32],
+}
+
+#[repr(C)]
+struct SvifItem {
+    kind: i32,
+    flags: u32,
+    pts: f64,
+    duration: f64,
+    width: i32,
+    height: i32,
+    nb_frames: i32,
+    reserved: i32,
+    samples: *const f32,
+}
+
+#[repr(C)]
+struct SvifThumb {
+    bgra: *mut u8,
+    width: i32,
+    height: i32,
+    stride: i32,
+    reserved: i32,
+    pts: f64,
+}
+
+enum SvifMedia {}
+
+const OK: i32 = 0;
+const END: i32 = 1;
+const ERR_SEEK: i32 = -9;
+const NO_AUDIO: u32 = 1;
+const EXACT: u32 = 1;
+const KIND_VIDEO: i32 = 1;
+const NV12: i32 = 1;
+
+unsafe extern "C" {
+    fn svif_open(
+        path: *const c_char,
+        opts: *const SvifOpenOptions,
+        out: *mut *mut SvifMedia,
+        err: *mut c_char,
+        errlen: usize,
+    ) -> i32;
+    fn svif_close(m: *mut SvifMedia);
+    fn svif_info(m: *const SvifMedia, info: *mut SvifInfo) -> i32;
+    fn svif_next(m: *mut SvifMedia, item: *mut SvifItem) -> i32;
+    fn svif_video_convert(
+        m: *mut SvifMedia,
+        pix: i32,
+        w: i32,
+        h: i32,
+        planes: *const *mut u8,
+        strides: *const i32,
+        caps: *const usize,
+    ) -> i32;
+    fn svif_seek(m: *mut SvifMedia, t: f64, flags: u32, reached: *mut f64) -> i32;
+    fn svif_abort(m: *mut SvifMedia);
+    fn svif_last_error(m: *const SvifMedia) -> *const c_char;
+    fn svif_thumbnail(
+        path: *const c_char,
+        t: f64,
+        max_side: i32,
+        flags: u32,
+        out: *mut SvifThumb,
+        err: *mut c_char,
+        errlen: usize,
+    ) -> i32;
+    fn svif_thumbnail_free(t: *mut SvifThumb);
+    fn svif_set_ffmpeg_log_level(level: i32);
+    fn svif_ffmpeg_version() -> *const c_char;
+    fn svif_ffmpeg_license() -> *const c_char;
+}
+
+/// The largest side of a picture taken from a video.
+pub const MAX_PICTURE: i32 = 4096;
+
+/// FFmpeg writes what it thinks of a file to the standard error output. Nobody reads that.
+fn quiet() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| unsafe { svif_set_ffmpeg_log_level(-8) });
+}
+
+fn name(s: &[c_char]) -> String {
+    let bytes: Vec<u8> = s.iter().take_while(|c| **c != 0).map(|c| *c as u8).collect();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn c_path(path: &Path) -> Option<CString> {
+    CString::new(path.as_os_str().as_bytes()).ok()
+}
+
+/// "9.1" and the license that the libraries report about themselves.
+pub fn ffmpeg() -> (String, String) {
+    let text = |p: *const c_char| {
+        if p.is_null() {
+            return String::new();
+        }
+        unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+    };
+    unsafe { (text(svif_ffmpeg_version()), text(svif_ffmpeg_license())) }
+}
+
+/// What is known about a video without decoding it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Facts {
+    /// Seconds, zero when the file does not say.
+    pub duration: f64,
+    pub frames_per_second: f64,
+    /// As it is shown: turned, and with pixels that are not square made so.
+    pub size: Size,
+    /// The pictures as they are decoded.
+    pub coded: (i32, i32),
+    /// Quarter turns clockwise that show the decoded picture upright.
+    pub quarters: u8,
+    pub sound: bool,
+    /// There is a sound that cannot be played.
+    pub sound_lost: bool,
+    pub can_seek: bool,
+    pub container: String,
+    pub video: String,
+    pub audio: String,
+    /// Numbers of ITU-T H.273: matrix, primaries, transfer.
+    pub color: (i32, i32, i32),
+    pub full_range: bool,
+    pub bits: i32,
+}
+
+struct Handle(NonNull<SvifMedia>);
+// One thread at a time uses it, only `svif_abort` may come from elsewhere.
+unsafe impl Send for Handle {}
+unsafe impl Sync for Handle {}
+impl Drop for Handle {
+    fn drop(&mut self) {
+        unsafe { svif_close(self.0.as_ptr()) }
+    }
+}
+
+pub struct Media {
+    handle: Arc<Handle>,
+    pub facts: Facts,
+}
+
+/// Makes a slow or stuck call of the video end soon. From any thread.
+#[derive(Clone)]
+pub struct Stop(Arc<Handle>);
+
+impl Stop {
+    pub fn stop(&self) {
+        unsafe { svif_abort(self.0.0.as_ptr()) }
+    }
+}
+
+pub enum Item {
+    Picture {
+        at: f64,
+        /// Zero when not known.
+        length: f64,
+        width: i32,
+        height: i32,
+    },
+    /// Left and right samples in turns, at `media::RATE`.
+    Sound { at: f64, samples: Vec<f32> },
+}
+
+/// Samples of sound in a second, whatever the file has.
+pub const RATE: i32 = 48000;
+
+impl Media {
+    pub fn open(path: &Path, sound: bool) -> Result<Media, String> {
+        quiet();
+        let c = c_path(path).ok_or("a name with a zero byte")?;
+        let options = SvifOpenOptions {
+            struct_size: size_of::<SvifOpenOptions>() as u32,
+            flags: if sound { 0 } else { NO_AUDIO },
+            audio_rate: RATE,
+            threads: 0,
+            max_side: 0,
+            reserved: 0,
+            format_allowlist: std::ptr::null(),
+        };
+        let mut err = [0 as c_char; 256];
+        let mut out = std::ptr::null_mut();
+        let r = unsafe { svif_open(c.as_ptr(), &options, &mut out, err.as_mut_ptr(), err.len()) };
+        let Some(handle) = NonNull::new(out).filter(|_| r == OK) else {
+            return Err(name(&err));
+        };
+        let handle = Arc::new(Handle(handle));
+        let mut i = std::mem::MaybeUninit::<SvifInfo>::zeroed();
+        let i = unsafe {
+            svif_info(handle.0.as_ptr(), i.as_mut_ptr());
+            i.assume_init()
+        };
+        let facts = Facts {
+            duration: i.duration.max(0.0),
+            frames_per_second: i.frame_rate,
+            size: Size::new(i.width.max(1) as f64, i.height.max(1) as f64),
+            coded: (i.coded_width, i.coded_height),
+            quarters: ((i.rotation / 90).rem_euclid(4)) as u8,
+            sound: i.has_audio != 0,
+            sound_lost: i.audio_dropped != 0,
+            can_seek: i.seekable != 0,
+            container: name(&i.format_name),
+            video: name(&i.video_codec),
+            audio: name(&i.audio_codec),
+            color: (i.color_matrix, i.color_primaries, i.color_transfer),
+            full_range: i.full_range != 0,
+            bits: i.bit_depth,
+        };
+        Ok(Media { handle, facts })
+    }
+
+    pub fn stop(&self) -> Stop {
+        Stop(self.handle.clone())
+    }
+
+    fn error(&self) -> String {
+        let p = unsafe { svif_last_error(self.handle.0.as_ptr()) };
+        if p.is_null() {
+            return String::new();
+        }
+        unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+    }
+
+    /// The next picture or piece of sound in the order they are shown. None at the end.
+    pub fn next(&mut self) -> Result<Option<Item>, String> {
+        let mut item = std::mem::MaybeUninit::<SvifItem>::zeroed();
+        let r = unsafe { svif_next(self.handle.0.as_ptr(), item.as_mut_ptr()) };
+        if r == END {
+            return Ok(None);
+        }
+        if r != OK {
+            return Err(self.error());
+        }
+        let i = unsafe { item.assume_init() };
+        if i.kind == KIND_VIDEO {
+            return Ok(Some(Item::Picture {
+                at: i.pts,
+                length: i.duration,
+                width: i.width,
+                height: i.height,
+            }));
+        }
+        let n = i.nb_frames.max(0) as usize * 2;
+        let samples = if i.samples.is_null() || n == 0 {
+            vec![]
+        } else {
+            // Ours until the next call.
+            unsafe { std::slice::from_raw_parts(i.samples, n) }.to_vec()
+        };
+        Ok(Some(Item::Sound { at: i.pts, samples }))
+    }
+
+    /// The picture that `next` gave last, as brightness and two colour values at half the
+    /// size, into memory of the caller.
+    ///
+    /// # Safety
+    /// Each plane has to be writable for its stride times its rows: the height, and half of
+    /// it rounded up.
+    pub unsafe fn picture_into(&mut self, planes: [*mut u8; 2], strides: [i32; 2], rows: [usize; 2]) -> bool {
+        let caps = [
+            strides[0].max(0) as usize * rows[0],
+            strides[1].max(0) as usize * rows[1],
+        ];
+        let r = unsafe {
+            svif_video_convert(
+                self.handle.0.as_ptr(),
+                NV12,
+                0,
+                0,
+                planes.as_ptr(),
+                strides.as_ptr(),
+                caps.as_ptr(),
+            )
+        };
+        r == OK
+    }
+
+    /// Goes to the picture that is on screen at `t`, or with `exact` off to the nearest one
+    /// before it that needs no other. The time of the picture that comes next, None when there
+    /// is nothing there.
+    pub fn seek(&mut self, t: f64, exact: bool) -> Result<Option<f64>, String> {
+        let mut reached = 0.0;
+        let flags = if exact { EXACT } else { 0 };
+        match unsafe { svif_seek(self.handle.0.as_ptr(), t, flags, &mut reached) } {
+            OK => Ok(Some(reached)),
+            END => Ok(None),
+            // It stays where it was.
+            ERR_SEEK => Err(String::new()),
+            _ => Err(self.error()),
+        }
+    }
+}
+
+/// What a video is and how long, without its pictures.
+pub fn facts(path: &Path) -> Option<Facts> {
+    Media::open(path, true).ok().map(|m| m.facts.clone())
+}
+
+/// One picture of a video, upright: from a tenth of its length, where there usually is more to
+/// see than at the very start. The longer side is at most `side` pixels.
+pub fn picture(path: &Path, side: i32) -> Option<CFRetained<CGImage>> {
+    quiet();
+    let c = c_path(path)?;
+    let mut t = std::mem::MaybeUninit::<SvifThumb>::zeroed();
+    let side = side.clamp(16, MAX_PICTURE);
+    let r = unsafe { svif_thumbnail(c.as_ptr(), -1.0, side, 0, t.as_mut_ptr(), std::ptr::null_mut(), 0) };
+    if r != OK {
+        return None;
+    }
+    let mut t = unsafe { t.assume_init() };
+    let image = (|| {
+        let (w, h, stride) = (t.width as usize, t.height as usize, t.stride as usize);
+        if t.bgra.is_null() || w == 0 || h == 0 || stride < w * 4 {
+            return None;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(t.bgra, stride * h) };
+        let provider = CGDataProvider::with_cf_data(Some(&CFData::from_bytes(bytes)))?;
+        let space = unsafe { CGColorSpace::with_name(Some(kCGColorSpaceITUR_709)) }?;
+        // Blue comes first in the memory, and the fourth byte is not used.
+        let info = CGBitmapInfo(CGImageAlphaInfo::NoneSkipFirst.0 | CGImageByteOrderInfo::Order32Little.0);
+        unsafe {
+            CGImage::new(
+                w,
+                h,
+                8,
+                32,
+                stride,
+                Some(&space),
+                info,
+                Some(&provider),
+                std::ptr::null(),
+                true,
+                CGColorRenderingIntent::RenderingIntentDefault,
+            )
+        }
+    })();
+    unsafe { svif_thumbnail_free(&mut t) };
+    image
+}
+
+const _: () = {
+    // The C side and this file have to mean the same bytes.
+    assert!(size_of::<SvifInfo>() == 232);
+    assert!(size_of::<SvifItem>() == 48);
+    assert!(size_of::<SvifThumb>() == 32);
+    assert!(size_of::<SvifOpenOptions>() == 32);
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `SVIF_CLIPS=folder cargo test -p svif clips_play -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn clips_play() {
+        let Some(dir) = std::env::var_os("SVIF_CLIPS") else {
+            return;
+        };
+        let mut files: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        files.sort();
+        for f in files {
+            let name = f.file_name().unwrap().to_string_lossy().into_owned();
+            let Ok(mut m) = Media::open(&f, true) else {
+                println!("{name}: not a video");
+                assert!(picture(&f, 256).is_none());
+                continue;
+            };
+            let facts = m.facts.clone();
+            let (mut pictures, mut samples, mut last) = (0, 0, -1.0);
+            while let Some(i) = m.next().unwrap() {
+                match i {
+                    Item::Picture {
+                        at, width, height, ..
+                    } => {
+                        assert!(at >= last, "{name}: {at} after {last}");
+                        last = at;
+                        pictures += 1;
+                        // As the system gives memory: rows longer than the picture.
+                        let (w, h) = (width as usize, height as usize);
+                        let strides = [w.next_multiple_of(64), (w.div_ceil(2) * 2).next_multiple_of(64)];
+                        let rows = [h, h.div_ceil(2)];
+                        let mut a = vec![0u8; strides[0] * rows[0]];
+                        let mut b = vec![0u8; strides[1] * rows[1]];
+                        let planes = [a.as_mut_ptr(), b.as_mut_ptr()];
+                        assert!(
+                            unsafe { m.picture_into(planes, strides.map(|s| s as i32), rows) },
+                            "{name}"
+                        );
+                    }
+                    Item::Sound { samples: s, .. } => samples += s.len() / 2,
+                }
+            }
+            let reached = m.seek(facts.duration / 2.0, true).unwrap();
+            assert!(
+                reached.is_some_and(|t| t <= facts.duration / 2.0 + 0.1),
+                "{name}: {reached:?}"
+            );
+            // A piece of sound of the same time may come first.
+            let soon = (0..8).any(|_| matches!(m.next().unwrap(), Some(Item::Picture { .. })));
+            assert!(soon, "{name}");
+            let p = picture(&f, 256).unwrap_or_else(|| panic!("{name}: no picture"));
+            let (w, h) = (CGImage::width(Some(&p)), CGImage::height(Some(&p)));
+            assert!(
+                w.max(h) <= 256 && (w as f64 / h as f64 - facts.size.w / facts.size.h).abs() < 0.03,
+                "{name}"
+            );
+            println!(
+                "{name}: {} {} {} {:.2} s, {} x {}, turned {}, {pictures} pictures, {samples} samples, picture {w} x {h}",
+                facts.container,
+                facts.video,
+                facts.audio,
+                facts.duration,
+                facts.size.w,
+                facts.size.h,
+                facts.quarters
+            );
+            assert!(pictures > 0);
+            assert_eq!(samples > 0, facts.sound, "{name}");
+        }
+        let (version, license) = ffmpeg();
+        println!("FFmpeg {version}, {license}");
+        assert!(license.starts_with("LGPL version 2.1"));
+    }
+}

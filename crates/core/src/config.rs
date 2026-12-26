@@ -232,6 +232,9 @@ config! {
     thumbnail_cache: bool = true;
     /// The most space the kept thumbnails may take, in GiB. The oldest ones go first.
     thumbnail_cache_gib: f64 = 2.0;
+    /// Loudness of videos from 0 to 1, and whether they are silent.
+    video_volume: f64 = 1.0;
+    video_muted: bool = false;
     /// What a start without a photo opens: last, pictures, folder or nothing.
     start_in: StartIn = StartIn::Last;
     /// The folder for `start_in = folder`.
@@ -284,6 +287,7 @@ config! {
 impl Config {
     fn sanitize(&mut self) {
         self.memory_cap_gib = self.memory_cap_gib.clamp(1.0, 64.0);
+        self.video_volume = self.video_volume.clamp(0.0, 1.0);
         self.thumbnail_cache_gib = self.thumbnail_cache_gib.clamp(0.05, 64.0);
         self.swipe_distance = self.swipe_distance.max(1.0);
         self.slideshow_time = self.slideshow_time.max(0.5);

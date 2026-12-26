@@ -244,6 +244,7 @@ pub fn start(a: &'static App) -> bool {
         "grid" => grid(&mut s),
         "edit" => edit(&mut s),
         "video" => video(&mut s),
+        "film" => film(&mut s),
         "dialogs" => dialogs(&mut s),
         "adjust" => adjust(&mut s),
         "studio" => studio(&mut s),
@@ -1065,6 +1066,225 @@ fn dialogs(s: &mut Vec<Step>) {
             0.6
         }));
     }
+}
+
+/// How much of the middle of two pictures of the window differs.
+fn changed(a: &Shot, b: &Shot) -> f64 {
+    if (a.w, a.h) != (b.w, b.h) {
+        return 1.0;
+    }
+    let (mut n, mut all) = (0, 0);
+    for y in (a.h / 4..a.h * 3 / 4).step_by(7) {
+        for x in (a.w / 4..a.w * 3 / 4).step_by(7) {
+            let (p, q) = (a.at(x, y), b.at(x, y));
+            all += 1;
+            n += (0..3).any(|i| p[i].abs_diff(q[i]) > 12) as usize;
+        }
+    }
+    n as f64 / all.max(1) as f64
+}
+
+/// The opened file has to be a video of four seconds, followed by one that lies on its side.
+fn film(s: &mut Vec<Step>) {
+    thread_local! { static WAS: RefCell<Option<Shot>> = RefCell::default(); }
+    let bar = |a: &App| a.film_bar_for_test();
+    s.push(Box::new(|a| {
+        let (p, (seen, playing, _)) = (a.probe(), a.motion_for_test());
+        check(
+            p.shown.is_some() && !p.failed && seen && !playing,
+            format!("the video shows a picture of {:?} and a button", p.size),
+        );
+        check(
+            !a.video_runs() && a.film_for_test().is_none(),
+            "it does not play by itself",
+        );
+        WAS.set(shoot(a, "picture"));
+        key(a, 8, "c", false, false);
+        0.3
+    }));
+    s.push(Box::new(|a| {
+        check(!a.is_cropping_for_test(), "a video cannot be cropped");
+        shoot(a, "refused");
+        key(a, 35, "p", false, false);
+        T.set(now());
+        0.05
+    }));
+    s.push(Box::new(|a| {
+        if !a.video_runs() && now() - T.get() < 6.0 {
+            return -0.02;
+        }
+        check(
+            a.video_runs(),
+            format!("P plays it after {:.0} ms", (now() - T.get()) * 1e3),
+        );
+        println!("     with sound: {}", a.video_sounds());
+        0.8
+    }));
+    s.push(Box::new(move |a| {
+        let (at, length, ended) = a.film_for_test().unwrap_or_default();
+        check(
+            at > 0.4 && at < 1.5 && !ended,
+            format!("it is at {at:.2} of {length:.2} s"),
+        );
+        let now = shoot(a, "playing");
+        let d = WAS.with_borrow(|w| w.as_ref().zip(now.as_ref()).map(|(w, n)| changed(w, n)));
+        check(
+            d.is_some_and(|d| d > 0.02),
+            format!("the window shows another picture ({d:.3?})"),
+        );
+        key(a, 49, " ", false, false);
+        0.3
+    }));
+    s.push(Box::new(move |a| {
+        let (at, ..) = a.film_for_test().unwrap_or_default();
+        T.set(at);
+        let (seen, pause, text, part) = bar(a);
+        check(
+            !a.video_runs() && seen && !pause,
+            format!("Space stops it, the bar says {text} at {part:.2}"),
+        );
+        WAS.set(shoot(a, "paused"));
+        0.3
+    }));
+    s.push(Box::new(move |a| {
+        let (at, ..) = a.film_for_test().unwrap_or_default();
+        check(at == T.get(), "it stands");
+        // The slider while it is dragged, then let go.
+        a.film_slider(0.7, false);
+        a.film_slider(0.75, true);
+        0.5
+    }));
+    s.push(Box::new(move |a| {
+        let (at, length, _) = a.film_for_test().unwrap_or_default();
+        check(
+            (at - 0.75 * length).abs() < 0.1,
+            format!("the slider moved it to {at:.2}"),
+        );
+        let now = shoot(a, "moved");
+        let d = WAS.with_borrow(|w| w.as_ref().zip(now.as_ref()).map(|(w, n)| changed(w, n)));
+        check(
+            d.is_some_and(|d| d > 0.005),
+            format!("and its picture is there while it stands ({d:.3?})"),
+        );
+        key(a, 123, "", false, false);
+        0.4
+    }));
+    s.push(Box::new(move |a| {
+        let (at, ..) = a.film_for_test().unwrap_or_default();
+        check(at < 0.1, format!("the left arrow goes back, to {at:.2}"));
+        check(a.probe().index == 0, "and not to another file");
+        key(a, 46, "m", false, false);
+        key(a, 125, "", false, false);
+        let (volume, muted) = a.film_sound_for_test();
+        check(
+            muted && (volume - 0.9).abs() < 1e-6,
+            format!("M and the down arrow: {volume:.1}, silent {muted}"),
+        );
+        key(a, 126, "", false, false);
+        let (volume, muted) = a.film_sound_for_test();
+        check(!muted && volume == 1.0, "the up arrow turns the sound on again");
+        a.film_slider(0.8, true);
+        key(a, 49, " ", false, false);
+        // Larger, and it goes on.
+        key(a, 24, "+", false, false);
+        T.set(now());
+        0.4
+    }));
+    s.push(Box::new(move |a| {
+        check(
+            a.probe().zoom > 1.0 && a.video_runs(),
+            format!("it plays on when it is made larger, {:.2}", a.probe().zoom),
+        );
+        shoot(a, "larger");
+        0.0
+    }));
+    s.push(Box::new(move |a| {
+        let (at, length, ended) = a.film_for_test().unwrap_or_default();
+        if !ended && now() - T.get() < 6.0 {
+            return -0.05;
+        }
+        let (seen, pause, text, _) = bar(a);
+        check(
+            ended && (at - length).abs() < 0.3,
+            format!("it ends at {at:.2} of {length:.2}"),
+        );
+        check(
+            seen && !pause && !a.video_runs(),
+            format!("and stays there with its bar: {text}"),
+        );
+        shoot(a, "end");
+        key(a, 49, " ", false, false);
+        T.set(now());
+        0.6
+    }));
+    s.push(Box::new(move |a| {
+        let (at, _, ended) = a.film_for_test().unwrap_or_default();
+        check(
+            a.video_runs() && !ended && at < 1.2,
+            format!("Space plays it once more, at {at:.2}"),
+        );
+        key(a, 53, "\u{1b}", false, false);
+        0.5
+    }));
+    s.push(Box::new(move |a| {
+        check(
+            a.film_for_test().is_none() && a.probe().visible,
+            "Esc goes back to the picture",
+        );
+        check(!bar(a).0, "without the bar");
+        shoot(a, "back");
+        // The next one lies on its side.
+        key(a, 124, "", false, false);
+        0.8
+    }));
+    s.push(Box::new(move |a| {
+        let p = a.probe();
+        check(
+            p.index == 1 && p.size.h > p.size.w,
+            format!("the next video stands upright: {:?}", p.size),
+        );
+        WAS.set(shoot(a, "upright"));
+        key(a, 35, "p", false, false);
+        T.set(now());
+        0.05
+    }));
+    s.push(Box::new(|a| {
+        if !a.video_runs() && now() - T.get() < 6.0 {
+            return -0.02;
+        }
+        check(a.video_runs(), "and plays");
+        // The first picture of the video is the same as the still one only in its place.
+        key(a, 49, " ", false, false);
+        a.film_slider(0.1, true);
+        0.5
+    }));
+    s.push(Box::new(move |a| {
+        let now = shoot(a, "upright-video");
+        let d = WAS.with_borrow(|w| w.as_ref().zip(now.as_ref()).map(|(w, n)| changed(w, n)));
+        check(
+            d.is_some_and(|d| d < 0.2),
+            format!("in the same place and the same way up ({d:.3?})"),
+        );
+        key(a, 124, "", false, false);
+        key(a, 124, "", false, false);
+        0.5
+    }));
+    s.push(Box::new(move |a| {
+        check(
+            a.film_for_test().is_some(),
+            "arrows belong to the video while it is open",
+        );
+        key(a, 53, "\u{1b}", false, false);
+        key(a, 121, "", false, false);
+        0.6
+    }));
+    s.push(Box::new(move |a| {
+        check(
+            a.film_for_test().is_none() && a.probe().index == 2,
+            "Page Down goes to the next file",
+        );
+        0.0
+    }));
 }
 
 /// The opened photo has to contain a video.

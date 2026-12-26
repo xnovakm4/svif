@@ -281,6 +281,7 @@ struct Ui {
     text: PhotoText,
     video: Retained<ui::widgets::Plain>,
     motion: MotionButton,
+    film: ui::film::FilmBar,
     tip: Tip,
     crop: Crop,
     studio: StudioBar,
@@ -308,6 +309,8 @@ pub struct App {
     watcher: RefCell<Option<notify::RecommendedWatcher>>,
     settings: PathBuf,
     playing: RefCell<Option<edits::Playing>>,
+    /// The loudness of videos changed and is not in the settings yet.
+    film_sound_changed: Cell<bool>,
     /// Keeps the display on during the slideshow.
     awake: RefCell<Option<Retained<ProtocolObject<dyn NSObjectProtocol>>>>,
     /// Applications in the menu that is open.
@@ -428,6 +431,7 @@ impl App {
                     v
                 },
                 motion: MotionButton::new(mtm),
+                film: ui::film::FilmBar::new(mtm),
                 tip: Tip::new(mtm),
                 crop: Crop::new(mtm),
                 studio: StudioBar::new(mtm),
@@ -443,11 +447,12 @@ impl App {
                 timer,
             }
         };
-        let views: [&NSView; 21] = [
+        let views: [&NSView; 22] = [
             &ui.metal,
             &ui.video,
             &ui.text.view,
             &ui.motion.view,
+            &ui.film.view,
             &ui.crop.view,
             &ui.studio.view,
             &ui.studio.field,
@@ -570,6 +575,7 @@ impl App {
             watcher: RefCell::new(None),
             settings,
             playing: RefCell::new(None),
+            film_sound_changed: Cell::new(false),
             awake: RefCell::new(None),
             apps: RefCell::new(vec![]),
             copies: Cell::new(0),
@@ -1345,7 +1351,10 @@ impl App {
 
     /// Puts the best available version of the current image on screen.
     fn show_current(&'static self, event: f64) {
-        let Some(id) = self.m.borrow().list.current().map(|c| c.id) else {
+        // The video of a file that is gone or no longer the current one.
+        let current = self.m.borrow().list.current().map(|c| c.id);
+        self.stop_video_of_other(current);
+        let Some(id) = current else {
             self.m.borrow_mut().shown = None;
             self.loader.set_shown(None);
             return self.sync_empty();
@@ -1438,7 +1447,7 @@ impl App {
 
     /// The image or its placement changed because of one event: draw now.
     fn view_changed(&'static self, event: f64) {
-        self.stop_video();
+        self.move_video();
         self.picture_changed(event);
     }
 
@@ -1454,7 +1463,7 @@ impl App {
 
     /// It changes continuously: draw with the next refresh of the display.
     fn view_moving(&'static self, event: f64) {
-        self.stop_video();
+        self.move_video();
         self.draw_crop();
         self.draw_studio();
         self.event.set(event);
@@ -2245,10 +2254,13 @@ impl App {
             let m = self.m.borrow();
             let free = m.visible && !m.grid && m.is_free() && m.slide_at.is_none();
             let info = m.list.current().and_then(|c| m.infos.get(&c.id));
-            free && info.is_some_and(|i| i.motion.is_some())
+            free && info.is_some_and(|i| i.motion.is_some() || i.video.is_some())
         };
         let b = &self.ui.motion;
-        b.set_playing(self.is_playing(), on && !b.view.isHidden() && !reduce_motion());
+        b.set_playing(
+            self.is_playing() && !self.film_stands(),
+            on && !b.view.isHidden() && !reduce_motion(),
+        );
         b.view.setHidden(!on);
         self.place_over_photo();
     }
@@ -2374,6 +2386,9 @@ impl App {
                 _ => self.end_studio(),
             }
         }
+        if Self::changes_picture(c) && self.on_video() {
+            return self.hud(tr().not_for_video);
+        }
         match c {
             Open => return self.choose(),
             Grid => {
@@ -2458,6 +2473,7 @@ impl App {
             ShowPictures => return self.show_kind(Kind::Pictures),
             ShowRaw => return self.show_kind(Kind::Raw),
             ShowDrawings => return self.show_kind(Kind::Drawings),
+            ShowVideos => return self.show_kind(Kind::Videos),
             Find => return self.start_search(),
             Parent => return self.open_parent(),
             _ => {}
@@ -2497,6 +2513,10 @@ impl App {
             History => return self.toggle_history(),
             Revert => return self.revert(),
             Play => return self.play(),
+            Mute => {
+                let muted = self.cfg(|c| c.video_muted);
+                return self.film_sound(None, Some(!muted));
+            }
             Copy => return self.copy(),
             CopyImage => return self.copy_image(),
             Print => return self.print(),
@@ -2892,6 +2912,7 @@ impl App {
             ShowPictures => Some(m.kind == Kind::Pictures),
             ShowRaw => Some(m.kind == Kind::Raw),
             ShowDrawings => Some(m.kind == Kind::Drawings),
+            ShowVideos => Some(m.kind == Kind::Videos),
             Adjust => Some(m.adjusting),
             Retouch => Some(m.studio.is_some() && m.tools.is_retouching()),
             Draw => Some(m.studio.is_some() && !m.tools.is_retouching()),
@@ -2913,7 +2934,7 @@ impl App {
             | Memory4 | Memory8 | Blur | AutoUpdate | RememberEdits | KeepThumbs | StartLast
             | StartPictures | StartFolder | StartNothing | PhotoText | SettingsFile => true,
             SortName | SortDate | SortSize | SortType | SortReverse | ShowAll | ShowPictures | ShowRaw
-            | ShowDrawings => true,
+            | ShowDrawings | ShowVideos => true,
             Window | Grid | Install | Update | FileTypes | Help | Find => m.visible && mine,
             Parent => m.visible && mine && m.around.up.is_some(),
             Next | Prev | First | Last => m.visible && mine && !(m.list.is_empty() && m.folders.is_empty()),
@@ -2923,6 +2944,13 @@ impl App {
             | FlipDown | Adjust | AdjustReset | Auto | ToneColor | ToneMono | ToneSepia | Negative
             | CopyImage | Print | OpenWith | Slideshow | History
                 if m.marked().is_some() =>
+            {
+                false
+            }
+            _ if Self::changes_picture(c)
+                && m.list
+                    .current()
+                    .is_some_and(|f| svif_core::list::is_video(&f.file.path)) =>
             {
                 false
             }
@@ -2938,6 +2966,43 @@ impl App {
             NSControlStateValueOff
         });
         enabled
+    }
+
+    /// What works with the pixels of a photo, a video has none to work with.
+    fn changes_picture(c: Command) -> bool {
+        use Command::*;
+        matches!(
+            c,
+            Crop | Resize
+                | Canvas
+                | Retouch
+                | Draw
+                | RotateLeft
+                | RotateRight
+                | FlipAcross
+                | FlipDown
+                | Adjust
+                | AdjustReset
+                | Auto
+                | ToneColor
+                | ToneMono
+                | ToneSepia
+                | Negative
+                | Save
+                | Revert
+                | History
+                | CopyImage
+                | Print
+        )
+    }
+
+    fn on_video(&self) -> bool {
+        let m = self.m.borrow();
+        // Also its tile in the window with folders, but not a folder that is marked there.
+        m.marked().is_none()
+            && m.list
+                .current()
+                .is_some_and(|f| svif_core::list::is_video(&f.file.path))
     }
 
     // ---- Keys -----------------------------------------------------------------------------------
@@ -2976,6 +3041,9 @@ impl App {
             return self.studio_key(e);
         }
         if self.m.borrow().grid && self.grid_key(e) {
+            return;
+        }
+        if self.film_key(e) {
             return;
         }
         let shift = mods.contains(NSEventModifierFlags::Shift);
@@ -3056,6 +3124,7 @@ impl App {
                     "u" => once(History),
                     "z" => once(Revert),
                     "p" => once(Play),
+                    "m" if self.is_film() => once(Mute),
                     "m" => once(if shift { FlipDown } else { FlipAcross }),
                     "e" => once(if shift { Auto } else { Adjust }),
                     "w" => once(OpenWith),
@@ -3219,6 +3288,7 @@ impl App {
             self.moves.set((since, n.saturating_add(1)));
         }
         self.hover_tip(self.at(e));
+        self.stir_film();
         self.pointer_at(e.timestamp(), self.at(e), NSEvent::pressedMouseButtons() != 0);
         self.ui
             .top
@@ -3634,7 +3704,11 @@ define_class!(
 
         #[unsafe(method(applicationWillTerminate:))]
         fn terminating(&self, _n: &NSNotification) {
-            with(|a| a.stop_video());
+            // Nothing that is put off runs any more.
+            with(|a| {
+                a.stop_video();
+                a.keep_film_sound();
+            });
             NSApplication::sharedApplication(self.mtm()).setPresentationOptions(NSApplicationPresentationOptions::empty());
         }
     }
@@ -3652,6 +3726,23 @@ define_class!(
                     a.sync_bottom();
                 });
             }
+        }
+
+        #[unsafe(method(svifFilmPlace:))]
+        fn film_place(&self, sender: &NSSlider) {
+            let v = sender.doubleValue() / ui::film::STEPS;
+            // The last one comes when the button goes up.
+            let last = NSApplication::sharedApplication(self.mtm())
+                .currentEvent()
+                .is_some_and(|e| e.r#type() == NSEventType::LeftMouseUp);
+            with(|a| a.film_slider(v, last));
+        }
+
+        #[unsafe(method(svifFilmVolume:))]
+        fn film_volume(&self, sender: &NSSlider) {
+            let v = sender.doubleValue();
+            // It shows nothing while the sound is off, any place on it turns the sound on.
+            with(|a| a.film_sound(Some(v), (v > 0.0).then_some(false)));
         }
 
         #[unsafe(method(svifZoom:))]
@@ -3687,6 +3778,35 @@ define_class!(
                 // The system flipped the button by itself, put it back in line.
                 a.sync_history();
             });
+        }
+
+        /// The usual window, with the notice that the license of FFmpeg asks for.
+        #[unsafe(method(svifAbout:))]
+        fn about(&self, _sender: &AnyObject) {
+            let (version, license) = crate::media::ffmpeg();
+            let text = format!("{}\nFFmpeg {version}, {license}", tr().uses_ffmpeg);
+            let text = NSAttributedString::from_nsstring(&ns(&text));
+            let options = NSDictionary::<NSString, AnyObject>::from_slices(
+                &[unsafe { NSAboutPanelOptionCredits }],
+                &[&*text as &AnyObject],
+            );
+            let app = NSApplication::sharedApplication(self.mtm());
+            unsafe { app.orderFrontStandardAboutPanelWithOptions(&options) };
+        }
+
+        /// The licenses of everything inside, they are files of the application.
+        #[unsafe(method(svifLicenses:))]
+        fn licenses(&self, _sender: &AnyObject) {
+            let file = NSBundle::mainBundle()
+                .resourceURL()
+                .and_then(|u| u.URLByAppendingPathComponent(ns_string!("THIRD_PARTY_LICENSES.txt")));
+            let found = file.is_some_and(|f| {
+                f.path().is_some_and(|p| std::path::Path::new(&p.to_string()).exists())
+                    && NSWorkspace::sharedWorkspace().openURL(&f)
+            });
+            if !found {
+                with(|a| a.hud(tr().no_licenses));
+            }
         }
 
         #[unsafe(method(svifOpenWith:))]
@@ -3751,7 +3871,7 @@ define_class!(
 
         #[unsafe(method(validateMenuItem:))]
         fn validate(&self, i: &NSMenuItem) -> bool {
-            if i.action() == Some(sel!(svifOpenWith:)) {
+            if [sel!(svifOpenWith:), sel!(svifAbout:), sel!(svifLicenses:)].iter().any(|s| i.action() == Some(*s)) {
                 true
             } else if i.action() == Some(sel!(svifLanguage:)) {
                 menu::mark_language(i);
@@ -3817,6 +3937,15 @@ impl App {
     }
     pub fn strip(&self) -> &crate::ui::top::StripView {
         &self.ui.top.strip
+    }
+    pub fn film_bar_for_test(&self) -> (bool, bool, String, f64) {
+        self.ui.film.state()
+    }
+    pub fn film_sound_for_test(&self) -> (f64, bool) {
+        self.cfg(|c| (c.video_volume, c.video_muted))
+    }
+    pub fn is_cropping_for_test(&self) -> bool {
+        self.is_cropping()
     }
     pub fn motion_for_test(&self) -> (bool, bool, NSRect) {
         self.ui.motion.state()
