@@ -79,6 +79,9 @@ listed in orange over the photo.
 | M, Shift+M | flip horizontally, vertically |
 | C | crop |
 | R | resize |
+| Shift+R | size of the canvas |
+| J | retouch |
+| N | draw |
 | E | light and colors |
 | Shift+E | improve automatically |
 | Cmd+Z, Shift+Cmd+Z | undo, redo |
@@ -88,6 +91,25 @@ listed in orange over the photo.
 While cropping, keys 1 to 8 choose the ratio (1 is free) and 9 opens a menu of common sizes, such as
 1920 × 1080 pixels. X turns the rectangle, arrows
 move it (with Shift faster), Enter crops and Esc cancels.
+
+### Retouching and drawing
+
+J opens the brushes and N the tools for drawing, both are in one bar at the bottom. Keys 1 to 9 and 0 choose a tool in
+the order of the bar, [ and ] or the slider change its size, the wheel zooms, and Enter or Esc puts the tools away.
+
+- **Healing brush.** Paint over a spot or a scratch. When you let go, Svif takes the texture from a similar place nearby
+  and the colors from around. Several short strokes work better than a long one over different things.
+- **Clone brush.** Option+click where to copy from, then paint. The distance stays the same until the next Option+click.
+- **Red eyes.** Click a pupil with a brush a little larger than it. Only red places change.
+- **Pen, line, arrow, rectangle, ellipse.** Drag. With Shift lines go in steps of 45° and shapes have equal sides.
+- **Text.** Click and write. Enter or a click elsewhere finishes it, Shift+Enter starts a new line, Esc drops it.
+  A click on a text with this tool changes it.
+
+Brushes have the same size on the screen at any zoom, so on a photo zoomed in they are finer. Drawings can be chosen with
+the first tool, moved, changed by their corners, colored and removed with Delete, until a copy is saved. They
+belong to the photo: turning and cropping takes them along.
+
+**Canvas size** (Shift+R) adds space around the photo in a chosen color, for example a border or a square.
 
 ### Light and colors
 

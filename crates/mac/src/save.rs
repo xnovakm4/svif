@@ -8,11 +8,13 @@ use objc2_core_graphics::*;
 use objc2_image_io::*;
 use objc2_metal::MTLBuffer;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use svif_core::edit::{Edit, Recipe, format};
-use svif_core::geom::{Rect, Size};
+use svif_core::geom::{Affine, Rect, Size};
 use svif_core::lang::{fill, tr};
 use svif_core::orientation::Orientation;
+use svif_core::retouch::{Painter, Stroke, Surface};
 
 const QUALITY: f64 = 0.93;
 
@@ -52,8 +54,14 @@ fn area(w: f64, h: f64) -> CGRect {
 /// Above this many pixels the steps in between have eight bits, sixteen would not fit.
 const DEEP_PIXELS: f64 = 110e6;
 
-/// Colours, sharpness and straightening, by the same code as on screen.
-fn develop(gpu: &Gpu, image: &CGImage, file: Size, r: &Recipe) -> Option<CFRetained<CGImage>> {
+/// Retouching, colours, sharpness and straightening, by the same code as on screen.
+fn develop(
+    gpu: &Gpu,
+    image: &CGImage,
+    file: Size,
+    r: Option<&Recipe>,
+    strokes: &[Arc<Stroke>],
+) -> Option<CFRetained<CGImage>> {
     let (w, h) = (CGImage::width(Some(image)), CGImage::height(Some(image)));
     let deep = (w * h) as f64 <= DEEP_PIXELS;
     let opaque = is_clear(image);
@@ -73,6 +81,22 @@ fn develop(gpu: &Gpu, image: &CGImage, file: Size, r: &Recipe) -> Option<CFRetai
     let c = over(&buffer, w, h, row)?;
     CGContext::draw_image(Some(&c), area(w as f64, h as f64), Some(image));
     drop(c);
+    if !strokes.is_empty() {
+        // Nobody else has the memory yet.
+        let data = unsafe { std::slice::from_raw_parts_mut(buffer.contents().as_ptr() as *mut u8, row * h) };
+        let mut s = Surface {
+            data,
+            w,
+            h,
+            row,
+            deep,
+            opaque,
+        };
+        Painter::default().paint(&mut s, strokes, w as f64 / file.w)?;
+    }
+    let Some(r) = r else {
+        return CGBitmapContextCreateImage(Some(&*over(&buffer, w, h, row)?));
+    };
     let source = Pixels {
         buffer,
         w,
@@ -106,9 +130,11 @@ fn render(gpu: &Gpu, s: &Source, edit: &Edit, deep: bool, alpha: bool) -> Option
     });
     // New colours may need more than the space of the original has, on screen they have it.
     let own = own.filter(|s| edit.look.is_empty() || s.is_wide_gamut_rgb());
-    let image = match edit.recipe(s.orientation) {
-        Some(r) => develop(gpu, &original, s.size, &r)?,
-        None => original,
+    let recipe = edit.recipe(s.orientation);
+    let image = if recipe.is_some() || !edit.strokes.is_empty() {
+        develop(gpu, &original, s.size, recipe.as_ref(), &edit.strokes)?
+    } else {
+        original
     };
     let info = if alpha {
         CGImageAlphaInfo::PremultipliedLast.0
@@ -135,9 +161,29 @@ fn render(gpu: &Gpu, s: &Source, edit: &Edit, deep: bool, alpha: bool) -> Option
         CGContext::set_rgb_fill_color(Some(&c), 1.0, 1.0, 1.0, 1.0);
         CGContext::fill_rect(Some(&c), area(out.w, out.h));
     }
+    let place = placement(o, whole, part, out);
+    if let Some(color) = edit.canvas {
+        let [r, g, b] = color.map(|v| v as f64 / 255.0);
+        CGContext::save_g_state(Some(&c));
+        // Only around, a transparent image stays transparent.
+        CGContext::add_rect(Some(&c), area(out.w, out.h));
+        CGContext::add_rect(Some(&c), CGRectApplyAffineTransform(area(1.0, 1.0), place));
+        CGContext::eo_clip(Some(&c));
+        CGContext::set_fill_color_with_color(Some(&c), Some(&CGColor::new_srgb(r, g, b, 1.0)));
+        CGContext::fill_rect(Some(&c), area(out.w, out.h));
+        CGContext::restore_g_state(Some(&c));
+    }
+    CGContext::save_g_state(Some(&c));
     CGContext::set_interpolation_quality(Some(&c), CGInterpolationQuality::High);
-    CGContext::concat_ctm(Some(&c), placement(o, whole, part, out));
+    CGContext::concat_ctm(Some(&c), place);
     CGContext::draw_image(Some(&c), area(1.0, 1.0), Some(&image));
+    CGContext::restore_g_state(Some(&c));
+    let up = Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, out.h]);
+    crate::marks::draw(
+        &c,
+        edit.marks.iter(),
+        edit.placement(s.size, s.orientation).then(up),
+    );
     CGBitmapContextCreateImage(Some(&c))
 }
 
@@ -343,6 +389,134 @@ mod tests {
             .iter()
             .collect();
         (s.size, text)
+    }
+
+    fn pixels(i: &CGImage) -> (usize, usize, Vec<u8>) {
+        let (w, h) = (CGImage::width(Some(i)), CGImage::height(Some(i)));
+        let mut px = vec![0u8; w * h * 4];
+        unsafe {
+            let c = CGBitmapContextCreate(
+                px.as_mut_ptr().cast(),
+                w,
+                h,
+                8,
+                w * 4,
+                Some(&display_p3()),
+                CGImageAlphaInfo::PremultipliedLast.0,
+            )
+            .unwrap();
+            CGContext::draw_image(Some(&c), area(w as f64, h as f64), Some(i));
+        }
+        (w, h, px)
+    }
+
+    /// Only for looking at the result: SVIF_HEAL=photo.jpg.
+    #[test]
+    #[ignore]
+    fn look_at_healing() {
+        use svif_core::geom::Point;
+        use svif_core::mark::{Figure, Mark};
+        use svif_core::retouch::{Kind, Stroke};
+        let from = std::path::PathBuf::from(std::env::var_os("SVIF_HEAL").unwrap());
+        let gpu = Gpu::new().unwrap();
+        let (dirty, clean) = (from.with_extension("dirty.png"), from.with_extension("clean.png"));
+        let lines = [
+            vec![Point::new(1400.0, 1500.0)],
+            vec![
+                Point::new(600.0, 900.0),
+                Point::new(1000.0, 1300.0),
+                Point::new(1900.0, 1200.0),
+            ],
+            vec![Point::new(2300.0, 150.0), Point::new(2500.0, 700.0)],
+            vec![Point::new(1500.0, 300.0)],
+        ];
+        let mut e = Edit::default();
+        for l in &lines {
+            e.marks.push(Arc::new(Mark {
+                figure: Figure::Pen(l.clone()),
+                place: Affine::scale(1.0, 1.0),
+                width: if l.len() == 1 { 60.0 } else { 14.0 },
+                color: [240, 240, 235],
+                filled: false,
+            }));
+        }
+        save(&gpu, &from, &e, &dirty).unwrap();
+        let mut e = Edit::default();
+        for l in lines {
+            e.strokes.push(Arc::new(Stroke {
+                kind: Kind::Heal,
+                radius: if l.len() == 1 { 48.0 } else { 18.0 },
+                points: l,
+                from: None,
+            }));
+        }
+        save(&gpu, &dirty, &e, &clean).unwrap();
+    }
+
+    /// Strokes and marks sit at the same place of the photo, whatever its orientation and turns.
+    #[test]
+    fn painting_follows_the_photo() {
+        use svif_core::geom::Point;
+        use svif_core::mark::{Figure, Mark};
+        use svif_core::retouch::{Kind, Stroke};
+        let d = std::env::temp_dir().join(format!("svif-paint-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let gpu = Gpu::new().unwrap();
+        for v in 1..=8 {
+            let from = d.join(format!("{v}.png"));
+            sample(&from, "public.png", v);
+            let s = Source::open(&from).unwrap();
+            let shown = s.orientation.apply(s.size);
+            let mut e = Edit::default();
+            // Blue from the left lower quarter is cloned into the red one.
+            e.strokes.push(Arc::new(Stroke {
+                kind: Kind::Clone,
+                points: vec![Point::new(20.0, 12.0)],
+                radius: 6.0,
+                from: Some(Point::new(0.0, 24.0)),
+            }));
+            // Drawn into what is seen, over the middle of the green quarter of the file.
+            let place = e.placement(s.size, s.orientation);
+            let at = place.apply(Point::new(60.0, 12.0));
+            e.marks.push(Arc::new(Mark {
+                figure: Figure::Box(Rect::new(at.x - 4.0, at.y - 4.0, 8.0, 8.0)),
+                place: place.inverse(),
+                width: 1.0,
+                color: [0, 0, 0],
+                filled: true,
+            }));
+            e.rotate(v as u8 % 4, shown);
+            e.turn_over(v % 3 == 0, shown);
+            let r = e.result(shown);
+            e.extend(
+                Rect::new(-10.0, -20.0, r.w + 15.0, r.h + 20.0),
+                [255, 0, 0],
+                shown,
+            );
+            e.settle(shown);
+            let (w, h, px) = pixels(&picture(&gpu, &from, &e).unwrap());
+            assert_eq!((w as f64, h as f64), (r.w + 15.0, r.h + 20.0));
+            let p = e.placement(s.size, s.orientation);
+            let get = |x: f64, y: f64| {
+                let o = (y as usize * w + x as usize) * 4;
+                [px[o], px[o + 1], px[o + 2]].map(|v| v > 128)
+            };
+            let file = |x, y| {
+                let q = p.apply(Point::new(x, y));
+                get(q.x, q.y)
+            };
+            assert_eq!(file(20.0, 12.0), [false, false, true], "{v} cloned");
+            assert_eq!(file(4.0, 4.0), [true, false, false], "{v} the rest");
+            assert_eq!(file(60.0, 12.0), [false; 3], "{v} drawn");
+            assert_eq!(file(70.0, 12.0), [false, true, false], "{v} beside");
+            assert_eq!(get(3.0, 3.0), [true, false, false], "{v} canvas");
+            // A file of another size is refused.
+            sample(&from, "public.png", v % 8 + 1);
+            let same = Source::open(&from).unwrap();
+            let same = same.orientation.apply(same.size) == shown;
+            assert_eq!(picture(&gpu, &from, &e).is_ok(), same, "{v}");
+        }
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

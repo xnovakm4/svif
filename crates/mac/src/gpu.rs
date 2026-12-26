@@ -10,7 +10,7 @@ use objc2_metal::*;
 use objc2_metal_performance_shaders::*;
 use std::ptr::NonNull;
 use std::sync::{Arc, OnceLock};
-use svif_core::draw::{Resample, mapping, resample, visible_pixels};
+use svif_core::draw::{PixelRect, Resample, mapping, resample, visible_pixels};
 use svif_core::geom::{Rect, Size};
 use svif_core::orientation::Orientation;
 
@@ -35,6 +35,8 @@ struct Pipelines {
     nearest: Pipeline,
     bicubic: Pipeline,
     buffer: Pipeline,
+    over: Pipeline,
+    fill: Pipeline,
 }
 
 pub struct Gpu {
@@ -72,7 +74,7 @@ pub struct Picture {
 }
 
 // Metal resources may be used from any thread; the pixels are written before the picture is
-// published and never again.
+// published and never again. Only retouching changes its own copy, see `retouch`.
 unsafe impl Send for Picture {}
 unsafe impl Sync for Picture {}
 
@@ -111,6 +113,10 @@ pub struct Scene<'a> {
     pub pixel_zoom: f64,
     /// The view is still moving; huge images then use fewer samples.
     pub moving: bool,
+    /// What `clip` has where the image does not reach, in linear light.
+    pub canvas: Option<[f32; 4]>,
+    /// Drawn over the image, and where it goes.
+    pub over: Option<(&'a Texture, Rect)>,
 }
 
 impl Gpu {
@@ -155,7 +161,15 @@ impl Gpu {
             let d = MTLRenderPipelineDescriptor::new();
             d.setVertexFunction(lib.newFunctionWithName(&NSString::from_str("vs")).as_deref());
             d.setFragmentFunction(lib.newFunctionWithName(&NSString::from_str(name)).as_deref());
-            unsafe { d.colorAttachments().objectAtIndexedSubscript(0) }.setPixelFormat(TARGET);
+            let a = unsafe { d.colorAttachments().objectAtIndexedSubscript(0) };
+            a.setPixelFormat(TARGET);
+            if name == "fs_over" {
+                a.setBlendingEnabled(true);
+                a.setSourceRGBBlendFactor(MTLBlendFactor::One);
+                a.setSourceAlphaBlendFactor(MTLBlendFactor::One);
+                a.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+                a.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+            }
             self.device
                 .newRenderPipelineStateWithDescriptor_error(&d)
                 .map_err(|e| e.localizedDescription().to_string())
@@ -165,6 +179,8 @@ impl Gpu {
             nearest: make("fs_nearest")?,
             bicubic: make("fs_bicubic")?,
             buffer: make("fs_buffer")?,
+            over: make("fs_over")?,
+            fill: make("fs_fill")?,
         })
     }
 
@@ -302,23 +318,48 @@ impl Gpu {
         let Some(e) = cb.renderCommandEncoderWithDescriptor(&clear_pass(target)) else {
             return;
         };
-        if let Some(s) = scene
-            && let Some(v) = visible_pixels(s.image, screen)
-            && let Some(c) = v.within(s.clip)
-        {
-            // Inside the target by construction; a rectangle reaching out would be invalid.
+        // Inside the target by construction; a rectangle reaching out would be invalid.
+        let only = |c: PixelRect| {
             e.setScissorRect(MTLScissorRect {
                 x: c.x as usize,
                 y: c.y as usize,
                 width: c.w as usize,
                 height: c.h as usize,
-            });
+            })
+        };
+        let whole = scene.and_then(|s| visible_pixels(s.clip, screen));
+        if let Some(s) = scene
+            && let Some(color) = &s.canvas
+            && let Some(c) = whole
+        {
+            only(c);
+            e.setRenderPipelineState(&self.pipelines().fill);
+            unsafe { e.setFragmentBytes_length_atIndex(NonNull::from(color).cast(), size_of_val(color), 0) };
+            triangle(&e);
+        }
+        if let Some(s) = scene
+            && let Some(v) = visible_pixels(s.image, screen)
+            && let Some(c) = v.within(s.clip)
+        {
+            only(c);
             self.draw_picture(
                 &e,
                 s,
                 screen,
                 Rect::new(v.x as f64, v.y as f64, v.w as f64, v.h as f64),
             );
+        }
+        if let Some((t, r)) = scene.and_then(|s| s.over)
+            && let Some(c) = whole
+            // Whole pixels around, half covered ones at the border are drawn too.
+            && let Some(c) = c.within(Rect::new(r.x.floor(), r.y.floor(), r.w.ceil() + 1.0, r.h.ceil() + 1.0))
+        {
+            only(c);
+            let size = Size::new(t.width() as f64, t.height() as f64);
+            e.setRenderPipelineState(&self.pipelines().over);
+            set_view(&e, &view(r, Orientation::default(), size, 0));
+            unsafe { e.setFragmentTexture_atIndex(Some(t), 0) };
+            triangle(&e);
         }
         e.endEncoding();
     }

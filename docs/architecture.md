@@ -23,6 +23,10 @@
 - `app/edits.rs` changes photos, saves copies and plays videos. `app/browse.rs` is the window with folders,
   `app/setup.rs` installs, updates and assigns file types.
 - `ui/` contains views. They show the state and send a `Command`, they do not decide.
+- `app/studio.rs` retouches and draws. Strokes and marks are part of the `Edit` and are kept in pixels of the file, so
+  turning and cropping never touches them; `Edit::placement` says where they are in the result.
+- `core/retouch.rs` paints strokes into pixels in memory. `retouch.rs` does it for the photo on screen and sends only the
+  changed part to the graphics card, `save.rs` for the file. `marks.rs` draws marks for both.
 - `save.rs` renders an edited copy from the original file and swaps it in at once.
 - `thumbs.rs` makes thumbnails and reads EXIF data, `files.rs` watches folders and moves files to the Trash.
 

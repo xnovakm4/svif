@@ -9,6 +9,7 @@ use crate::develop::Developed;
 use crate::files::{self, FinderOrder, Trashed};
 use crate::gpu::{Content, Gpu, Refined, Scene};
 use crate::loader::{Event, Loader, Pic};
+use crate::marks::{self, Drawing};
 use crate::menu;
 use crate::thumbs::{Job, Thumbs, load_info};
 use crate::ui::adjust::{ADJUST_PLACE, Adjust};
@@ -18,6 +19,7 @@ use crate::ui::crop::Crop;
 use crate::ui::motion::{self, MotionButton};
 use crate::ui::side::{Left, Right};
 use crate::ui::stage::{self, Empty, Help, Hud, PhotoText, Stage, Window};
+use crate::ui::studio::Studio as StudioBar;
 use crate::ui::tip::Tip;
 use crate::ui::top::{Item, Top};
 use crate::ui::widgets::ns;
@@ -59,6 +61,7 @@ mod browse;
 mod edits;
 mod setup;
 pub mod share;
+mod studio;
 
 /// How long to wait for the first image before the window appears without it.
 const SHOW_PATIENCE: f64 = 0.120;
@@ -198,7 +201,15 @@ struct Model {
     gesture: u64,
     dragging: bool,
     /// The image on screen with its colours and straightening.
-    developed: Option<(Key, Developed)>,
+    developed: Option<(Key, u64, Developed)>,
+    retouched: Option<studio::Retouched>,
+    /// Retouching goes on in the background.
+    retouching: bool,
+    /// Lines, shapes and texts as they were drawn last.
+    drawing: Option<Drawing>,
+    /// The brushes are out.
+    studio: Option<studio::Studio>,
+    tools: studio::Tools,
     /// A huge image is being changed in the background.
     developing: bool,
     /// When the slideshow goes on.
@@ -236,6 +247,7 @@ struct Ui {
     motion: MotionButton,
     tip: Tip,
     crop: Crop,
+    studio: StudioBar,
     adjust: Adjust,
     browser: Browser,
     empty: Empty,
@@ -354,6 +366,7 @@ impl App {
                 motion: MotionButton::new(mtm),
                 tip: Tip::new(mtm),
                 crop: Crop::new(mtm),
+                studio: StudioBar::new(mtm),
                 adjust: Adjust::new(mtm),
                 browser: Browser::new(mtm),
                 empty: Empty::new(mtm),
@@ -365,12 +378,14 @@ impl App {
                 timer,
             }
         };
-        let views: [&NSView; 17] = [
+        let views: [&NSView; 20] = [
             &ui.metal,
             &ui.video,
             &ui.text.view,
             &ui.motion.view,
             &ui.crop.view,
+            &ui.studio.view,
+            &ui.studio.field,
             &ui.adjust.lines,
             &ui.browser.view,
             ui.hud.view(),
@@ -381,6 +396,7 @@ impl App {
             &ui.bottom.slide.view,
             &ui.adjust.slide.view,
             &ui.crop.bar.view,
+            &ui.studio.bar.view,
             &ui.help.view,
             &ui.tip.island.view,
         ];
@@ -437,6 +453,11 @@ impl App {
             gesture: 0,
             dragging: false,
             developed: None,
+            retouched: None,
+            retouching: false,
+            drawing: None,
+            studio: None,
+            tools: Default::default(),
             developing: false,
             slide_at: None,
             undo_next: false,
@@ -826,7 +847,7 @@ impl App {
         let frame = ui::from_ns(self.ui.stage.frame());
         let strip = {
             let m = self.m.borrow();
-            m.panels.is_pinned(Edge::Top) && !m.list.is_empty() && m.crop.is_none()
+            m.panels.is_pinned(Edge::Top) && !m.list.is_empty() && m.is_free()
         };
         let d = Display {
             id: s.CGDirectDisplayID(),
@@ -872,6 +893,7 @@ impl App {
         }
         self.cancel_input();
         self.end_crop();
+        self.end_studio();
         let on = !self.m.borrow().windowed;
         self.set_windowed(on);
         self.ui.window.makeKeyAndOrderFront(None);
@@ -956,6 +978,7 @@ impl App {
         self.ui.bottom.layout(size);
         self.ui.empty.layout(size);
         self.ui.crop.layout(size);
+        self.ui.studio.layout(size);
         self.place_adjust();
         self.ui.browser.layout(size);
         self.ui.help.layout(size);
@@ -1003,12 +1026,15 @@ impl App {
         }
         self.cancel_input();
         self.end_crop();
+        self.end_studio();
         self.end_adjust();
         self.stop_slides();
         self.stop_video();
         {
             let mut m = self.m.borrow_mut();
             m.developed = None;
+            m.retouched = None;
+            m.drawing = None;
             if m.windowed {
                 // Its thumbnails stay for the next time, the full screen starts clean.
                 m.panels.close_hot();
@@ -1204,6 +1230,7 @@ impl App {
     /// The same image in the same place, only its pixels are different.
     fn picture_changed(&'static self, event: f64) {
         self.draw_crop();
+        self.draw_studio();
         self.draw(event);
         self.touch();
         self.sync_bottom();
@@ -1214,6 +1241,7 @@ impl App {
     fn view_moving(&'static self, event: f64) {
         self.stop_video();
         self.draw_crop();
+        self.draw_studio();
         self.event.set(event);
         self.schedule();
         self.touch();
@@ -1268,30 +1296,49 @@ impl App {
             let old = m.developed.take();
             let (mut develop, mut kept) = (None, None);
             let mut developing = m.developing;
-            let parts = m.shown.as_ref().map(|s| {
+            let hidden = m.hidden_mark();
+            let now = m.shown.take();
+            let parts = now.as_ref().map(|s| {
                 let edit = m.edit(s.key.0);
-                let mut picture = s.picture.clone();
+                let (mut picture, base) = self.retouched(s, &edit, &mut m.retouched, &mut m.retouching);
                 if let Some(r) = edit.recipe(picture.orientation) {
                     match old {
-                        Some((k, d)) if k == s.key && d.recipe == r => {
+                        Some((k, b, d)) if k == s.key && b == base && d.recipe == r => {
                             picture = d.picture.clone();
-                            kept = Some((k, d));
+                            kept = Some((k, b, d));
                         }
                         old if matches!(picture.content, Content::Huge { .. }) => {
                             if !std::mem::replace(&mut developing, true) {
-                                self.develop_huge(s.key, picture.clone(), r);
+                                self.develop_huge(s.key, base, picture.clone(), r);
                             }
                             // The previous version stays until this one is ready.
-                            if let Some((k, d)) = old.filter(|o| o.0.0 == s.key.0) {
+                            if let Some((k, b, d)) = old.filter(|o| o.0.0 == s.key.0) {
                                 picture = d.picture.clone();
-                                kept = Some((k, d));
+                                kept = Some((k, b, d));
                             }
                         }
-                        old => develop = Some((s.key, r, old.map(|o| o.1))),
+                        old => develop = Some((s.key, base, r, old.map(|o| o.2))),
                     }
                 }
                 let shown = m.view.draw_rect();
                 let image = s.picture.orientation.apply(s.picture.stored);
+                let marks = edit.marks.iter().enumerate();
+                let marks = marks.filter(|(i, _)| Some(*i) != hidden).map(|(_, k)| k.clone());
+                let marks: Vec<_> = marks.collect();
+                m.drawing = if marks.is_empty() {
+                    None
+                } else {
+                    let place = edit.placement(s.picture.stored, s.picture.orientation);
+                    Drawing::new(
+                        &self.canvas.gpu,
+                        m.drawing.take(),
+                        marks,
+                        (place, edit.result(image)),
+                        (shown, m.view.screen()),
+                        moving,
+                    )
+                };
+                let over = m.drawing.as_ref().map(|d| (d.texture.clone(), d.area(shown)));
                 (
                     picture,
                     edit.whole(shown, image),
@@ -1299,40 +1346,47 @@ impl App {
                     shown,
                     m.cfg.pixel_zoom,
                     moving,
+                    edit.canvas.map(marks::light),
+                    over,
                 )
             });
+            m.shown = now;
             (m.developed, m.developing) = (kept, developing);
             (parts, refined, develop)
         };
-        let scene = scene_parts.as_ref().map(|(p, image, o, clip, z, moving)| Scene {
-            picture: p,
-            image: *image,
-            clip: *clip,
-            orientation: *o,
-            refined: refined.as_ref(),
-            pixel_zoom: *z,
-            moving: *moving,
-        });
+        let scene = scene_parts
+            .as_ref()
+            .map(|(p, image, o, clip, z, moving, canvas, over)| Scene {
+                picture: p,
+                image: *image,
+                clip: *clip,
+                orientation: *o,
+                refined: refined.as_ref(),
+                pixel_zoom: *z,
+                moving: *moving,
+                canvas: *canvas,
+                over: over.as_ref().map(|(t, r)| (t, *r)),
+            });
         let wish = scene_parts.as_ref().filter(|_| refine).map(|p| (p.1, p.2));
-        let key = develop.as_ref().map(|d| d.0);
+        let key = develop.as_ref().map(|d| (d.0, d.1));
         let new = self.present(Frame {
             scene,
             refine: wish,
-            develop: develop.map(|d| (d.1, d.2)),
+            develop: develop.map(|d| (d.2, d.3)),
             event,
         });
         let mut m = self.m.borrow_mut();
         m.refined = new.refined.or(refined);
-        if let Some((k, mut d)) = key.zip(new.developed) {
+        if let Some(((k, b), mut d)) = key.zip(new.developed) {
             if !m.dragging {
                 d.trim();
             }
-            m.developed = Some((k, d));
+            m.developed = Some((k, b, d));
         }
     }
 
     /// Images larger than a texture take a while.
-    fn develop_huge(&self, key: Key, picture: Pic, r: Recipe) {
+    fn develop_huge(&self, key: Key, base: u64, picture: Pic, r: Recipe) {
         let gpu = self.canvas.gpu.clone();
         in_background(move || {
             let d = gpu.develop_huge(&picture, &r);
@@ -1346,7 +1400,7 @@ impl App {
                         drop(m);
                         return a.draw(0.0);
                     }
-                    m.developed = Some((key, d));
+                    m.developed = Some((key, base, d));
                     m.refined = None;
                 }
                 a.picture_changed(0.0);
@@ -1569,7 +1623,7 @@ impl App {
         self.place_adjust();
         let (open, pinned, times, adjusting) = {
             let mut m = self.m.borrow_mut();
-            let usable = m.visible && !m.list.is_empty() && !m.grid && m.crop.is_none();
+            let usable = m.visible && !m.list.is_empty() && !m.grid && m.is_free();
             let still = reduce_motion() || !m.visible;
             let adjusting = usable && m.adjusting;
             // Both would be in the same place.
@@ -1610,7 +1664,8 @@ impl App {
             b.set_on(pinned[e.index()]);
         }
         let size = self.ui.stage.frame().size;
-        self.ui.hud.place(size, open[Edge::Bottom.index()]);
+        let raised = open[Edge::Bottom.index()] || !self.m.borrow().is_free();
+        self.ui.hud.place(size, raised);
         self.sync_motion();
         self.sync_cursor();
         self.arm();
@@ -1678,7 +1733,7 @@ impl App {
 
     fn sync_cursor(&self) {
         let m = self.m.borrow();
-        if !m.visible || m.grid || m.crop.is_some() {
+        if !m.visible || m.grid || !m.is_free() {
             return;
         }
         // Outside of an ordinary window the cursor belongs to somebody else.
@@ -1894,12 +1949,12 @@ impl App {
             } else {
                 m.list.current().filter(|_| m.windowed).map(|c| c.name())
             };
-            let edit = m.list.current().filter(|_| !m.grid && m.crop.is_none());
+            let edit = m.list.current().filter(|_| !m.grid && m.is_free());
             let edit = edit.and_then(|c| m.edit(c.id).describe());
             let edit = edit.map(|e| fill(tr().unsaved, &[("changes", &e)]));
             self.ui
                 .text
-                .set(text.as_deref().filter(|_| m.crop.is_none()), edit.as_deref());
+                .set(text.as_deref().filter(|_| m.is_free()), edit.as_deref());
             title
         };
         self.sync_motion();
@@ -1913,7 +1968,7 @@ impl App {
         let size = self.ui.stage.frame().size;
         let (top, strip) = {
             let m = self.m.borrow();
-            let pinned = !m.windowed && m.panels.is_pinned(Edge::Top) && m.crop.is_none();
+            let pinned = !m.windowed && m.panels.is_pinned(Edge::Top) && m.is_free();
             (
                 m.display.as_ref().map_or(0.0, |d| d.image_top),
                 pinned.then(|| self.ui.top.slide.frame()),
@@ -1943,7 +1998,7 @@ impl App {
     fn sync_motion(&self) {
         let on = {
             let m = self.m.borrow();
-            let free = m.visible && !m.grid && m.crop.is_none() && m.slide_at.is_none();
+            let free = m.visible && !m.grid && m.is_free() && m.slide_at.is_none();
             let info = m.list.current().and_then(|c| m.infos.get(&c.id));
             free && info.is_some_and(|i| i.motion.is_some())
         };
@@ -2053,6 +2108,20 @@ impl App {
                 _ => self.end_crop(),
             }
         }
+        if self.is_in_studio() {
+            match c {
+                ToolSelect | ToolHeal | ToolClone | ToolRedEye | ToolPen | ToolLine | ToolArrow | ToolBox
+                | ToolOval | ToolText | Ink0 | Ink1 | Ink2 | Ink3 | Ink4 | Ink5 | Ink6 | Ink7 | Filled
+                | StudioDone => return self.run_studio(c),
+                ZoomIn | ZoomOut | Full | Fit | Fill | Retouch | Draw => {}
+                Undo | Redo => {
+                    // What is just being drawn is the first thing to go.
+                    self.end_typing(true);
+                    self.studio_up();
+                }
+                _ => self.end_studio(),
+            }
+        }
         match c {
             Open => return self.choose(),
             Grid => {
@@ -2151,6 +2220,8 @@ impl App {
             Trash => return self.trash(),
             Crop => return self.start_crop(),
             Resize => return self.ask_size(),
+            Canvas => return self.ask_canvas(),
+            Retouch | Draw => return self.toggle_studio(c == Retouch),
             Save => return self.ask_save(),
             Revert => return self.revert(),
             Play => return self.play(),
@@ -2488,6 +2559,8 @@ impl App {
             ShowRaw => Some(m.kind == Kind::Raw),
             ShowDrawings => Some(m.kind == Kind::Drawings),
             Adjust => Some(m.adjusting),
+            Retouch => Some(m.studio.is_some() && m.tools.is_retouching()),
+            Draw => Some(m.studio.is_some() && !m.tools.is_retouching()),
             ToneColor | ToneMono | ToneSepia | Negative => {
                 let l = m.list.current().map(|c| m.edit(c.id).look).unwrap_or_default();
                 Some(match c {
@@ -2510,10 +2583,10 @@ impl App {
             Parent => m.visible && mine && m.around.up.is_some(),
             Next | Prev | First | Last => m.visible && mine && !(m.list.is_empty() && m.folders.is_empty()),
             Copy | Reveal => m.visible && mine && m.target().is_some(),
-            Trash | Crop | Resize | RotateLeft | RotateRight | Play | Save | Revert | Full | Fit | Fill
-            | Lock | PinTop | PinLeft | PinRight | PinBottom | FlipAcross | FlipDown | Adjust
-            | AdjustReset | Auto | ToneColor | ToneMono | ToneSepia | Negative | CopyImage | Print
-            | OpenWith | Slideshow
+            Trash | Crop | Resize | Canvas | Retouch | Draw | RotateLeft | RotateRight | Play | Save
+            | Revert | Full | Fit | Fill | Lock | PinTop | PinLeft | PinRight | PinBottom | FlipAcross
+            | FlipDown | Adjust | AdjustReset | Auto | ToneColor | ToneMono | ToneSepia | Negative
+            | CopyImage | Print | OpenWith | Slideshow
                 if m.marked().is_some() =>
             {
                 false
@@ -2562,6 +2635,9 @@ impl App {
         }
         if self.is_cropping() {
             return self.crop_key(e);
+        }
+        if self.is_in_studio() {
+            return self.studio_key(e);
         }
         if self.m.borrow().grid && self.grid_key(e) {
             return;
@@ -2637,7 +2713,9 @@ impl App {
                     "d" => once(PhotoText),
                     "l" => once(if shift { RotateRight } else { RotateLeft }),
                     "c" => once(Crop),
-                    "r" => once(Resize),
+                    "r" => once(if shift { Canvas } else { Resize }),
+                    "j" => once(Retouch),
+                    "n" => once(Draw),
                     "s" => once(Save),
                     "z" => once(Revert),
                     "p" => once(Play),
@@ -2809,6 +2887,10 @@ impl App {
     }
 
     pub fn pointer_at(&'static self, t: f64, p: Point, button: bool) {
+        if self.is_in_studio() {
+            self.m.borrow_mut().cursor = p;
+            return self.studio_cursor(p);
+        }
         if self.m.borrow().grid || self.is_cropping() {
             self.m.borrow_mut().cursor = p;
             return self.crop_cursor(p);
@@ -2837,13 +2919,14 @@ impl App {
             let mut m = self.m.borrow_mut();
             let m = &mut *m;
             m.cursor = Point::new(-1.0, -1.0);
-            let photo = !m.grid && m.crop.is_none() && !m.list.is_empty();
+            let photo = !m.grid && m.is_free() && !m.list.is_empty();
             let p = if photo { p } else { Point::new(0.0, 0.0) };
             m.panels.mouse_left(now(), p, &m.cfg)
         };
         if opened {
             self.sync_panels();
         }
+        self.draw_studio();
         self.ui.top.strip.set_hover(None);
         self.ui.tip.leave(now());
         self.arm();
@@ -2860,6 +2943,10 @@ impl App {
         }
         if self.is_cropping() {
             return self.crop_down(p);
+        }
+        if self.is_in_studio() {
+            let option = e.modifierFlags().contains(NSEventModifierFlags::Option);
+            return self.studio_down(p, option, e.clickCount());
         }
         if self.m.borrow().grid {
             // The bar and gaps between the views; the photo is covered.
@@ -2888,6 +2975,10 @@ impl App {
         if self.is_cropping() {
             return self.crop_drag(p);
         }
+        if self.is_in_studio() {
+            let shift = e.modifierFlags().contains(NSEventModifierFlags::Shift);
+            return self.studio_drag(p, shift);
+        }
         let at = self.image_pixels(p);
         let act = {
             let mut m = self.m.borrow_mut();
@@ -2903,6 +2994,10 @@ impl App {
         if self.is_cropping() {
             self.crop_up();
             return self.crop_cursor(self.at(e));
+        }
+        if self.is_in_studio() {
+            self.studio_up();
+            return self.studio_cursor(self.at(e));
         }
         let act = {
             let mut m = self.m.borrow_mut();
@@ -2998,7 +3093,7 @@ impl App {
             let act = m.scroller.handle(s, can_pan, &m.cfg);
             match act {
                 // Another image would throw the rectangle away.
-                scroll::Act::Step(n) if m.crop.is_some() => {
+                scroll::Act::Step(n) if !m.is_free() => {
                     if s.gesture {
                         scroll::Act::None
                     } else {
@@ -3256,13 +3351,33 @@ define_class!(
 
         /// Enter, the down arrow and Esc leave the search field.
         #[unsafe(method(control:textView:doCommandBySelector:))]
-        fn search_command(&self, _c: &NSControl, _t: &NSTextView, s: objc2::runtime::Sel) -> bool {
-            let clear = s == sel!(cancelOperation:);
-            let leave = clear || s == sel!(insertNewline:) || s == sel!(moveDown:);
-            if leave {
-                with(|a| a.end_search(clear));
+        fn search_command(&self, c: &NSControl, t: &NSTextView, s: objc2::runtime::Sel) -> bool {
+            if with(|a| a.is_typed_in(c)) == Some(true) {
+                with(|a| a.typing_command(t, s)).unwrap_or(false)
+            } else {
+                let clear = s == sel!(cancelOperation:);
+                let leave = clear || s == sel!(insertNewline:) || s == sel!(moveDown:);
+                if leave {
+                    with(|a| a.end_search(clear));
+                }
+                leave
             }
-            leave
+        }
+
+        /// The field over the photo grows with its text.
+        #[unsafe(method(controlTextDidChange:))]
+        fn text_changed(&self, _n: &NSNotification) {
+            with(|a| a.typed());
+        }
+
+        #[unsafe(method(svifToolSize:))]
+        fn tool_size(&self, sender: &NSSlider) {
+            let e = NSApplication::sharedApplication(self.mtm()).currentEvent();
+            let moving = e.is_some_and(|e| {
+                matches!(e.r#type(), NSEventType::LeftMouseDown | NSEventType::LeftMouseDragged)
+            });
+            let v = sender.doubleValue();
+            with(|a| a.tool_size_changed(v, !moving));
         }
 
         #[unsafe(method(svifCropSize:))]

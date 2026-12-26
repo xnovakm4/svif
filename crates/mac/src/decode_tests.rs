@@ -78,6 +78,8 @@ fn render(p: &Picture, image: Rect, (w, h): (usize, usize), refine: bool) -> Vec
         refined: refined.as_ref(),
         pixel_zoom: 3.0,
         moving: false,
+        canvas: None,
+        over: None,
     };
     GPU.draw(&cb, &t, Some(&scene));
     cb.commit();

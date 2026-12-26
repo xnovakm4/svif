@@ -46,6 +46,8 @@ impl Left {
             vec![
                 (icons::ADJUST, Adjust, tip(t.adjust, "E")),
                 (icons::AUTO, Auto, tip(t.auto, "Shift+E")),
+                (icons::HEAL, Retouch, tip(t.retouch, "J")),
+                (icons::PEN, Draw, tip(t.draw, "N")),
             ],
             vec![
                 (icons::UNDO, Undo, tip(t.undo, "Cmd+Z")),

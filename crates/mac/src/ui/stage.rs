@@ -516,7 +516,7 @@ impl Empty {
     }
 }
 
-fn help() -> [(&'static str, &'static str); 36] {
+fn help() -> [(&'static str, &'static str); 38] {
     [
         (tr().help_edge, tr().help_edge_what),
         ("1 2 3 4", tr().help_pin),
@@ -536,7 +536,9 @@ fn help() -> [(&'static str, &'static str); 36] {
         ("M, Shift+M", tr().help_flip),
         ("C", tr().help_crop),
         ("R", tr().help_resize),
+        ("Shift+R", tr().help_canvas),
         ("E, Shift+E", tr().help_adjust),
+        ("J, N", tr().help_retouch),
         ("Cmd+Z, Shift+Cmd+Z", tr().help_undo),
         ("S", tr().help_save),
         ("Z", tr().help_revert),
@@ -566,7 +568,7 @@ impl Help {
         let island = Island::new(mtm, RADIUS);
         const W: f64 = 760.0;
         // All of it has to fit into the smallest window.
-        const ROW: f64 = 26.0;
+        const ROW: f64 = 25.0;
         let help = help();
         let half = help.len().div_ceil(2);
         let col = (W - 52.0 - 32.0) / 2.0;

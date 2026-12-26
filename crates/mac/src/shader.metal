@@ -34,6 +34,20 @@ fragment float4 fs_nearest(float4 p [[position]], constant View &v [[buffer(0)]]
     return float4(t.read(uint2(q)).rgb, 1.0);
 }
 
+// Something drawn over the picture, alpha is multiplied in before the curve.
+fragment float4 fs_over(float4 p [[position]], constant View &v [[buffer(0)]],
+                        texture2d<float> t [[texture(0)]]) {
+    constexpr sampler s(coord::pixel, address::clamp_to_edge, filter::linear);
+    float4 c = t.sample(s, source(p, v), level(0));
+    if (c.a <= 0.0)
+        return float4(0.0);
+    float3 l = saturate(c.rgb / c.a);
+    l = select(pow((l + 0.055) / 1.055, 2.4), l / 12.92, l <= 0.04045);
+    return float4(l * c.a, c.a);
+}
+
+fragment float4 fs_fill(float4 p [[position]], constant float4 &c [[buffer(0)]]) { return c; }
+
 // Catmull-Rom weights, they sum to 1.
 static float4 cubic(float f) {
     float f2 = f * f, f3 = f2 * f;

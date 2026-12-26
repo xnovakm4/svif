@@ -1,12 +1,16 @@
-//! Unsaved changes of one image: turn over, turn, straighten, crop, resize, and colours.
+//! Unsaved changes of one image: retouching, colours, turn over, turn, straighten, crop, canvas,
+//! resize, and drawing, applied in this order.
 //! The file is never touched, the screen shows the result and saving writes a copy.
 
-use crate::geom::{Point, Rect, Size};
+use crate::geom::{Affine, Point, Rect, Size};
 use crate::lang::{fill, tr};
 use crate::look::Look;
+use crate::mark::Mark;
 use crate::orientation::Orientation;
+use crate::retouch::Stroke;
+use std::sync::Arc;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Edit {
     /// Left to right, before turning.
     pub flip: bool,
@@ -14,13 +18,20 @@ pub struct Edit {
     pub turn: u8,
     /// Degrees to the right on top of that. The image is cut so that no corner stays empty.
     pub angle: f32,
-    /// Whole pixels of the turned and straightened image.
+    /// Whole pixels of the turned and straightened image. With a canvas it may reach out of it.
     pub crop: Option<Rect>,
     /// The crop before straightening, and the angle it was made at.
     pub chosen: Option<(Rect, f32)>,
     /// Size of the result in pixels.
     pub size: Option<Size>,
     pub look: Look,
+    /// Colour of what the image does not cover.
+    pub canvas: Option<[u8; 3]>,
+    pub strokes: Vec<Arc<Stroke>>,
+    /// From the lowest to the highest.
+    pub marks: Vec<Arc<Mark>>,
+    /// Size of the image that `strokes`, `marks` and `canvas` belong to.
+    pub made_for: Option<Size>,
 }
 
 /// Changes that need new pixels, not just another place on the screen.
@@ -72,7 +83,35 @@ impl Edit {
 
     /// Something that took work, unlike a turn made just to look at the image.
     pub fn is_precious(&self) -> bool {
-        self.crop.is_some() || self.size.is_some() || self.angle != 0.0 || !self.look.is_empty()
+        self.crop.is_some()
+            || self.size.is_some()
+            || self.angle != 0.0
+            || !self.look.is_empty()
+            || self.is_painted()
+    }
+
+    /// Has something that belongs to exact pixels of the file.
+    fn is_painted(&self) -> bool {
+        self.canvas.is_some() || !self.strokes.is_empty() || !self.marks.is_empty()
+    }
+
+    /// To be called after a change. `image` is the size before all changes.
+    pub fn settle(&mut self, image: Size) {
+        self.made_for = self.is_painted().then_some(image);
+    }
+
+    /// From pixels of the file to pixels of the result. `stored` and `o` are of the file.
+    pub fn placement(&self, stored: Size, o: Orientation) -> Affine {
+        let image = o.apply(stored);
+        let (t, f, p) = (turned(image, self.turn), self.frame(image), self.part(image));
+        let out = self.result(image);
+        Affine::scale(1.0 / stored.w, 1.0 / stored.h)
+            .then(Affine::new(self.orient(o).affine()).inverse())
+            .then(Affine::scale(t.w, t.h))
+            .then(Affine::shift(-t.w / 2.0, -t.h / 2.0))
+            .then(Affine::turn(self.angle as f64))
+            .then(Affine::shift(f.w / 2.0 - p.x, f.h / 2.0 - p.y))
+            .then(Affine::scale(out.w / p.w, out.h / p.h))
     }
 
     /// The image before cropping.
@@ -106,9 +145,14 @@ impl Edit {
 
     /// Does not reach out of the image. False after the file was replaced by a smaller one.
     pub fn suits(&self, image: Size) -> bool {
+        if self.made_for.is_some_and(|s| s != image) {
+            return false;
+        }
         let t = self.frame(image);
-        self.crop
-            .is_none_or(|c| c.x >= 0.0 && c.y >= 0.0 && c.right() <= t.w && c.bottom() <= t.h)
+        self.canvas.is_some()
+            || self
+                .crop
+                .is_none_or(|c| c.x >= 0.0 && c.y >= 0.0 && c.right() <= t.w && c.bottom() <= t.h)
     }
 
     pub fn result(&self, image: Size) -> Size {
@@ -163,6 +207,24 @@ impl Edit {
         }
         let was = straightened(turned(image, self.turn), before);
         let t = self.frame(image);
+        if self.canvas.is_some() {
+            // The space around the image stays as wide as it was.
+            let edge = |v: f64, was: f64, t: f64| {
+                if v <= 0.0 {
+                    v
+                } else if v >= was {
+                    t + v - was
+                } else {
+                    (v + (t - was) / 2.0).round().clamp(0.0, t)
+                }
+            };
+            let (x, y) = (edge(c.x, was.w, t.w), edge(c.y, was.h, t.h));
+            let w = (edge(c.right(), was.w, t.w) - x).max(1.0);
+            let h = (edge(c.bottom(), was.h, t.h) - y).max(1.0);
+            self.crop = Some(Rect::new(x, y, w, h));
+            self.chosen = chosen;
+            return;
+        }
         let k = (t.w / c.w).min(t.h / c.h).min(1.0);
         let (w, h) = ((c.w * k).floor().max(1.0), (c.h * k).floor().max(1.0));
         let x = c.x + (c.w - w) / 2.0 + (t.w - was.w) / 2.0;
@@ -180,13 +242,35 @@ impl Edit {
     pub fn cut(&mut self, r: Rect, image: Size) {
         let (p, s) = (self.part(image), self.result(image));
         let (kx, ky) = (p.w / s.w, p.h / s.h);
+        let x = (p.x + r.x * kx).round().clamp(p.x, p.right() - 1.0);
+        let y = (p.y + r.y * ky).round().clamp(p.y, p.bottom() - 1.0);
+        let w = (r.w * kx).round().clamp(1.0, p.right() - x);
+        let h = (r.h * ky).round().clamp(1.0, p.bottom() - y);
+        self.place(Rect::new(x, y, w, h), r, image);
+    }
+
+    /// Makes the picture `r`, given in pixels of the result so far. What reaches out of the
+    /// image gets the colour.
+    pub fn extend(&mut self, r: Rect, color: [u8; 3], image: Size) {
+        let (p, s) = (self.part(image), self.result(image));
+        let (kx, ky) = (p.w / s.w, p.h / s.h);
+        let c = Rect::new(
+            (p.x + r.x * kx).round(),
+            (p.y + r.y * ky).round(),
+            (r.w * kx).round().max(1.0),
+            (r.h * ky).round().max(1.0),
+        );
+        self.canvas = Some(color);
+        self.place(c, r, image);
+    }
+
+    fn place(&mut self, c: Rect, r: Rect, image: Size) {
         let t = self.frame(image);
-        let x = (p.x + r.x * kx).round().clamp(0.0, t.w - 1.0);
-        let y = (p.y + r.y * ky).round().clamp(0.0, t.h - 1.0);
-        let w = (r.w * kx).round().clamp(1.0, t.w - x);
-        let h = (r.h * ky).round().clamp(1.0, t.h - y);
+        if c.x >= 0.0 && c.y >= 0.0 && c.right() <= t.w && c.bottom() <= t.h {
+            self.canvas = None;
+        }
         self.chosen = None;
-        self.crop = (w < t.w || h < t.h).then_some(Rect::new(x, y, w, h));
+        self.crop = (c != Rect::new(0.0, 0.0, t.w, t.h)).then_some(c);
         let resized = self.size.is_some();
         self.size = None;
         if resized {
@@ -231,10 +315,21 @@ impl Edit {
             let angle = format!("{:.1}", self.angle.abs()).replace('.', tr().decimal_separator);
             v.push(fill(tr().straightened, &[("angle", &angle)]));
         }
-        v.extend(self.crop.map(|c| fill(tr().cropped, &[("w", &c.w), ("h", &c.h)])));
+        let text = if self.canvas.is_some() {
+            tr().on_canvas
+        } else {
+            tr().cropped
+        };
+        v.extend(self.crop.map(|c| fill(text, &[("w", &c.w), ("h", &c.h)])));
         v.extend(self.size.map(|s| fill(tr().resized, &[("w", &s.w), ("h", &s.h)])));
         if !self.look.is_empty() {
             v.push(tr().look_changed.into());
+        }
+        if !self.strokes.is_empty() {
+            v.push(tr().retouched.into());
+        }
+        if !self.marks.is_empty() {
+            v.push(tr().drawn.into());
         }
         (!v.is_empty()).then(|| v.join(", "))
     }
@@ -546,7 +641,7 @@ mod tests {
             size: Some(Size::new(320., 240.)),
             ..Default::default()
         };
-        let mut e = start;
+        let mut e = start.clone();
         e.rotate(1, I);
         // The left edge goes up, the lower edge to the left.
         assert_eq!(e.crop, Some(Rect::new(4000. - 680., 100., 480., 640.)));
@@ -585,7 +680,7 @@ mod tests {
             ..Default::default()
         };
         for upside_down in [false, true] {
-            let mut e = start;
+            let mut e = start.clone();
             e.turn_over(upside_down, I);
             assert!(e.flip && e.angle == -3.0 && e.suits(I));
             assert_ne!(e.crop, start.crop);
@@ -643,7 +738,7 @@ mod tests {
         for turns in 0..4 {
             let mut e = Edit::default();
             e.cut(Rect::new(500., 200., 5000., 3500.), I);
-            let start = e;
+            let start = e.clone();
             for a in (0..200).chain((0..200).rev()) {
                 e.straighten(a as f32 / 10.0, I);
                 assert!(e.suits(I));
@@ -807,5 +902,79 @@ mod tests {
                 assert!(r.x >= 0.0 && r.y >= 0.0 && r.right() <= 8000.0 && r.bottom() <= h as f64);
             }
         }
+    }
+
+    #[test]
+    fn placement_follows_every_change() {
+        let stored = Size::new(600.0, 400.0);
+        for v in 1..=8 {
+            let o = Orientation::from_exif(v);
+            let image = o.apply(stored);
+            let mut e = Edit::default();
+            let at = |e: &Edit, p: Point| e.placement(stored, o).apply(p);
+            // Without changes it is only the orientation of the file.
+            let p = Point::new(150.0, 100.0);
+            let q = at(&e, p);
+            let (u, w) = o.to_stored(q.x / image.w, q.y / image.h);
+            assert!(Point::new(u * 600.0, w * 400.0).distance(p) < 1e-9, "{v}");
+
+            e.rotate(1, image);
+            assert!(at(&e, p).distance(Point::new(image.h - q.y, q.x)) < 1e-9, "{v}");
+            e.turn_over(false, image);
+            assert!(at(&e, p).distance(Point::new(q.y, q.x)) < 1e-9, "{v}");
+            // The middle stays in the middle.
+            e.straighten(10.0, image);
+            let r = e.result(image);
+            let m = at(&e, Point::new(300.0, 200.0));
+            assert!(m.distance(r.center()) < 1e-9, "{v} {m:?}");
+            let before = at(&e, p);
+            e.cut(Rect::new(20.0, 30.0, 100.0, 80.0), image);
+            assert!(at(&e, p).distance(Point::new(before.x - 20.0, before.y - 30.0)) < 1e-9);
+            e.resize(Size::new(200.0, 160.0), image);
+            let (a, b) = (
+                at(&e, p),
+                Point::new((before.x - 20.0) * 2.0, (before.y - 30.0) * 2.0),
+            );
+            assert!(a.distance(b) < 1e-9, "{v}");
+        }
+    }
+
+    #[test]
+    fn canvas_around_the_image() {
+        let image = Size::new(300.0, 200.0);
+        let mut e = Edit::default();
+        e.extend(Rect::new(-50.0, -10.0, 400.0, 220.0), [255; 3], image);
+        e.settle(image);
+        assert_eq!(e.result(image), Size::new(400.0, 220.0));
+        assert!(e.suits(image) && !e.suits(Size::new(301.0, 200.0)));
+        // On the screen the image takes only its part.
+        let w = e.whole(Rect::new(0.0, 0.0, 800.0, 440.0), image);
+        assert_eq!(w, Rect::new(100.0, 20.0, 600.0, 400.0));
+        let mut t = e.clone();
+        t.rotate(1, image);
+        assert_eq!(t.crop, Some(Rect::new(-10.0, -50.0, 220.0, 400.0)));
+        t.rotate(3, image);
+        assert_eq!(t, e);
+        t.turn_over(true, image);
+        t.turn_over(true, image);
+        assert_eq!((t.crop, t.canvas), (e.crop, e.canvas));
+        // Straightening makes the image smaller, the space around stays.
+        t.straighten(5.0, image);
+        let f = t.frame(image);
+        assert_eq!(t.crop, Some(Rect::new(-50.0, -10.0, f.w + 100.0, f.h + 20.0)));
+        t.straighten(0.0, image);
+        assert_eq!(t.crop, e.crop);
+        // Cut to the image alone there is nothing to fill, and in the space nothing breaks.
+        let mut c = e.clone();
+        c.cut(Rect::new(50.0, 10.0, 300.0, 200.0), image);
+        assert_eq!((c.crop, c.canvas), (None, None));
+        let mut c = e.clone();
+        c.cut(Rect::new(5.0, 5.0, 20.0, 20.0), image);
+        assert_eq!(c.crop, Some(Rect::new(-45.0, -5.0, 20.0, 20.0)));
+        assert!(c.canvas.is_some());
+        c.straighten(20.0, image);
+        assert!(c.result(image).w >= 1.0);
+        e.cut(Rect::new(0.0, 0.0, 9999.0, 9999.0), image);
+        assert_eq!(e.result(image), Size::new(400.0, 220.0));
     }
 }

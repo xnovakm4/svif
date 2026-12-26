@@ -129,9 +129,13 @@ fn key(a: &App, code: u16, chars: &str, repeat: bool, up: bool) {
 
 /// Goes straight to the view: a hidden window is not active and would ignore clicks.
 fn mouse(a: &App, kind: NSEventType, x: f64, y: f64) {
+    mouse_with(a, kind, x, y, NSEventModifierFlags::empty(), 1)
+}
+
+fn mouse_with(a: &App, kind: NSEventType, x: f64, y: f64, mods: NSEventModifierFlags, clicks: isize) {
     let h = a.probe().frame.h;
     let e = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
-        kind, NSPoint::new(x, h - y), NSEventModifierFlags::empty(), now(), a.probe().window, None, 0, 1, 1.0,
+        kind, NSPoint::new(x, h - y), mods, now(), a.probe().window, None, 0, clicks, 1.0,
     );
     let mtm = MainThreadMarker::new().unwrap();
     let Some(e) = e else { return };
@@ -222,6 +226,7 @@ pub fn start(a: &'static App) -> bool {
         "video" => video(&mut s),
         "dialogs" => dialogs(&mut s),
         "adjust" => adjust(&mut s),
+        "studio" => studio(&mut s),
         _ => {}
     }
     s.push(Box::new(|a| {
@@ -1019,6 +1024,7 @@ fn dialogs(s: &mut Vec<Step>) {
     }));
     for (c, name) in [
         (Command::Resize, "resize"),
+        (Command::Canvas, "canvas"),
         (Command::FileTypes, "types"),
         (Command::Save, "save"),
     ] {
@@ -1412,5 +1418,262 @@ fn many(s: &mut Vec<Step>) {
         );
         shoot(a, "many");
         0.0
+    }));
+}
+
+/// Retouching, drawing and the canvas. The folder gets one new file, `kresba.png`.
+fn studio(s: &mut Vec<Step>) {
+    use crate::command::Command::*;
+    use NSEventType as T;
+    use svif_core::geom::{Rect, Size};
+    use svif_core::mark::Figure;
+    thread_local! {
+        static WAS: RefCell<Option<Shot>> = RefCell::default();
+        static SIZE: Cell<Size> = Cell::default();
+    }
+    const PLAIN: NSEventModifierFlags = NSEventModifierFlags::empty();
+    // Places in the photo, 0 to 1.
+    fn pull(a: &App, from: (f64, f64), to: (f64, f64), mods: NSEventModifierFlags) {
+        let at = |k: f64| a.spot_for_test(from.0 + (to.0 - from.0) * k, from.1 + (to.1 - from.1) * k);
+        mouse_with(a, T::LeftMouseDown, at(0.0).x, at(0.0).y, mods, 1);
+        for i in 1..=10 {
+            let p = at(i as f64 / 10.0);
+            mouse_with(a, T::LeftMouseDragged, p.x, p.y, mods, 1);
+        }
+        mouse_with(a, T::LeftMouseUp, at(1.0).x, at(1.0).y, mods, 1);
+    }
+    fn near(a: &App, i: &Shot, u: f64, v: f64) -> [u8; 3] {
+        let (p, k) = (a.spot_for_test(u, v), a.probe().display.expect("a display").1);
+        i.at((p.x * k) as usize, (p.y * k) as usize)
+    }
+    let differ = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).map(|(a, b)| a.abs_diff(b) as u32).sum::<u32>();
+    /// Waits for the pixels.
+    fn painted(what: &'static str) -> Step {
+        Box::new(move |a| {
+            let ready = a.studio_for_test().2;
+            if ready || WAITED.get() > 4.0 {
+                check(
+                    ready,
+                    format!("{what} is painted after {:.0} ms", WAITED.get() * 1e3),
+                );
+                WAITED.set(0.0);
+                return 0.15;
+            }
+            WAITED.set(WAITED.get() + 0.005);
+            -0.005
+        })
+    }
+
+    s.push(Box::new(|a| {
+        SIZE.set(a.probe().size);
+        WAS.set(shoot(a, "plain"));
+        key(a, 38, "j", false, false);
+        check(a.studio_for_test().1, "J opens retouching");
+        pull(a, (0.3, 0.3), (0.34, 0.3), PLAIN);
+        0.01
+    }));
+    s.push(painted("healing"));
+    s.push(Box::new(|a| {
+        let e = a.studio_for_test().0;
+        check(
+            e.strokes.len() == 1 && e.strokes[0].from.is_some(),
+            "healing found its source",
+        );
+        shoot(a, "healed");
+        // The clone brush asks for a source first.
+        key(a, 20, "3", false, false);
+        pull(a, (0.6, 0.6), (0.7, 0.6), PLAIN);
+        check(
+            a.studio_for_test().0.strokes.len() == 1,
+            "nothing is cloned without a source",
+        );
+        let p = a.spot_for_test(0.25, 0.25);
+        mouse_with(a, T::LeftMouseDown, p.x, p.y, NSEventModifierFlags::Option, 1);
+        mouse_with(a, T::LeftMouseUp, p.x, p.y, NSEventModifierFlags::Option, 1);
+        pull(a, (0.6, 0.6), (0.7, 0.65), PLAIN);
+        check(a.studio_for_test().0.strokes.len() == 2, "one pull is one stroke");
+        0.01
+    }));
+    s.push(painted("cloning"));
+    s.push(Box::new(move |a| {
+        let i = shoot(a, "cloned").expect("a picture");
+        WAS.with_borrow(|w| {
+            let w = w.as_ref().unwrap();
+            let (is, want) = (near(a, &i, 0.6, 0.6), near(a, w, 0.25, 0.25));
+            check(
+                differ(is, want) < 40,
+                format!("the place is a copy: {is:?} {want:?}"),
+            );
+        });
+        a.run(Undo, 0.0);
+        check(
+            a.studio_for_test().0.strokes.len() == 1 && a.studio_for_test().1,
+            "one step back, the tools stay",
+        );
+        a.run(Undo, 0.0);
+        0.4
+    }));
+    s.push(Box::new(move |a| {
+        let i = shoot(a, "back").expect("a picture");
+        WAS.with_borrow(|w| {
+            let w = w.as_ref().unwrap();
+            for (u, v) in [(0.6, 0.6), (0.32, 0.3)] {
+                check(
+                    differ(near(a, &i, u, v), near(a, w, u, v)) < 4,
+                    "the photo is as before",
+                );
+            }
+        });
+        a.run(Redo, 0.0);
+        a.run(Redo, 0.0);
+        0.01
+    }));
+    s.push(painted("everything again"));
+    s.push(Box::new(|a| {
+        key(a, 45, "n", false, false);
+        check(a.studio_for_test().1, "N changes to drawing");
+        // Arrow, rectangle, ellipse, line, pen.
+        pull(a, (0.1, 0.8), (0.3, 0.6), PLAIN);
+        key(a, 28, "8", false, false);
+        a.run(Ink4, 0.0);
+        pull(a, (0.4, 0.1), (0.6, 0.3), PLAIN);
+        key(a, 25, "9", false, false);
+        a.run(Filled, 0.0);
+        pull(a, (0.7, 0.1), (0.9, 0.3), NSEventModifierFlags::Shift);
+        a.run(Filled, 0.0);
+        key(a, 22, "6", false, false);
+        pull(a, (0.1, 0.9), (0.9, 0.93), NSEventModifierFlags::Shift);
+        key(a, 23, "5", false, false);
+        pull(a, (0.75, 0.5), (0.9, 0.8), PLAIN);
+        let e = a.studio_for_test().0;
+        check(e.marks.len() == 5, format!("{} marks", e.marks.len()));
+        let even = matches!(e.marks[2].figure, Figure::Oval(r) if (r.w - r.h).abs() < 1.0);
+        let level = matches!(e.marks[3].figure, Figure::Line(p, q) if (p.y - q.y).abs() < 1.0);
+        check(even && level, "Shift makes a circle and a level line");
+        // A click makes nothing.
+        let p = a.spot_for_test(0.5, 0.5);
+        key(a, 22, "6", false, false);
+        mouse(a, T::LeftMouseDown, p.x, p.y);
+        mouse(a, T::LeftMouseUp, p.x, p.y);
+        check(a.studio_for_test().0.marks.len() == 5, "a click draws nothing");
+        0.5
+    }));
+    s.push(Box::new(|a| {
+        let i = shoot(a, "drawn").expect("a picture");
+        let c = near(a, &i, 0.4, 0.2);
+        check(c[2] > 200 && c[0] < 110, format!("the rectangle is blue: {c:?}"));
+        // Moves the rectangle by its side and stretches it by its corner.
+        key(a, 18, "1", false, false);
+        pull(a, (0.4, 0.2), (0.45, 0.25), PLAIN);
+        let Figure::Box(r) = a.studio_for_test().0.marks[1].figure else {
+            panic!()
+        };
+        let w = SIZE.get().w;
+        check(
+            (r.x / w - 0.45).abs() < 0.01 && (r.w / w - 0.2).abs() < 0.01,
+            "it is moved",
+        );
+        pull(a, (0.65, 0.35), (0.55, 0.45), PLAIN);
+        let Figure::Box(r) = a.studio_for_test().0.marks[1].figure else {
+            panic!()
+        };
+        check((r.w / w - 0.1).abs() < 0.01, "its corner is pulled");
+        0.4
+    }));
+    s.push(Box::new(|a| {
+        shoot(a, "chosen");
+        let n = a.studio_for_test().0.marks.len();
+        key(a, 51, "\u{7f}", false, false);
+        check(
+            a.studio_for_test().0.marks.len() == n - 1,
+            "Delete removes the chosen mark",
+        );
+        a.run(Undo, 0.0);
+        check(a.studio_for_test().0.marks.len() == n, "and it can be taken back");
+        key(a, 29, "0", false, false);
+        let p = a.spot_for_test(0.35, 0.45);
+        mouse(a, T::LeftMouseDown, p.x, p.y);
+        mouse(a, T::LeftMouseUp, p.x, p.y);
+        check(a.studio_for_test().3, "a click starts a text");
+        let t = a.studio_field().currentEditor();
+        check(t.is_some(), "the text gets the keyboard");
+        if let Some(t) = t {
+            unsafe {
+                #[allow(deprecated)]
+                t.insertText(&NSString::from_str("Žluťoučký kůň"));
+            }
+        }
+        0.3
+    }));
+    s.push(Box::new(|a| {
+        shoot(a, "typing");
+        // A click elsewhere ends it.
+        let p = a.spot_for_test(0.5, 0.75);
+        mouse(a, T::LeftMouseDown, p.x, p.y);
+        mouse(a, T::LeftMouseUp, p.x, p.y);
+        let e = a.studio_for_test();
+        let text =
+            matches!(&e.0.marks.last().unwrap().figure, Figure::Text { text, .. } if text == "Žluťoučký kůň");
+        check(!e.3 && text, "the text is in the picture");
+        0.4
+    }));
+    s.push(Box::new(|a| {
+        shoot(a, "text");
+        key(a, 53, "\u{1b}", false, false);
+        check(
+            !a.studio_for_test().1 && a.probe().visible,
+            "Esc only puts the tools away",
+        );
+        // Marks go with the photo.
+        a.run(RotateRight, 0.0);
+        0.4
+    }));
+    s.push(Box::new(|a| {
+        shoot(a, "turned");
+        a.run(RotateLeft, 0.0);
+        let z = SIZE.get();
+        a.canvas_for_test(
+            Rect::new(-600.0, -300.0, z.w + 1200.0, z.h + 600.0),
+            [255, 214, 10],
+        );
+        check(a.probe().size.w == z.w + 1200.0, "the canvas is larger");
+        0.5
+    }));
+    s.push(Box::new(move |a| {
+        let i = shoot(a, "canvas").expect("a picture");
+        let c = near(a, &i, 0.02, 0.5);
+        check(
+            c[0] > 200 && c[1] > 180 && c[2] < 120,
+            format!("yellow around: {c:?}"),
+        );
+        WAS.set(Some(i));
+        a.save_for_test("kresba.png");
+        3.0
+    }));
+    s.push(settle(4.0));
+    s.push(Box::new(move |a| {
+        let p = a.probe();
+        check(p.name == "kresba.png", format!("the copy {} is selected", p.name));
+        let i = shoot(a, "saved").expect("a picture");
+        WAS.with_borrow(|w| {
+            let w = w.as_ref().unwrap();
+            let mut worst = (0, 0.0, 0.0);
+            let mut far = 0;
+            for y in 2..58 {
+                for x in 2..98 {
+                    let (u, v) = (x as f64 / 100.0, y as f64 / 60.0);
+                    let d = differ(near(a, &i, u, v), near(a, w, u, v));
+                    far += (d > 60) as u32;
+                    if d > worst.0 {
+                        worst = (d, u, v);
+                    }
+                }
+            }
+            check(
+                far < 60,
+                format!("the file looks like the screen, {far} of 5376 differ, worst {worst:?}"),
+            );
+        });
+        0.1
     }));
 }

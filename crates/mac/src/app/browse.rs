@@ -290,7 +290,8 @@ impl App {
 
     /// Usual shortcuts of a text field. The menu has them for photos.
     pub(super) fn edit_search(&self, e: &NSEvent) -> bool {
-        let Some(t) = self.ui.browser.search.currentEditor() else {
+        let typed = self.ui.studio.field.currentEditor();
+        let Some(t) = typed.or_else(|| self.ui.browser.search.currentEditor()) else {
             return false;
         };
         let mods = e.modifierFlags() & NSEventModifierFlags::DeviceIndependentFlagsMask;
@@ -357,6 +358,7 @@ impl App {
             self.end_adjust();
             self.sync_arrangement();
             self.end_crop();
+            self.end_studio();
             self.ui.hud.hide(false);
             self.ui.help.view.setHidden(true);
             let (side, dir) = {
@@ -430,7 +432,7 @@ impl App {
             });
             let items: Vec<Item> = folders
                 .chain(m.list.entries().iter().map(|e| {
-                    let edit = m.edits.get(e.path()).copied().unwrap_or_default();
+                    let edit = m.edits.get(e.path()).cloned().unwrap_or_default();
                     Item {
                         id: e.id,
                         name: e.name(),

@@ -6,7 +6,9 @@ mod develop;
 mod files;
 mod gpu;
 mod loader;
+mod marks;
 mod menu;
+mod retouch;
 mod save;
 #[cfg(feature = "selftest")]
 mod selftest;

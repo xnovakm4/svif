@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.0
+
+- Retouching: a healing brush that removes spots and scratches by itself, a clone brush and red eyes.
+- Drawing over the photo: pen, line, arrow, rectangle, ellipse and text. Everything stays movable until a copy is saved.
+- Size of the canvas: space around the photo in a chosen color.
+
 ## 0.4.0
 
 - The browser shows folders before the photos, with pictures from them, and the enclosing folder first.

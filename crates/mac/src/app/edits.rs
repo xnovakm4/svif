@@ -36,7 +36,7 @@ impl Model {
         self.list
             .position(id)
             .and_then(|i| self.edits.get(self.list.entries()[i].path()))
-            .copied()
+            .cloned()
             .unwrap_or_default()
     }
 
@@ -65,11 +65,18 @@ impl App {
             };
             let image = s.picture.orientation.apply(s.picture.stored);
             let path = c.file.path.clone();
-            let mut e = m.edits.get(&path).copied().unwrap_or_default();
+            let mut e = m.edits.get(&path).cloned().unwrap_or_default();
             let before = e.orient(Orientation::default());
+            let pixels = (e.recipe(s.picture.orientation), e.strokes.clone());
             f(&mut e, image);
+            e.settle(image);
+            // Drawing over the photo leaves its best version as it is.
+            if pixels != (e.recipe(s.picture.orientation), e.strokes.clone()) {
+                m.refined = None;
+            }
+            let after = e.orient(Orientation::default());
             m.set_edit(path, e, gesture);
-            before != e.orient(Orientation::default())
+            before != after
         };
         self.edit_shown(event, gesture != 0);
         if turned {
@@ -98,7 +105,7 @@ impl App {
                 let Some(c) = m.list.current() else { return };
                 let (id, path) = (c.id, c.file.path.clone());
                 let size = m.infos.get(&id).and_then(|i| i.size);
-                let mut e = m.edits.get(&path).copied().unwrap_or_default();
+                let mut e = m.edits.get(&path).cloned().unwrap_or_default();
                 if e.is_precious() && size.is_none() {
                     false
                 } else {
@@ -216,6 +223,7 @@ impl App {
         if gone {
             self.end_crop();
         }
+        self.check_studio();
     }
 
     fn cropper<T>(&'static self, f: impl FnOnce(&mut Cropper) -> T) -> Option<T> {
@@ -302,31 +310,31 @@ impl App {
     }
 
     /// Position in pixels of the image, and the reach of the mouse there.
-    fn on_image(&self, p: Point) -> (Point, f64) {
+    pub(super) fn on_image(&self, p: Point, reach: f64) -> (Point, f64) {
         let q = self.image_pixels(p);
         let m = self.m.borrow();
         let (r, z) = (m.view.image_rect(), m.view.zoom());
         let k = m.display.as_ref().map_or(1.0, |d| d.scale);
-        (Point::new((q.x - r.x) / z, (q.y - r.y) / z), REACH * k / z)
+        (Point::new((q.x - r.x) / z, (q.y - r.y) / z), reach * k / z)
     }
 
     pub(super) fn crop_down(&'static self, p: Point) {
-        let (at, slop) = self.on_image(p);
+        let (at, slop) = self.on_image(p, REACH);
         self.cropper(|c| c.down(at, slop));
     }
 
     pub(super) fn crop_drag(&'static self, p: Point) {
-        let (at, _) = self.on_image(p);
+        let (at, _) = self.on_image(p, REACH);
         self.cropper(|c| c.drag(at));
     }
 
     pub(super) fn crop_up(&'static self) {
-        let least = self.on_image(Point::default()).1;
+        let least = self.on_image(Point::default(), REACH).1;
         self.cropper(|c| c.up(least.max(2.0)));
     }
 
     pub(super) fn crop_cursor(&self, p: Point) {
-        let (at, slop) = self.on_image(p);
+        let (at, slop) = self.on_image(p, REACH);
         let grip = match &self.m.borrow().crop {
             Some((_, c)) if !c.is_dragging() => c.grip(at, slop),
             _ => return,
@@ -356,7 +364,16 @@ impl App {
                 return;
             };
             let e = m.edit(id);
-            (Edit { size: None, ..e }.result(image), e.result(image), id, e)
+            (
+                Edit {
+                    size: None,
+                    ..e.clone()
+                }
+                .result(image),
+                e.result(image),
+                id,
+                e,
+            )
         };
         let form = Form::new(self.mtm, base, now);
         let a = NSAlert::new(self.mtm);
@@ -444,6 +461,9 @@ impl App {
                 return;
             }
             if let Some(to) = panel.URL().and_then(|u| files::path(&u)) {
+                // Healing may have found its source meanwhile.
+                let now = with(|a| a.m.borrow().edits.get(&path).cloned()).flatten();
+                let edit = now.unwrap_or_else(|| edit.clone());
                 with(|a| a.save_copy(path.clone(), edit, to));
             }
         });
@@ -499,6 +519,7 @@ impl App {
         if stayed && taken {
             // The rectangle was chosen in what is no longer on screen.
             self.end_crop();
+            self.end_studio();
         }
         if replaced {
             self.files_changed();
@@ -610,7 +631,7 @@ impl App {
             let m = self.m.borrow();
             m.visible
                 && !m.grid
-                && m.crop.is_none()
+                && m.is_free()
                 && m.slide_at.is_none()
                 && m.shown.as_ref().is_some_and(|s| s.key.0 == id)
         };

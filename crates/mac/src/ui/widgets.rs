@@ -16,6 +16,8 @@ pub enum Look {
     Accent,
     /// Somebody else draws it.
     Bare,
+    /// A colour to choose.
+    Swatch([u8; 3]),
 }
 
 pub struct ButtonState {
@@ -154,7 +156,18 @@ impl Button {
             grey(255.0, if pressed { 0.17 } else { 0.09 }).setFill();
             NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(b, r, r).fill();
         }
-        if v.look == Look::Bare {
+        if let Look::Swatch(c) = v.look {
+            let r = if on { 8.0 } else { 6.5 };
+            let (x, y) = (b.size.width / 2.0, b.size.height / 2.0);
+            let dot = |r: f64| NSBezierPath::bezierPathWithOvalInRect(rect(x - r, y - r, 2.0 * r, 2.0 * r));
+            let [red, green, blue] = c.map(|v| v as f64 / 255.0);
+            NSColor::colorWithSRGBRed_green_blue_alpha(red, green, blue, 1.0).setFill();
+            dot(r).fill();
+            grey(255.0, if on { 1.0 } else { 0.35 }).setStroke();
+            let p = dot(r);
+            p.setLineWidth(if on { 2.0 } else { 1.0 });
+            p.stroke();
+        } else if v.look == Look::Bare {
         } else if v.icon.is_empty() {
             let (font, color) = match v.look {
                 Look::Accent => (font(15.0, Weight::Semibold), dark()),

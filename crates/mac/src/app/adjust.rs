@@ -3,6 +3,7 @@
 use super::*;
 use crate::ui::adjust::{ANGLE, angle_of};
 use svif_core::look::{Control, Curve, Look, Tone};
+use svif_core::retouch::Stroke;
 
 /// The oldest steps are forgotten.
 const STEPS: usize = 500;
@@ -26,14 +27,14 @@ pub struct EditStep {
 impl Model {
     /// All changes of photos go through here, so that they can be taken back.
     pub(super) fn set_edit(&mut self, path: PathBuf, after: Edit, gesture: u64) {
-        let before = self.edits.get(&path).copied().unwrap_or_default();
+        let before = self.edits.get(&path).cloned().unwrap_or_default();
         if before == after {
             return;
         }
         self.undone.clear();
         match self.steps.last_mut() {
             Some(Step::Edit(s)) if gesture != 0 && s.gesture == gesture && s.path == path => {
-                s.after = after;
+                s.after = after.clone();
                 // Back where the drag began.
                 if s.before == after {
                     self.steps.pop();
@@ -48,7 +49,7 @@ impl Model {
                 self.steps.push(Step::Edit(Box::new(EditStep {
                     path: path.clone(),
                     before,
-                    after,
+                    after: after.clone(),
                     gesture,
                 })));
             }
@@ -69,6 +70,25 @@ impl Model {
         self.steps
             .retain(|s| !matches!(s, Step::Edit(s) if s.path == path));
         self.undone.retain(|s| s.path != path);
+    }
+
+    /// Healing found its source. The history gets it too, so that going back and forth does not
+    /// look for another one.
+    pub(super) fn replace_stroke(&mut self, path: &Path, old: &Arc<Stroke>, new: &Arc<Stroke>) {
+        let fix = |e: &mut Edit| {
+            for s in e.strokes.iter_mut().filter(|s| Arc::ptr_eq(s, old)) {
+                *s = new.clone();
+            }
+        };
+        self.edits.get_mut(path).into_iter().for_each(fix);
+        let steps = self.steps.iter_mut().filter_map(|s| match s {
+            Step::Edit(s) => Some(&mut **s),
+            Step::Trash => None,
+        });
+        for s in steps.chain(&mut self.undone).filter(|s| s.path == path) {
+            fix(&mut s.before);
+            fix(&mut s.after);
+        }
     }
 
     fn is_here(&self, p: &Path) -> bool {
@@ -109,7 +129,7 @@ impl App {
             None => self.hud(tr().nothing_to_undo),
             Some(Step::Trash) => self.untrash(),
             Some(Step::Edit(s)) => {
-                let (path, before) = (s.path.clone(), s.before);
+                let (path, before) = (s.path.clone(), s.before.clone());
                 self.m.borrow_mut().undone.push(*s);
                 self.show_step(path, before, tr().undo);
             }
@@ -125,7 +145,7 @@ impl App {
         let Some(s) = step else {
             return self.hud(tr().nothing_to_redo);
         };
-        let (path, after) = (s.path.clone(), s.after);
+        let (path, after) = (s.path.clone(), s.after.clone());
         // A later drag must not join this step.
         self.m
             .borrow_mut()
@@ -137,9 +157,11 @@ impl App {
     /// Goes to the photo, a change nobody sees would be confusing.
     fn show_step(&'static self, path: PathBuf, e: Edit, what: &str) {
         self.end_crop();
+        self.forget_chosen();
         let here = {
             let mut m = self.m.borrow_mut();
             m.put_edit(path.clone(), e);
+            m.refined = None;
             let current = m.marked().is_none() && m.list.current().is_some_and(|c| c.file.path == path);
             current && !m.grid && m.shown.is_some()
         };
@@ -170,7 +192,6 @@ impl App {
             if m.view.image() != size {
                 m.view.set_image(size);
             }
-            m.refined = None;
         }
         if moving {
             self.view_moving(event);

@@ -184,9 +184,12 @@ fn changes(m: &NSMenu) {
     plain(m, tr().flip_down, FlipDown);
     plain(m, &more(tr().crop), Crop);
     plain(m, &more(tr().resize), Resize);
+    plain(m, &more(tr().canvas), Canvas);
     rule(m, m.mtm());
     plain(m, tr().auto, Auto);
     plain(m, &more(tr().adjust), Adjust);
+    plain(m, tr().retouch, Retouch);
+    plain(m, tr().draw, Draw);
     let s = sub(m, m.mtm(), tr().colors);
     plain(&s, tr().tone_color, ToneColor);
     plain(&s, tr().tone_mono, ToneMono);

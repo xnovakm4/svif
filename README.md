@@ -21,6 +21,7 @@ else stays out of the way until you move the cursor to an edge.
   thumbnails of any size. Sort, filter and search there.
 - **Editing.** Rotate, flip, straighten, crop (free, by ratio or to a common size in pixels) and resize. Light and colors
   with an instant preview: exposure, levels, curves, sharpness, noise and more. The result is saved as a copy.
+- **Retouching and drawing.** Healing and clone brushes, red eyes, pen, arrows, shapes, text, and space around the photo.
 - **Sharing.** Slideshow, printing, copying the image and opening in another application.
 - **Videos in photos.** Plays Live Photos with the video next to them and motion photos with the video inside.
 - **Many formats.** JPEG, HEIC, PNG, WebP, AVIF, TIFF, RAW, PSD, SVG, PDF and more, see the [list](docs/usage.md#formats).
@@ -51,6 +52,7 @@ to open with a double click. Svif never changes these settings and never goes to
 | Enter | full screen / window with thumbnails |
 | C, R, L, M | crop, resize, rotate, flip |
 | E | light and colors |
+| J, N | retouch, draw |
 | S, Z | save a copy, discard changes |
 | P | play the video in the photo |
 | Delete | move to Trash, asks first |

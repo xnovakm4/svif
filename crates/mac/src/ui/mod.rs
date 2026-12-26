@@ -3,6 +3,7 @@
 pub mod adjust;
 pub mod bottom;
 pub mod browser;
+pub mod canvas;
 pub mod crop;
 pub mod grid;
 pub mod icons;
@@ -11,6 +12,7 @@ pub mod panel;
 pub mod resize;
 pub mod side;
 pub mod stage;
+pub mod studio;
 pub mod tip;
 pub mod top;
 pub mod tree;
