@@ -392,7 +392,7 @@ impl App {
             // A save that ended meanwhile takes the changes away.
             let same = with(|a| {
                 let m = a.m.borrow();
-                m.list.current().is_some_and(|c| c.id == id) && m.edit(id) == edit
+                m.list.current().is_some_and(|c| c.id == id) && m.edit(id).same_work(&edit)
             });
             if same != Some(true) {
                 with(|a| a.message(tr().photo_changed, false));
@@ -461,13 +461,25 @@ impl App {
                 return;
             }
             if let Some(to) = panel.URL().and_then(|u| files::path(&u)) {
-                // Healing may have found its source meanwhile.
-                let now = with(|a| a.m.borrow().edits.get(&path).cloned()).flatten();
-                let edit = now.unwrap_or_else(|| edit.clone());
-                with(|a| a.save_copy(path.clone(), edit, to));
+                with(|a| a.save_healed(path.clone(), edit.clone(), to));
             }
         });
         p.beginSheetModalForWindow_completionHandler(&self.ui.window, &done);
+    }
+
+    /// The file has to get the same sources of healing as the screen.
+    fn save_healed(&'static self, from: PathBuf, edit: Edit, to: PathBuf) {
+        let (edit, wait) = {
+            let m = self.m.borrow();
+            let edit = m.edits.get(&from).cloned().unwrap_or(edit);
+            let wait = edit.is_healing() && m.retouching;
+            (edit, wait)
+        };
+        if wait {
+            self.message(tr().saving, false);
+            return self.once_healed(move |a| a.save_healed(from, edit, to));
+        }
+        self.save_copy(from, edit, to);
     }
 
     pub(super) fn save_copy(&'static self, from: PathBuf, edit: Edit, to: PathBuf) {
@@ -491,11 +503,13 @@ impl App {
     }
 
     fn saved(&'static self, from: PathBuf, edit: Edit, to: PathBuf) {
-        let (stayed, in_list, taken, replaced) = {
+        let (stayed, in_list, taken, replaced, busy) = {
             let mut m = self.m.borrow_mut();
             let m = &mut *m;
-            // Changes made while saving are not in the file.
-            let taken = m.edits.get(&from) == Some(&edit);
+            // Changes made while saving are not in the file, and neither is what is just being
+            // typed or painted.
+            let busy = m.is_drawing() && m.list.current().is_some_and(|c| c.file.path == from);
+            let taken = !busy && m.edits.get(&from).is_some_and(|e| e.same_work(&edit));
             if taken {
                 m.edits.remove(&from);
                 m.forget_steps(&from);
@@ -513,6 +527,7 @@ impl App {
                 !m.fixed && m.folder.as_deref() == to.parent(),
                 taken,
                 replaced,
+                busy,
             )
         };
         // The original on screen goes back to what the file really holds.
@@ -524,7 +539,9 @@ impl App {
         if replaced {
             self.files_changed();
         }
-        self.replace_shown();
+        if !busy {
+            self.replace_shown();
+        }
         self.message(&fill(tr().saved_as, &[("name", &file_name(&to))]), false);
         // Whoever went on changing the photo stays at it.
         if stayed && taken && in_list {
@@ -541,6 +558,9 @@ impl App {
 
     /// Only once nothing would be lost, or after the user agreed.
     pub(super) fn may_quit(&'static self) -> bool {
+        // Unfinished work counts as well.
+        self.end_typing(true);
+        self.studio_up();
         let (n, first, saving) = {
             let m = self.m.borrow();
             // A filter may be hiding it.

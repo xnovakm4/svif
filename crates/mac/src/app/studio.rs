@@ -52,8 +52,9 @@ impl Tools {
 enum Drag {
     /// Points and the radius in pixels of the file.
     Paint(Brush, Vec<Point>, f64),
-    /// The highest mark is being made.
-    New(Point),
+    /// The highest mark is being made. It is kept here until the mouse moves, because a click
+    /// makes nothing and must not touch the history.
+    New(Point, Option<Mark>),
     Move(usize, Arc<Mark>, Point),
     Pull(usize, Arc<Mark>, usize),
 }
@@ -91,6 +92,27 @@ pub(super) struct Retouched {
     work: Option<Work>,
 }
 
+/// The mark being made now that the mouse went from `from` to `q`.
+fn stretch(k: &mut Mark, from: Point, q: Point, shift: bool, least: f64) {
+    match &mut k.figure {
+        Figure::Pen(v) if shift => {
+            v.truncate(1);
+            v.push(straight(from, q, true));
+        }
+        Figure::Pen(v) => {
+            if v.last().is_none_or(|l| l.distance(q) >= least) {
+                v.push(q);
+            }
+        }
+        Figure::Line(_, b) | Figure::Arrow(_, b) => *b = if shift { straight(from, q, true) } else { q },
+        Figure::Box(r) | Figure::Oval(r) => {
+            let to = if shift { straight(from, q, false) } else { q };
+            *r = svif_core::mark::rect_of(from, to);
+        }
+        Figure::Text { .. } => {}
+    }
+}
+
 fn along(t: f64, (a, b): (f64, f64)) -> f64 {
     a * (b / a).powf(t.clamp(0.0, 1.0))
 }
@@ -102,6 +124,13 @@ impl Model {
     /// The photo itself is what the user looks at, no tool is over it.
     pub(super) fn is_free(&self) -> bool {
         self.crop.is_none() && self.studio.is_none()
+    }
+
+    /// Something is just being typed or dragged.
+    pub(super) fn is_drawing(&self) -> bool {
+        self.studio
+            .as_ref()
+            .is_some_and(|s| s.typing.is_some() || s.drag.is_some())
     }
 
     /// A text being typed is shown by its field.
@@ -216,16 +245,24 @@ impl App {
         };
         if gone {
             // What is being typed or dragged belongs to the previous one.
-            if let Some(s) = &mut self.m.borrow_mut().studio {
-                s.drag = None;
-            }
+            self.drop_drag();
             self.end_typing(false);
             self.end_studio();
         }
     }
 
+    fn drop_drag(&self) {
+        let mut m = self.m.borrow_mut();
+        if let Some(s) = &mut m.studio
+            && s.drag.take().is_some()
+        {
+            m.dragging = false;
+        }
+    }
+
     /// The history went elsewhere, positions of marks are not the same.
     pub(super) fn forget_chosen(&'static self) {
+        self.drop_drag();
         if let Some(s) = &mut self.m.borrow_mut().studio {
             (s.chosen, s.waiting) = (None, None);
         }
@@ -312,6 +349,12 @@ impl App {
 
     /// `v` is the position of the slider.
     pub fn tool_size_changed(&'static self, v: f64, done: bool) {
+        let chosen = self.m.borrow().chosen().is_some();
+        let g = if chosen { self.gesture(done) } else { 0 };
+        self.set_tool_size(v, g);
+    }
+
+    fn set_tool_size(&'static self, v: f64, g: u64) {
         let chosen = self.m.borrow().chosen();
         if let Some((_, k)) = chosen {
             let Some((p, out)) = self.m.borrow().placement() else {
@@ -320,7 +363,6 @@ impl App {
             let letters = matches!(k.figure, Figure::Text { .. });
             let w = along(v, if letters { LETTERS } else { LINE }) * out.w.max(out.h);
             let w = w / k.place.then(p).growth();
-            let g = self.gesture(done);
             self.change_chosen(g, |m| {
                 m.width = w;
                 if let Figure::Text { text, size, .. } = &mut m.figure {
@@ -425,7 +467,7 @@ impl App {
             .or_else(|| {
                 let e = m.current_edit();
                 let text = |k: &Arc<Mark>| matches!(k.figure, Figure::Text { .. });
-                let any = tool == Tool::Select || clicks == 2;
+                let any = tool == Tool::Select || clicks == 2 && tool != Tool::Pen;
                 let i = e
                     .marks
                     .iter()
@@ -468,19 +510,16 @@ impl App {
                 };
                 let k = {
                     let m = self.m.borrow();
-                    Arc::new(Mark {
+                    Mark {
                         figure,
                         place: place.inverse(),
                         width: m.tools.line * out.w.max(out.h),
                         color: m.tools.ink,
                         filled: m.tools.filled,
-                    })
+                    }
                 };
-                let g = self.gesture(false);
-                if self.change(0.0, g, |e, _| e.marks.push(k))
-                    && let Some(s) = &mut self.m.borrow_mut().studio
-                {
-                    s.drag = Some(Drag::New(q));
+                if let Some(s) = &mut self.m.borrow_mut().studio {
+                    s.drag = Some(Drag::New(q, Some(k)));
                 }
             }
         }
@@ -551,6 +590,7 @@ impl App {
         enum Do {
             Nothing,
             Clone(Vec<Point>, f64),
+            Start(Mark),
             Shape(Point),
             Mark(usize, Mark),
         }
@@ -576,7 +616,24 @@ impl App {
                         Do::Nothing
                     }
                 }
-                Some(Drag::New(from)) => Do::Shape(*from),
+                Some(Drag::New(from, first)) => match first {
+                    None => Do::Shape(*from),
+                    Some(k) => {
+                        let mut n = k.clone();
+                        stretch(&mut n, *from, q, shift, least);
+                        // Four points are the same limit as when the button goes up.
+                        let still = match &n.figure {
+                            Figure::Pen(v) => v.len() < 2,
+                            _ => n.is_tiny(least * 4.0),
+                        };
+                        if still {
+                            Do::Nothing
+                        } else {
+                            *first = None;
+                            Do::Start(n)
+                        }
+                    }
+                },
                 Some(Drag::Move(i, k, from)) => {
                     let back = k.place.then(place).inverse();
                     let (a, b) = (back.apply(*from), back.apply(q));
@@ -586,7 +643,12 @@ impl App {
                 }
                 Some(Drag::Pull(i, k, g)) => {
                     let at = k.place.then(place).inverse().apply(q);
-                    Do::Mark(*i, k.pulled(*g, at, shift))
+                    let mut n = k.pulled(*g, at, shift);
+                    if let Figure::Text { text, size, .. } = &mut n.figure {
+                        // Larger letters are not just stretched small ones.
+                        *size = marks::measure(text, n.width);
+                    }
+                    Do::Mark(*i, n)
                 }
             }
         };
@@ -596,31 +658,17 @@ impl App {
                 let g = self.gesture(false);
                 self.paint(Brush::Clone, v, r, g, false);
             }
+            Do::Start(k) => {
+                let g = self.gesture(false);
+                self.change(0.0, g, |e, _| e.marks.push(Arc::new(k)));
+            }
             Do::Shape(from) => {
                 let g = self.gesture(false);
                 self.change(0.0, g, |e, _| {
                     let Some(k) = e.marks.last_mut().map(Arc::make_mut) else {
                         return;
                     };
-                    match &mut k.figure {
-                        Figure::Pen(v) if shift => {
-                            v.truncate(1);
-                            v.push(straight(from, q, true));
-                        }
-                        Figure::Pen(v) => {
-                            if v.last().is_none_or(|l| l.distance(q) >= least) {
-                                v.push(q);
-                            }
-                        }
-                        Figure::Line(_, b) | Figure::Arrow(_, b) => {
-                            *b = if shift { straight(from, q, true) } else { q }
-                        }
-                        Figure::Box(r) | Figure::Oval(r) => {
-                            let to = if shift { straight(from, q, false) } else { q };
-                            *r = svif_core::mark::rect_of(from, to);
-                        }
-                        Figure::Text { .. } => {}
-                    }
+                    stretch(k, from, q, shift, least);
                 });
             }
             Do::Mark(i, k) => {
@@ -647,7 +695,13 @@ impl App {
                 }
                 self.paint(kind, v, r, 0, true);
             }
-            Drag::New(_) => {
+            Drag::New(_, Some(k)) => {
+                // A click with the pen makes a dot.
+                if matches!(k.figure, Figure::Pen(_)) {
+                    self.change(0.0, 0, |e, _| e.marks.push(Arc::new(k)));
+                }
+            }
+            Drag::New(_, None) => {
                 let g = self.m.borrow().gesture;
                 let last = self.m.borrow().current_edit().marks.last().cloned();
                 let tiny = last.is_none_or(|k| k.is_tiny(least));
@@ -675,16 +729,24 @@ impl App {
     /// All keys belong to the tools while they are open, except for those of a text.
     pub(super) fn studio_key(&'static self, e: &NSEvent) {
         use Command::*;
+        // Keys work with what is finished, a drag would go on with something else.
+        self.studio_up();
         let t = e.timestamp();
+        // Repeats of a key held down are one step of the history.
+        let g = {
+            let mut m = self.m.borrow_mut();
+            m.gesture += !e.isARepeat() as u64;
+            m.gesture
+        };
         let step = if e.modifierFlags().contains(NSEventModifierFlags::Shift) {
             10.0
         } else {
             1.0
         };
-        let go = |x: f64, y: f64| self.studio_arrow(x, y, step, t);
+        let go = |x: f64, y: f64| self.studio_arrow(x, y, step, t, g);
         let size = |d: f64| {
             let v = self.m.borrow().tool_size() + d;
-            self.tool_size_changed(v.clamp(0.0, 1.0), true);
+            self.set_tool_size(v.clamp(0.0, 1.0), g);
         };
         match e.keyCode() {
             123 => go(-1.0, 0.0),
@@ -732,7 +794,7 @@ impl App {
     }
 
     /// Moves the chosen mark, otherwise the view.
-    fn studio_arrow(&'static self, x: f64, y: f64, step: f64, t: f64) {
+    fn studio_arrow(&'static self, x: f64, y: f64, step: f64, t: f64, g: u64) {
         let chosen = self.m.borrow().chosen();
         if let Some((i, k)) = chosen {
             let Some((place, _)) = self.m.borrow().placement() else {
@@ -744,9 +806,10 @@ impl App {
                 back.apply(Point::default()),
                 back.apply(Point::new(x * one, y * one)),
             );
-            self.change(0.0, 0, |e, _| {
+            self.change(0.0, g, |e, _| {
                 Arc::make_mut(&mut e.marks[i]).shift(b.x - a.x, b.y - a.y);
             });
+            self.touch();
             return self.draw_studio();
         }
         {
@@ -833,6 +896,10 @@ impl App {
 
     /// Enter ends the text, with Shift or Option it makes a new line. Esc drops it.
     pub fn typing_command(&'static self, t: &NSTextView, s: objc2::runtime::Sel) -> bool {
+        if s == sel!(insertTab:) || s == sel!(insertBacktab:) {
+            // The keyboard stays with the text.
+            return true;
+        }
         let cancel = s == sel!(cancelOperation:);
         if !cancel && s != sel!(insertNewline:) {
             return false;
@@ -1010,7 +1077,7 @@ impl App {
         d: Option<crate::retouch::Done>,
     ) {
         let failed = d.is_none();
-        {
+        let (visible, healed) = {
             let mut m = self.m.borrow_mut();
             let m = &mut *m;
             m.retouching = false;
@@ -1047,11 +1114,23 @@ impl App {
             if let Some(s) = &mut m.studio {
                 s.waiting = None;
             }
+            (m.visible, std::mem::take(&mut m.healed))
+        };
+        // Nothing is drawn while nobody looks, coming back does that.
+        if visible {
+            if failed {
+                self.message(tr().edit_failed, false);
+            }
+            // The next strokes may start here, and what waits then waits for them too.
+            self.picture_changed(0.0);
         }
-        if failed {
-            self.message(tr().edit_failed, false);
+        for f in healed {
+            f(self);
         }
-        self.picture_changed(0.0);
+    }
+
+    pub(super) fn once_healed(&self, f: impl FnOnce(&'static App) + 'static) {
+        self.m.borrow_mut().healed.push(Box::new(f));
     }
 
     // ---- Canvas -------------------------------------------------------------------------------------
@@ -1084,7 +1163,7 @@ impl App {
             // A save that ended meanwhile takes the changes away.
             let same = with(|a| {
                 let m = a.m.borrow();
-                m.list.current().is_some_and(|c| c.id == id) && m.edit(id) == edit
+                m.list.current().is_some_and(|c| c.id == id) && m.edit(id).same_work(&edit)
             });
             if same != Some(true) {
                 with(|a| a.message(tr().photo_changed, false));

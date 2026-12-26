@@ -7,7 +7,7 @@ use crate::lang::{fill, tr};
 use crate::look::Look;
 use crate::mark::Mark;
 use crate::orientation::Orientation;
-use crate::retouch::Stroke;
+use crate::retouch::{Kind, Stroke};
 use std::sync::Arc;
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -276,6 +276,30 @@ impl Edit {
         if resized {
             self.resize(Size::new(r.w.round(), r.h.round()), image);
         }
+    }
+
+    /// Equal, except that healing may have found its source in one of them.
+    pub fn same_work(&self, o: &Edit) -> bool {
+        let same = |(a, b): (&Arc<Stroke>, &Arc<Stroke>)| {
+            let found = a.kind == Kind::Heal && (a.from.is_none() || b.from.is_none());
+            (a.kind, &a.points, a.radius) == (b.kind, &b.points, b.radius) && (a.from == b.from || found)
+        };
+        self.strokes.len() == o.strokes.len()
+            && self.strokes.iter().zip(&o.strokes).all(same)
+            && Edit {
+                strokes: vec![],
+                ..self.clone()
+            } == Edit {
+                strokes: vec![],
+                ..o.clone()
+            }
+    }
+
+    /// Whether some healing has not found its source yet.
+    pub fn is_healing(&self) -> bool {
+        self.strokes
+            .iter()
+            .any(|s| s.kind == Kind::Heal && s.from.is_none())
     }
 
     pub fn resize(&mut self, to: Size, image: Size) {

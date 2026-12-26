@@ -150,6 +150,9 @@ impl App {
             return;
         };
         self.message(tr().copying, false);
+        if edit.is_healing() && self.m.borrow().retouching {
+            return self.once_healed(Self::copy_image);
+        }
         let gpu = self.canvas.gpu.clone();
         // Whatever is copied meanwhile, here or elsewhere, is newer and stays.
         let count = NSPasteboard::generalPasteboard().changeCount();
@@ -191,6 +194,9 @@ impl App {
             return;
         };
         self.message(tr().printing, false);
+        if edit.is_healing() && self.m.borrow().retouching {
+            return self.once_healed(Self::print);
+        }
         let gpu = self.canvas.gpu.clone();
         in_background(move || {
             let r = crate::save::picture(&gpu, &path, &edit).map(Sent);

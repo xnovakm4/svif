@@ -52,8 +52,8 @@ fn cg(r: Rect) -> CGRect {
 }
 
 /// `place` goes from pixels of the file to the context, which has y up as Core Graphics wants.
-pub fn draw<'a>(c: &CGContext, marks: impl Iterator<Item = &'a Arc<Mark>>, place: Affine) {
-    let c = Some(c);
+pub fn draw<'a>(context: &CGContext, marks: impl Iterator<Item = &'a Arc<Mark>>, place: Affine) {
+    let c = Some(context);
     for m in marks {
         CGContext::save_g_state(c);
         CGContext::concat_ctm(c, matrix(m.place.then(place)));
@@ -114,7 +114,7 @@ pub fn draw<'a>(c: &CGContext, marks: impl Iterator<Item = &'a Arc<Mark>>, place
                     let base = at.y + (i as f64 * LEADING + 0.95) * m.width;
                     if let Some(l) = line(l, m.width) {
                         CGContext::set_text_position(c, at.x, base);
-                        unsafe { l.draw(c.expect("given above")) };
+                        unsafe { l.draw(context) };
                     }
                 }
             }
@@ -132,6 +132,7 @@ pub struct Drawing {
     shown: Rect,
     marks: Vec<Arc<Mark>>,
     place: Affine,
+    out: Size,
 }
 
 /// What was drawn is a little larger than the screen, so that moving does not need a new one
@@ -141,9 +142,14 @@ const MARGIN: f64 = 384.0;
 /// The part of the screen the marks take.
 fn taken(marks: &[Arc<Mark>], to_screen: Affine) -> Option<Rect> {
     let of = |m: &Arc<Mark>| {
+        // Accents and tails of some letters reach out of their line.
+        let ink = match m.figure {
+            Figure::Text { .. } => m.width * 0.3,
+            _ => 0.0,
+        };
         m.place
             .then(to_screen)
-            .bounds(m.bounds().inflate(1.0))
+            .bounds(m.bounds().inflate(1.0 + ink))
             .inflate(1.0)
     };
     marks.iter().map(of).reduce(Rect::join)
@@ -179,6 +185,7 @@ impl Drawing {
         if let Some(o) = old
             && o.marks == marks
             && o.place == place
+            && o.out == out
         {
             let a = o.area(shown);
             let covers = a.x <= needed.x + 0.5
@@ -228,6 +235,7 @@ impl Drawing {
             shown,
             marks,
             place,
+            out,
         })
     }
 }
@@ -308,7 +316,7 @@ mod tests {
             }
             let b = m.bounds().inflate(1.5);
             let mut n = 0;
-            for (i, q) in px.chunks_exact(4).enumerate() {
+            for (i, q) in px.as_chunks::<4>().0.iter().enumerate() {
                 if q[3] > 0 {
                     n += 1;
                     let at = p((i % w) as f64 + 0.5, (i / w) as f64 + 0.5);

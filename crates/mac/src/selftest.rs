@@ -1430,6 +1430,7 @@ fn studio(s: &mut Vec<Step>) {
     thread_local! {
         static WAS: RefCell<Option<Shot>> = RefCell::default();
         static SIZE: Cell<Size> = Cell::default();
+        static FILE: RefCell<PathBuf> = RefCell::default();
     }
     const PLAIN: NSEventModifierFlags = NSEventModifierFlags::empty();
     // Places in the photo, 0 to 1.
@@ -1556,6 +1557,14 @@ fn studio(s: &mut Vec<Step>) {
         mouse(a, T::LeftMouseDown, p.x, p.y);
         mouse(a, T::LeftMouseUp, p.x, p.y);
         check(a.studio_for_test().0.marks.len() == 5, "a click draws nothing");
+        a.run(Undo, 0.0);
+        mouse(a, T::LeftMouseDown, p.x, p.y);
+        mouse(a, T::LeftMouseUp, p.x, p.y);
+        a.run(Redo, 0.0);
+        check(
+            a.studio_for_test().0.marks.len() == 5,
+            "and keeps what can be redone",
+        );
         0.5
     }));
     s.push(Box::new(|a| {
@@ -1590,6 +1599,21 @@ fn studio(s: &mut Vec<Step>) {
         );
         a.run(Undo, 0.0);
         check(a.studio_for_test().0.marks.len() == n, "and it can be taken back");
+        // Delete in the middle of a drag, then the mouse goes on.
+        let (p, q) = (a.spot_for_test(0.45, 0.25), a.spot_for_test(0.5, 0.3));
+        mouse(a, T::LeftMouseDown, p.x, p.y);
+        mouse(a, T::LeftMouseDragged, q.x, q.y);
+        key(a, 51, "\u{7f}", false, false);
+        let left = a.studio_for_test().0.marks;
+        mouse(a, T::LeftMouseDragged, p.x, p.y);
+        mouse(a, T::LeftMouseUp, p.x, p.y);
+        check(
+            left.len() == n - 1 && a.studio_for_test().0.marks == left,
+            "a removed mark is not dragged",
+        );
+        a.run(Undo, 0.0);
+        a.run(Undo, 0.0);
+        check(a.studio_for_test().0.marks.len() == n, "both steps go back");
         key(a, 29, "0", false, false);
         let p = a.spot_for_test(0.35, 0.45);
         mouse(a, T::LeftMouseDown, p.x, p.y);
@@ -1654,6 +1678,8 @@ fn studio(s: &mut Vec<Step>) {
     s.push(Box::new(move |a| {
         let p = a.probe();
         check(p.name == "kresba.png", format!("the copy {} is selected", p.name));
+        let first = PathBuf::from(std::env::var_os("SVIF_SELFTEST").unwrap_or_default());
+        FILE.set(first.with_file_name("kresba.png"));
         let i = shoot(a, "saved").expect("a picture");
         WAS.with_borrow(|w| {
             let w = w.as_ref().unwrap();
@@ -1662,7 +1688,15 @@ fn studio(s: &mut Vec<Step>) {
             for y in 2..58 {
                 for x in 2..98 {
                     let (u, v) = (x as f64 / 100.0, y as f64 / 60.0);
-                    let d = differ(near(a, &i, u, v), near(a, w, u, v));
+                    // The photo on a canvas starts at a whole pixel of the screen, so it may be
+                    // one pixel aside.
+                    let (p, k) = (a.spot_for_test(u, v), a.probe().display.expect("a display").1);
+                    let (x, y) = ((p.x * k) as usize, (p.y * k) as usize);
+                    let is = i.at(x, y);
+                    let d = (0..9)
+                        .map(|n| differ(is, w.at((x + n % 3).max(1) - 1, (y + n / 3).max(1) - 1)))
+                        .min()
+                        .unwrap();
                     far += (d > 60) as u32;
                     if d > worst.0 {
                         worst = (d, u, v);
@@ -1674,6 +1708,35 @@ fn studio(s: &mut Vec<Step>) {
                 format!("the file looks like the screen, {far} of 5376 differ, worst {worst:?}"),
             );
         });
+        0.1
+    }));
+    // A text that is not finished belongs to its photo, whatever is opened then.
+    s.push(Box::new(|a| {
+        key(a, 45, "n", false, false);
+        key(a, 29, "0", false, false);
+        let p = a.spot_for_test(0.3, 0.3);
+        mouse(a, T::LeftMouseDown, p.x, p.y);
+        mouse(a, T::LeftMouseUp, p.x, p.y);
+        a.studio_field().setStringValue(&NSString::from_str("Svif"));
+        a.open(vec![out().join("plain.png")]);
+        1.0
+    }));
+    s.push(settle(4.0));
+    s.push(Box::new(|a| {
+        check(
+            !a.studio_for_test().1 && a.studio_for_test().0.is_empty(),
+            "the next photo is clean",
+        );
+        a.open(vec![FILE.with_borrow(|f| f.clone())]);
+        1.0
+    }));
+    s.push(settle(4.0));
+    s.push(Box::new(|a| {
+        check(
+            a.studio_for_test().0.marks.len() == 1,
+            "the text stayed with its photo",
+        );
+        a.run(Undo, 0.0);
         0.1
     }));
 }

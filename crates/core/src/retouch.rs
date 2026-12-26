@@ -2,7 +2,7 @@
 //! with the pixels on screen and one with those of the file.
 
 use crate::geom::{Point, Rect, distance_to_line};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -341,20 +341,29 @@ fn distances(all: &[Piece], r: f64, a: Area) -> Vec<f32> {
     d
 }
 
-/// Areas of a reasonable size that cover the pieces from `first` on.
+/// Areas of a reasonable size that cover the pieces from `first` on. No pixel is in two of them.
 fn areas(all: &[Piece], first: usize, r: f64, (w, h): (usize, usize)) -> Vec<Area> {
-    const MOST: usize = 1 << 20;
-    let mut v: Vec<Area> = vec![];
+    const SIDE: usize = 512;
+    let mut v: BTreeMap<(usize, usize), Area> = BTreeMap::new();
     for p in &all[first.min(all.len())..] {
         let Some(a) = Area::of(around(*p, r), w, h) else {
             continue;
         };
-        match v.last_mut() {
-            Some(l) if l.join(a).pixels() <= MOST => *l = l.join(a),
-            _ => v.push(a),
+        for ty in a.y0 / SIDE..=(a.y1 - 1) / SIDE {
+            for tx in a.x0 / SIDE..=(a.x1 - 1) / SIDE {
+                let part = Area {
+                    x0: a.x0.max(tx * SIDE),
+                    y0: a.y0.max(ty * SIDE),
+                    x1: a.x1.min((tx + 1) * SIDE),
+                    y1: a.y1.min((ty + 1) * SIDE),
+                };
+                v.entry((ty, tx))
+                    .and_modify(|o| *o = o.join(part))
+                    .or_insert(part);
+            }
         }
     }
-    v
+    v.into_values().collect()
 }
 
 /// Calls `f` for each pixel under the brush with its share.
@@ -424,8 +433,21 @@ fn red_eye(s: &mut Surface, before: &mut Before, t: &Stroke) -> Option<Area> {
 fn find_source(s: &Surface, t: &Stroke) -> Point {
     let r = t.radius;
     let all = pieces(&t.points, r);
-    let every = all.len().div_ceil(40);
-    let spots: Vec<Point> = all.iter().step_by(every).map(|p| p.0).collect();
+    // Along the whole stroke including its end, a quick pull has only a few points.
+    let mut spots: Vec<Point> = vec![];
+    for (a, b) in &all {
+        let n = (a.distance(*b) / r).ceil().max(1.0);
+        spots.extend((0..n as usize).map(|i| {
+            let k = i as f64 / n;
+            Point::new(a.x + (b.x - a.x) * k, a.y + (b.y - a.y) * k)
+        }));
+    }
+    spots = spots
+        .iter()
+        .copied()
+        .step_by(spots.len().div_ceil(40).max(1))
+        .collect();
+    spots.extend(all.last().map(|p| p.1).filter(|p| spots.last() != Some(p)));
     let clear = |p: Point, d: f64| all.iter().all(|a| distance_to_line(p, a.0, a.1) >= d);
     let mut rim = vec![];
     for q in &spots {
@@ -564,6 +586,10 @@ impl Net {
             }
         }
         n.fixed = near.iter().map(|d| *d as f64 >= r).collect();
+        if !n.fixed.contains(&true) {
+            // The brush covers everything, there is nothing to heal from.
+            return None;
+        }
         n.value =
             n.at.iter()
                 .zip(&n.fixed)
@@ -830,7 +856,49 @@ mod tests {
         for (at, r) in [((30.0, 30.0), 500.0), ((-900.0, 0.0), 5.0)] {
             let mut a = Painter::default();
             let s = stroke(Kind::Heal, &[at], r, None);
+            let was = p.at(30, 30);
             assert!(a.paint(&mut p.surface(), &[s], 1.0).is_some());
+            assert_eq!(p.at(30, 30), was, "nothing to heal from");
+        }
+    }
+
+    /// Only for measuring, with --release.
+    #[test]
+    #[ignore]
+    fn how_long_large_brushes_take() {
+        for (w, h, r) in [(6000, 4000, 150.0), (6000, 4000, 640.0), (16000, 12000, 2000.0)] {
+            let mut p = Picture::new(w, h, false, |x, y| {
+                [(x % 97) as f32 / 97.0, (y % 89) as f32 / 89.0, 0.4]
+            });
+            let points: Vec<_> = (0..24)
+                .map(|i| (w as f64 * 0.4 + i as f64 * r / 6.0, h as f64 * 0.5))
+                .collect();
+            for (kind, from) in [(Kind::Heal, None), (Kind::Clone, Some((-r, -r)))] {
+                let t = std::time::Instant::now();
+                Painter::default()
+                    .paint(&mut p.surface(), &[stroke(kind, &points, r, from)], 1.0)
+                    .unwrap();
+                println!("{w}x{h} radius {r} {kind:?}: {:?}", t.elapsed());
+            }
+        }
+    }
+
+    /// A quick pull has only two points, the source must not lie under the rest of it.
+    #[test]
+    fn heals_under_the_whole_stroke() {
+        let mut p = Picture::new(900, 600, false, |x, y| {
+            if (500..600).contains(&x) && (296..304).contains(&y) {
+                [0.0; 3]
+            } else {
+                [0.3 + y as f32 / 2000.0; 3]
+            }
+        });
+        let s = stroke(Kind::Heal, &[(500.0, 300.0), (600.0, 300.0)], 20.0, None);
+        Painter::default().paint(&mut p.surface(), &[s], 1.0).unwrap();
+        for x in 490..610 {
+            for y in 290..310 {
+                assert!(p.at(x, y)[0] > 0.4, "{x} {y} {:?}", p.at(x, y));
+            }
         }
     }
 

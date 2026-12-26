@@ -161,7 +161,13 @@ fn render(gpu: &Gpu, s: &Source, edit: &Edit, deep: bool, alpha: bool) -> Option
         CGContext::set_rgb_fill_color(Some(&c), 1.0, 1.0, 1.0, 1.0);
         CGContext::fill_rect(Some(&c), area(out.w, out.h));
     }
-    let place = placement(o, whole, part, out);
+    let place = if edit.canvas.is_some() {
+        // On whole pixels as on the screen, otherwise a light line stays between both.
+        let r = edit.whole(Rect::new(0.0, 0.0, out.w, out.h), shown);
+        placement(o, Size::new(r.w, r.h), Rect::new(-r.x, -r.y, out.w, out.h), out)
+    } else {
+        placement(o, whole, part, out)
+    };
     if let Some(color) = edit.canvas {
         let [r, g, b] = color.map(|v| v as f64 / 255.0);
         CGContext::save_g_state(Some(&c));
@@ -408,6 +414,29 @@ mod tests {
             CGContext::draw_image(Some(&c), area(w as f64, h as f64), Some(i));
         }
         (w, h, px)
+    }
+
+    /// No line shows between the photo and a canvas of the same colour.
+    #[test]
+    fn canvas_joins_the_photo() {
+        let d = std::env::temp_dir().join(format!("svif-seam-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let gpu = Gpu::new().unwrap();
+        let from = d.join("a.png");
+        sample(&from, "public.png", 1);
+        // Only the red quarter and red around it.
+        let shown = Size::new(80.0, 48.0);
+        let mut e = Edit::default();
+        e.extend(Rect::new(-7.0, -5.0, 40.0, 24.0), [255, 0, 0], shown);
+        e.resize(Size::new(133.0, 61.0), shown);
+        let i = Source::open(&from).unwrap();
+        for alpha in [false, true] {
+            let (_, _, px) = pixels(&render(&gpu, &i, &e, false, alpha).unwrap());
+            for (n, p) in px.as_chunks::<4>().0.iter().enumerate() {
+                assert!(p[3] == 255 && p[1] < 80 && p[2] < 80, "{n} {p:?}");
+            }
+        }
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     /// Only for looking at the result: SVIF_HEAL=photo.jpg.

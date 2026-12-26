@@ -205,6 +205,8 @@ struct Model {
     retouched: Option<studio::Retouched>,
     /// Retouching goes on in the background.
     retouching: bool,
+    /// What waits for healing to find its sources.
+    healed: Vec<Box<dyn FnOnce(&'static App)>>,
     /// Lines, shapes and texts as they were drawn last.
     drawing: Option<Drawing>,
     /// The brushes are out.
@@ -455,6 +457,7 @@ impl App {
             developed: None,
             retouched: None,
             retouching: false,
+            healed: vec![],
             drawing: None,
             studio: None,
             tools: Default::default(),
@@ -517,6 +520,8 @@ impl App {
 
     fn open_here(&'static self, paths: Vec<PathBuf>) {
         let Some(first) = paths.first() else { return };
+        // A text being typed still belongs to the photo on screen.
+        self.end_studio();
         self.attach_display();
         let generation = {
             let mut m = self.m.borrow_mut();
@@ -2064,6 +2069,7 @@ impl App {
         for i in [
             &self.ui.crop.bar,
             &self.ui.adjust.island,
+            &self.ui.studio.bar,
             &self.ui.top.island,
             &self.ui.left.island,
             &self.ui.right.island,
