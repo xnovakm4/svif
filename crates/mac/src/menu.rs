@@ -148,6 +148,35 @@ pub fn use_language() {
     }
 }
 
+pub const SORTS: [Command; 4] = [SortName, SortDate, SortSize, SortType];
+pub const KINDS: [Command; 4] = [ShowAll, ShowPictures, ShowRaw, ShowDrawings];
+
+/// Names for the menu and for the bar over the thumbnails.
+pub fn sort_names() -> [&'static str; 4] {
+    [tr().sort_name, tr().sort_date, tr().sort_size, tr().sort_type]
+}
+pub fn kind_names() -> [&'static str; 4] {
+    [
+        tr().show_all,
+        tr().show_pictures,
+        tr().show_raw,
+        tr().show_drawings,
+    ]
+}
+
+fn arranging(parent: &NSMenu, mtm: MainThreadMarker) {
+    let m = sub(parent, mtm, tr().sort);
+    for (c, name) in SORTS.into_iter().zip(sort_names()) {
+        plain(&m, name, c);
+    }
+    rule(&m, mtm);
+    plain(&m, tr().sort_descending, SortReverse);
+    let m = sub(parent, mtm, tr().show_only);
+    for (c, name) in KINDS.into_iter().zip(kind_names()) {
+        plain(&m, name, c);
+    }
+}
+
 fn changes(m: &NSMenu) {
     plain(m, &more(tr().crop), Crop);
     plain(m, &more(tr().resize), Resize);
@@ -186,6 +215,7 @@ pub fn main_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
     add(&edit, tr().restore, Undo, "z", CMD);
     rule(&edit, mtm);
     add(&edit, tr().copy, Copy, "c", CMD);
+    add(&edit, tr().find, Find, "f", CMD);
     rule(&edit, mtm);
     plain(&edit, tr().rotate_left, RotateLeft);
     plain(&edit, tr().rotate_right, RotateRight);
@@ -199,6 +229,8 @@ pub fn main_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
     plain(&view, tr().browser, Grid);
     plain(&view, tr().play, Play);
     plain(&view, tr().details, PhotoText);
+    rule(&view, mtm);
+    arranging(&view, mtm);
     rule(&view, mtm);
     plain(&view, tr().actual_size, Full);
     plain(&view, tr().whole_image, Fit);
@@ -215,6 +247,9 @@ pub fn main_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
     plain(&go, tr().previous, Prev);
     plain(&go, tr().first, First);
     plain(&go, tr().last, Last);
+    rule(&go, mtm);
+    // The up arrow.
+    add(&go, tr().parent, Parent, "\u{f700}", CMD);
 
     let help = sub(&bar, mtm, tr().menu_help);
     plain(&help, tr().controls, Help);
@@ -226,6 +261,7 @@ pub fn context_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
     plain(&m, tr().show_in_window, Window);
     plain(&m, tr().browser, Grid);
     plain(&m, tr().details, PhotoText);
+    arranging(&m, mtm);
     rule(&m, mtm);
     plain(&m, tr().whole_image, Fit);
     plain(&m, tr().actual_size, Full);

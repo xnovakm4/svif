@@ -8,7 +8,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use svif_core::lang::{fill, tr};
-use svif_core::list::NameOrder;
+use svif_core::list::{FoundFolder, NameOrder, file_name, merge_sort};
 
 /// The order Finder uses.
 pub struct FinderOrder;
@@ -21,6 +21,84 @@ impl NameOrder for FinderOrder {
             _ => Ordering::Equal,
         }
     }
+    /// Neither case nor accents matter, as in Finder.
+    fn contains(&self, name: &str, what: &str) -> bool {
+        NSString::from_str(name).localizedStandardContainsString(&NSString::from_str(what))
+    }
+}
+
+/// Folders worth offering: no hidden ones and no packages, which Finder shows as files.
+pub fn subfolders(dir: &Path) -> Vec<FoundFolder> {
+    use std::os::macos::fs::MetadataExt;
+    const HIDDEN: u32 = 0x8000;
+    const PACKAGES: &[&str] = &[
+        "app",
+        "photoslibrary",
+        "photolibrary",
+        "musiclibrary",
+        "tvlibrary",
+        "imovielibrary",
+        "fcpbundle",
+        "bundle",
+        "framework",
+        "pkg",
+        "xcodeproj",
+        "lrdata",
+        "lrlibrary",
+        "cocatalog",
+        "rtfd",
+        "plugin",
+        "kext",
+    ];
+    let v: Vec<FoundFolder> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.path())
+        .filter(|p| {
+            let ext = p
+                .extension()
+                .map(|e| e.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            // Names the system cannot hand over exactly would lead nowhere.
+            !file_name(p).starts_with('.') && !PACKAGES.contains(&&*ext) && p.to_str().is_some()
+        })
+        .filter_map(|path| {
+            let m = std::fs::symlink_metadata(&path).ok()?;
+            (m.st_flags() & HIDDEN == 0).then(|| FoundFolder {
+                name: shown_name(&path),
+                modified: m.modified().ok(),
+                path,
+            })
+        })
+        .collect();
+    merge_sort(v, &|a: &FoundFolder, b| FinderOrder.compare(&a.name, &b.name))
+}
+
+/// The way Finder names it, in the language of the system.
+pub fn shown_name(p: &Path) -> String {
+    NSFileManager::defaultManager()
+        .displayNameAtPath(&NSString::from_str(&p.to_string_lossy()))
+        .to_string()
+}
+
+/// Local time in the form cameras use, "2026:05:01 12:30:15".
+pub fn local_time(t: std::time::SystemTime) -> Option<String> {
+    let s = t.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as libc::time_t;
+    let mut m: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&s, &mut m) }.is_null() {
+        return None;
+    }
+    Some(format!(
+        "{:04}:{:02}:{:02} {:02}:{:02}:{:02}",
+        m.tm_year + 1900,
+        m.tm_mon + 1,
+        m.tm_mday,
+        m.tm_hour,
+        m.tm_min,
+        m.tm_sec
+    ))
 }
 
 /// Keeps the exact bytes of the name; other constructors change the form of accents.

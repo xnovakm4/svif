@@ -3,7 +3,7 @@
 use super::panel::place_turned;
 use super::*;
 use crate::app;
-use crate::thumbs::Thumb;
+use crate::thumbs::{Thumb, plain_folder};
 use crate::ui::widgets::ns;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -24,6 +24,7 @@ pub struct Item {
     pub quarter: u8,
     /// Has changes that are not saved.
     pub edited: bool,
+    pub folder: bool,
 }
 
 struct Tile {
@@ -59,16 +60,17 @@ define_class!(
         fn down(&self, e: &NSEvent) {
             let Some(i) = self.item_at(e) else { return };
             app::with(|a| {
-                a.select(i);
+                a.focus_photos();
+                a.select_tile(i);
                 if e.clickCount() == 2 {
-                    a.run(crate::command::Command::Window, e.timestamp());
+                    a.open_tile(e.timestamp());
                 }
             });
         }
         #[unsafe(method(rightMouseDown:))]
         fn right_down(&self, e: &NSEvent) {
             if let Some(i) = self.item_at(e) {
-                app::with(|a| a.select(i));
+                app::with(|a| a.select_tile(i));
             }
         }
         #[unsafe(method(rightMouseUp:))]
@@ -305,7 +307,11 @@ impl GridView {
                 let t = tiles.entry(item.id).or_insert_with(|| {
                     let (outer, image, text) = (CALayer::new(), CALayer::new(), CATextLayer::new());
                     image.setContentsGravity(unsafe { kCAGravityResizeAspect });
-                    image.setBackgroundColor(Some(&grey(255.0, 0.05).CGColor()));
+                    if !item.folder {
+                        image.setBackgroundColor(Some(&grey(255.0, 0.05).CGColor()));
+                    } else if let Some(i) = plain_folder() {
+                        unsafe { image.setContents(Some(i.as_ref())) };
+                    }
                     text.setFontSize(11.0);
                     text.setAlignmentMode(unsafe { kCAAlignmentCenter });
                     text.setTruncationMode(unsafe { kCATruncationMiddle });

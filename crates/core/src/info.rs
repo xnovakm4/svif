@@ -21,6 +21,17 @@ pub struct Info {
     pub model: Option<String>,
     pub lens: Option<String>,
     pub profile: Option<String>,
+    pub software: Option<String>,
+    /// Numbers of the EXIF standard.
+    pub program: Option<u32>,
+    pub metering: Option<u32>,
+    pub flash: Option<u32>,
+    pub dpi: Option<f64>,
+    /// Degrees, north and east are positive.
+    pub place: Option<(f64, f64)>,
+    /// The kind of the file as the system names it.
+    pub kind: Option<String>,
+    pub folder: Option<String>,
     /// Red, green and blue counts.
     pub histogram: Option<[[u32; 64]; 3]>,
     /// Has no pixels of its own, the size is only the one it is drawn in.
@@ -29,7 +40,7 @@ pub struct Info {
     pub motion: Option<Motion>,
 }
 
-/// Czech number: decimal comma, no trailing zeros.
+/// Number in the chosen language, no trailing zeros.
 fn num(v: f64, digits: usize) -> String {
     let s = format!("{v:.digits$}");
     let s = if s.contains('.') {
@@ -128,6 +139,24 @@ impl Info {
         lines.join("\n")
     }
 
+    /// One line for the bar under the thumbnails. `modified` stands in for a missing date and
+    /// `bytes` is known before the rest is read.
+    pub fn status(info: Option<&Info>, bytes: u64, modified: Option<&str>) -> String {
+        let empty = Info::default();
+        let i = info.unwrap_or(&empty);
+        let mut v = vec![i.dimensions(), format_bytes(bytes)];
+        v.extend(text(&i.date).or(modified).map(format_date));
+        v.extend(i.camera());
+        v.extend(text(&i.lens).map(String::from));
+        let values = i.exposure_values().into_iter();
+        v.extend(values.map(|(v, what)| if what == "ISO" { format!("ISO {v}") } else { v }));
+        if i.motion.is_some() {
+            v.push(format!("▶ {}", tr().has_video));
+        }
+        v.retain(|p| !p.is_empty());
+        v.join("  ·  ")
+    }
+
     pub fn rows(&self) -> Vec<(&'static str, String)> {
         let mut v = vec![];
         if let Some(d) = text(&self.date).map(format_date) {
@@ -146,7 +175,47 @@ impl Info {
                 format!("{}{} EV", if b > 0.0 { "+" } else { "−" }, num(b.abs(), 1)),
             ));
         }
+        let t = tr();
+        let one_of = |list: &[&'static str], i: Option<u32>| {
+            let i = (i? as usize).checked_sub(1)?;
+            list.get(i).map(|s| s.to_string())
+        };
+        let programs = [
+            t.program_manual,
+            t.program_auto,
+            t.program_aperture,
+            t.program_shutter,
+            t.program_creative,
+            t.program_action,
+            t.program_portrait,
+            t.program_landscape,
+        ];
+        v.extend(one_of(&programs, self.program).map(|s| (t.program, s)));
+        let meterings = [
+            t.metering_average,
+            t.metering_center,
+            t.metering_spot,
+            t.metering_spots,
+            t.metering_matrix,
+            t.metering_partial,
+        ];
+        v.extend(one_of(&meterings, self.metering).map(|s| (t.metering, s)));
+        // The lowest bit says whether it fired.
+        let flash = self
+            .flash
+            .map(|f| if f & 1 == 1 { t.flash_on } else { t.flash_off });
+        v.extend(flash.map(|s| (t.flash, s.to_string())));
+        if let Some((lat, lon)) = self.place {
+            v.push((t.place, format!("{lat:.5}, {lon:.5}")));
+        }
+        v.extend(text(&self.software).map(|s| (t.software, s.to_string())));
         v.extend(text(&self.profile).map(|p| (tr().colors, p.to_string())));
+        // 72 is written by everybody who has nothing to say about it.
+        if let Some(d) = positive(self.dpi).filter(|d| (d - 72.0).abs() > 0.5) {
+            v.push((t.resolution, format!("{} DPI", num(d, 0))));
+        }
+        v.extend(text(&self.kind).map(|s| (t.kind, s.to_string())));
+        v.extend(text(&self.folder).map(|s| (t.folder, s.to_string())));
         if self.bytes > 0 {
             v.push((tr().file_size, format_bytes(self.bytes)));
         }
@@ -181,7 +250,7 @@ fn date(y: u32, m: u32, d: u32) -> String {
     )
 }
 
-fn format_date(s: &str) -> String {
+pub fn format_date(s: &str) -> String {
     let p: Vec<u32> = s
         .split([':', ' ', '-', 'T'])
         .map_while(|x| x.parse().ok())
@@ -275,5 +344,54 @@ mod tests {
             (format_bytes(100), format_bytes(8_640_000)),
             ("1 kB".into(), "8.6 MB".into())
         );
+    }
+
+    #[test]
+    fn status_line() {
+        let modified = Some("2026:12:26 09:05:00");
+        assert_eq!(
+            Info::status(None, 2_500_000, modified),
+            "2.5 MB  ·  2026-12-26 9:05"
+        );
+        let i = Info {
+            size: Some(Size::new(6000.0, 4000.0)),
+            date: Some("2026:05:01 12:30:15".into()),
+            iso: Some(100),
+            ..Default::default()
+        };
+        assert_eq!(
+            Info::status(Some(&i), 1000, modified),
+            "6000 × 4000, 24 MP  ·  1 kB  ·  2026-05-01 12:30  ·  ISO 100"
+        );
+    }
+
+    #[test]
+    fn details_of_the_exposure() {
+        let i = Info {
+            program: Some(3),
+            metering: Some(5),
+            flash: Some(16),
+            dpi: Some(300.0),
+            place: Some((49.5, -14.123456)),
+            ..Default::default()
+        };
+        assert_eq!(
+            i.rows(),
+            [
+                ("Program", "Aperture priority".to_string()),
+                ("Metering", "Multi-segment".into()),
+                ("Flash", "Did not fire".into()),
+                ("Place", "49.50000, -14.12346".into()),
+                ("Resolution", "300 DPI".into()),
+            ]
+        );
+        let i = Info {
+            program: Some(0),
+            metering: Some(255),
+            flash: Some(9),
+            dpi: Some(72.0),
+            ..Default::default()
+        };
+        assert_eq!(i.rows(), [("Flash", "Fired".to_string())]);
     }
 }

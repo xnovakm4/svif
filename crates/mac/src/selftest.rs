@@ -212,6 +212,7 @@ pub fn start(a: &'static App) -> bool {
         "files" => files(&mut s, file.parent().unwrap().to_path_buf()),
         "many" => many(&mut s),
         "window" => window(&mut s),
+        "folders" => folders(&mut s),
         "grid" => grid(&mut s),
         "edit" => edit(&mut s),
         "video" => video(&mut s),
@@ -485,6 +486,169 @@ fn grid(s: &mut Vec<Step>) {
             "Enter opens the marked photo in the full screen",
         );
         shoot(a, "grid-opened");
+        0.0
+    }));
+}
+
+/// Needs a folder with two subfolders with pictures and at least three photos.
+fn folders(s: &mut Vec<Step>) {
+    use crate::command::Command::*;
+    thread_local! { static WAS: RefCell<(Vec<String>, Vec<String>, String)> = RefCell::default(); }
+    s.push(Box::new(|a| {
+        key(a, 36, "\r", false, false);
+        0.8
+    }));
+    s.push(tiles("folders"));
+    s.push(Box::new(|a| {
+        let (folders, files, marked) = a.tiles_for_test();
+        check(folders.len() == 3, format!("folders come first: {folders:?}"));
+        check(
+            marked == files[a.probe().index],
+            format!("the photo {marked} is marked"),
+        );
+        let (name, details) = a.status_for_test();
+        check(details.contains("MP"), format!("status: {name} | {details}"));
+        WAS.set((folders, files, marked));
+        key(a, 115, "", false, false);
+        for (c, k) in [(37, "l"), (51, "\u{8}"), (8, "c")] {
+            key(a, c, k, false, false);
+        }
+        0.5
+    }));
+    s.push(Box::new(|a| {
+        let (folders, files, marked) = a.tiles_for_test();
+        check(
+            marked != WAS.with_borrow(|w| w.2.clone()),
+            "Home marks the parent",
+        );
+        check(
+            files.len() == WAS.with_borrow(|w| w.1.len()) && a.unsaved_for_test() == 0,
+            format!("keys for photos do nothing with {}", folders[0]),
+        );
+        println!("     status: {:?}", a.status_for_test());
+        key(a, 36, "\r", false, false);
+        0.8
+    }));
+    s.push(tiles("parent"));
+    s.push(Box::new(|a| {
+        let (folders, files, marked) = a.tiles_for_test();
+        check(
+            folders.contains(&marked),
+            format!(
+                "in the parent, {marked} is marked of {folders:?}, {} photos",
+                files.len()
+            ),
+        );
+        println!("     status: {:?}", a.status_for_test());
+        key(a, 36, "\r", false, false);
+        0.8
+    }));
+    s.push(Box::new(|a| {
+        let now = a.tiles_for_test();
+        check(now.2 == now.0[1], format!("back inside, {} is marked", now.2));
+        check(now.1 == WAS.with_borrow(|w| w.1.clone()), "with the same photos");
+        let i = now.0.len() + 2;
+        a.select_tile(i);
+        a.run(SortSize, 0.0);
+        a.run(SortReverse, 0.0);
+        check(a.tiles_for_test().2 == now.1[2], "sorting keeps the marked photo");
+        check(a.tiles_for_test().1 != now.1, "sorting changes the order");
+        0.4
+    }));
+    s.push(tiles("sorted"));
+    s.push(Box::new(|a| {
+        a.run(SortReverse, 0.0);
+        a.run(SortName, 0.0);
+        a.run(Find, 0.0);
+        let e = a.browser().search.currentEditor();
+        check(e.is_some(), "Cmd+F goes to the search field");
+        let word = WAS.with_borrow(|w| w.1[0].chars().take(4).collect::<String>().to_uppercase());
+        if let Some(e) = e {
+            unsafe {
+                let _: () = objc2::msg_send![&e, insertText: &*NSString::from_str(&word)];
+            }
+        }
+        0.6
+    }));
+    s.push(Box::new(|a| {
+        let (_, files, marked) = a.tiles_for_test();
+        let all = WAS.with_borrow(|w| w.1.len());
+        check(
+            !files.is_empty() && files.len() < all && files.contains(&marked),
+            format!("the search leaves {files:?} of {all}"),
+        );
+        println!("     status: {:?}", a.status_for_test());
+        shoot(a, "search");
+        a.end_search(true);
+        check(
+            a.browser().search.currentEditor().is_none(),
+            "keys are back at the photos",
+        );
+        // Nothing found for a moment must not move the mark to the parent.
+        a.set_search("nothing like this".into());
+        check(
+            a.tiles_for_test().0.len() == 1,
+            "only the parent stays when nothing is found",
+        );
+        a.set_search(String::new());
+        check(
+            a.tiles_for_test().2 == WAS.with_borrow(|w| w.1[2].clone()),
+            "the photo marked before the search is marked again",
+        );
+        a.run(ShowRaw, 0.0);
+        0.3
+    }));
+    s.push(Box::new(|a| {
+        let (folders, files, marked) = a.tiles_for_test();
+        check(
+            files.is_empty() && marked == folders[1],
+            "no RAW here, a folder is marked",
+        );
+        shoot(a, "filtered");
+        let mtm = MainThreadMarker::new().unwrap();
+        let on = |c: crate::command::Command| {
+            let i = NSMenuItem::new(mtm);
+            i.setTag(c.tag());
+            a.validate(&i)
+        };
+        check(
+            on(Install) && on(Update) && on(FileTypes) && on(Help) && !on(Trash) && !on(Crop),
+            "the menu works without a photo",
+        );
+        a.run(ShowAll, 0.0);
+        a.run(Last, 0.0);
+        key(a, 36, "\r", false, false);
+        0.1
+    }));
+    s.push(settle(3.0));
+    s.push(Box::new(|a| {
+        let p = a.probe();
+        check(!p.windowed && p.index + 1 == p.len, "Enter opens the last photo");
+        a.run(Parent, 0.0);
+        1.0
+    }));
+    s.push(Box::new(|a| {
+        check(a.probe().grid, "Cmd+Up shows the parent in the browser");
+        a.run(Find, 0.0);
+        a.run(Grid, 0.0);
+        check(
+            a.has_keys_for_test(),
+            "keys work after leaving the search for the photo",
+        );
+        a.run(Grid, 0.0);
+        a.browser().squeeze_for_test(80.0);
+        0.2
+    }));
+    s.push(Box::new(|a| {
+        a.browser().squeeze_for_test(700.0);
+        0.2
+    }));
+    s.push(Box::new(|a| {
+        let (field, pane) = a.browser().search_for_test();
+        check(
+            (field - pane + 12.0).abs() < 1.0,
+            format!("the search field ends at {field} in a pane of {pane}"),
+        );
         0.0
     }));
 }

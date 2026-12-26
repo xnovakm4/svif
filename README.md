@@ -17,7 +17,8 @@ else stays out of the way until you move the cursor to an edge.
 
 - **Instant browsing.** Images are decoded ahead and drawn with Metal. The wheel, arrows or Space go on.
 - **Panels at the edges.** Thumbnails, editing, photo information with a histogram, zoom. Pin those you like.
-- **Browser.** Enter switches to a window with a folder tree and thumbnails of any size.
+- **Browser.** Enter switches to a window with a folder tree, folders with previews and
+  thumbnails of any size. Sort, filter and search there.
 - **Editing.** Rotate, crop (free, by ratio or to a common size in pixels) and resize. The result is saved as a copy.
 - **Videos in photos.** Plays Live Photos with the video next to them and motion photos with the video inside.
 - **Many formats.** JPEG, HEIC, PNG, WebP, AVIF, TIFF, RAW, PSD, SVG, PDF and more, see the [list](docs/usage.md#formats).

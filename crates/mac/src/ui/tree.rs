@@ -4,7 +4,7 @@
 use super::widgets::*;
 use super::*;
 use crate::app;
-use crate::files::FinderOrder;
+use crate::files::{shown_name, subfolders};
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
@@ -15,7 +15,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use svif_core::lang::tr;
-use svif_core::list::{NameOrder, file_name, merge_sort};
+use svif_core::list::file_name;
 
 struct Node {
     /// The outline identifies items by this object.
@@ -142,59 +142,6 @@ fn path_of(item: &AnyObject) -> PathBuf {
         .unwrap_or_default()
 }
 
-/// Folders worth offering: no hidden ones and no packages, which Finder shows as files.
-fn subfolders(dir: &Path) -> Vec<(PathBuf, String)> {
-    use std::os::macos::fs::MetadataExt;
-    const HIDDEN: u32 = 0x8000;
-    const PACKAGES: &[&str] = &[
-        "app",
-        "photoslibrary",
-        "photolibrary",
-        "musiclibrary",
-        "tvlibrary",
-        "imovielibrary",
-        "fcpbundle",
-        "bundle",
-        "framework",
-        "pkg",
-        "xcodeproj",
-        "lrdata",
-        "lrlibrary",
-        "cocatalog",
-        "rtfd",
-        "plugin",
-        "kext",
-    ];
-    let v: Vec<(String, PathBuf)> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-        .map(|e| (file_name(&e.path()), e.path()))
-        .filter(|(n, p)| {
-            let ext = p
-                .extension()
-                .map(|e| e.to_string_lossy().to_lowercase())
-                .unwrap_or_default();
-            // Names the system cannot hand over exactly would lead nowhere.
-            !n.starts_with('.') && !PACKAGES.contains(&&*ext) && p.to_str().is_some()
-        })
-        .filter(|(_, p)| std::fs::symlink_metadata(p).is_ok_and(|m| m.st_flags() & HIDDEN == 0))
-        .collect();
-    let v = v.into_iter().map(|(_, p)| (shown_name(&p), p)).collect();
-    merge_sort(v, &|a: &(String, PathBuf), b| FinderOrder.compare(&a.0, &b.0))
-        .into_iter()
-        .map(|(n, p)| (p, n))
-        .collect()
-}
-
-/// The way Finder names it, in the language of the system.
-fn shown_name(p: &Path) -> String {
-    NSFileManager::defaultManager()
-        .displayNameAtPath(&NSString::from_str(&p.to_string_lossy()))
-        .to_string()
-}
-
 impl Tree {
     pub fn new(mtm: MainThreadMarker) -> (Retained<Tree>, Retained<NSScrollView>) {
         let o = NSOutlineView::new(mtm);
@@ -315,7 +262,7 @@ impl Tree {
 
     fn read(&self, dir: PathBuf) {
         in_background(move || {
-            let found = subfolders(&dir);
+            let found = subfolders(&dir).into_iter().map(|f| (f.path, f.name)).collect();
             DispatchQueue::main().exec_async(move || {
                 app::with(|a| a.tree().loaded(&dir, found));
             });

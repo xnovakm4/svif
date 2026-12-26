@@ -4,12 +4,14 @@ use crate::decode::{Format, Source, get, get_dict, get_f64};
 use objc2::rc::autoreleasepool;
 use objc2_core_foundation::*;
 use objc2_core_graphics::*;
+use objc2_foundation::NSString;
 use objc2_image_io::*;
+use objc2_uniform_type_identifiers::UTType;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use svif_core::info::Info;
-use svif_core::list::FileId;
+use svif_core::list::{FileId, file_name, is_image};
 
 /// The least that is decoded. Smaller ones would not be faster.
 const SIDE: i32 = 256;
@@ -28,7 +30,30 @@ pub struct Thumb {
     pub histogram: Arc<[[u32; 64]; 3]>,
     /// The size in pixels it was made for.
     pub side: i32,
+    /// Images and folders inside, only for a folder that could be read.
+    pub contents: Option<(usize, usize)>,
 }
+
+#[derive(Clone)]
+pub enum Job {
+    Image(PathBuf),
+    /// `peek`: pictures from the folder may be shown on it.
+    Folder {
+        path: PathBuf,
+        peek: bool,
+        up: bool,
+    },
+}
+
+impl Job {
+    /// Reads a folder, which may be slow.
+    fn peeks(&self) -> bool {
+        matches!(self, Job::Folder { peek: true, .. })
+    }
+}
+
+/// A slow folder must not take all threads from the photos.
+const FOLDERS_AT_ONCE: usize = 2;
 
 // CGImage is immutable and reference counted atomically.
 unsafe impl Send for Thumb {}
@@ -87,12 +112,141 @@ pub fn load_thumb(path: &Path, need: i32, large: &Mutex<()>) -> Option<Thumb> {
         ratio,
         histogram: Arc::new(histogram),
         side: need,
+        contents: None,
+    })
+}
+
+/// The first few images by name, and how many images and folders there are.
+fn look_inside(dir: &Path) -> Option<(Vec<PathBuf>, (usize, usize))> {
+    use std::os::macos::fs::MetadataExt;
+    /// Kept in the cloud, reading it would start a download.
+    const DATALESS: u32 = 0x4000_0000;
+    let here = |p: &Path| std::fs::metadata(p).is_ok_and(|m| m.st_flags() & DATALESS == 0);
+    if !here(dir) {
+        return None;
+    }
+    let (mut images, mut folders) = (vec![], 0);
+    for e in std::fs::read_dir(dir).ok()?.flatten() {
+        let p = e.path();
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
+            folders += usize::from(!file_name(&p).starts_with('.'));
+        } else if is_image(&p) {
+            images.push(p);
+        }
+    }
+    let n = images.len();
+    // The exact order of Finder is not worth sorting thousands of names here.
+    images.sort_unstable();
+    // A few spare ones in case some cannot be read.
+    images.truncate(12);
+    images.retain(|p| here(p));
+    Some((images, (n, folders)))
+}
+
+/// Shown until the pictures from a folder are ready.
+pub fn plain_folder() -> Option<CFRetained<CGImage>> {
+    thread_local! { static IMAGE: Option<CFRetained<CGImage>> =
+    folder_thumb(Path::new(""), false, false, 512, &Mutex::new(())).map(|t| t.image) }
+    IMAGE.with(|i| i.clone())
+}
+
+/// A folder with up to four pictures from it.
+fn folder_thumb(path: &Path, peek: bool, up: bool, need: i32, large: &Mutex<()>) -> Option<Thumb> {
+    let inside = if peek { look_inside(path) } else { None };
+    let side = need.max(SIDE) as f64;
+    let (w, h) = (side, (side * 0.8).round());
+    let pictures: Vec<Thumb> = inside
+        .iter()
+        .flat_map(|i| &i.0)
+        .filter_map(|p| autoreleasepool(|_| load_thumb(p, need / 2, large)))
+        .take(4)
+        .collect();
+    let r = |x: f64, y: f64, w: f64, h: f64| CGRect::new(CGPoint::new(x, y), CGSize::new(w, h));
+    let image = unsafe {
+        let space = CGColorSpace::with_name(Some(kCGColorSpaceDisplayP3));
+        let c = CGBitmapContextCreate(
+            std::ptr::null_mut(),
+            w as usize,
+            h as usize,
+            8,
+            0,
+            space.as_deref(),
+            CGImageAlphaInfo::PremultipliedLast.0,
+        )?;
+        let c = Some(&*c);
+        let rounded = |b: CGRect, radius: f64| {
+            let p = CGPath::with_rounded_rect(b, radius, radius, std::ptr::null());
+            CGContext::add_path(c, Some(&p));
+        };
+        // Zero is at the bottom. The tab, then the body.
+        CGContext::set_rgb_fill_color(c, 0.22, 0.45, 0.62, 1.0);
+        rounded(r(0.0, h * 0.5, w * 0.42, h * 0.5), w * 0.05);
+        CGContext::fill_path(c);
+        CGContext::set_rgb_fill_color(c, 0.33, 0.61, 0.81, 1.0);
+        rounded(r(0.0, 0.0, w, h * 0.88), w * 0.05);
+        CGContext::fill_path(c);
+        let (edge, gap) = (w * 0.06, w * 0.03);
+        let area = r(edge, edge, w - 2.0 * edge, h * 0.88 - 2.0 * edge);
+        let n = pictures.len();
+        for (i, t) in pictures.iter().enumerate() {
+            let columns = if n == 1 { 1 } else { 2 };
+            let rows = if n > 2 { 2 } else { 1 };
+            // The third of three takes the whole row.
+            let wide = n == 3 && i == 2;
+            let cw = (area.size.width - gap * (columns - 1) as f64) / columns as f64;
+            let ch = (area.size.height - gap * (rows - 1) as f64) / rows as f64;
+            let b = r(
+                area.origin.x + (i % columns) as f64 * (cw + gap),
+                area.origin.y + (rows - 1 - i / columns) as f64 * (ch + gap),
+                if wide { area.size.width } else { cw },
+                ch,
+            );
+            CGContext::save_g_state(c);
+            rounded(b, w * 0.02);
+            CGContext::clip(c);
+            // Transparent drawings need something behind them.
+            CGContext::set_rgb_fill_color(c, 0.12, 0.12, 0.12, 1.0);
+            CGContext::fill_rect(c, b);
+            let k = (b.size.width / t.ratio).max(b.size.height);
+            let (iw, ih) = (k * t.ratio, k);
+            let place = r(
+                b.origin.x + (b.size.width - iw) / 2.0,
+                b.origin.y + (b.size.height - ih) / 2.0,
+                iw,
+                ih,
+            );
+            CGContext::draw_image(c, place, Some(&t.image));
+            CGContext::restore_g_state(c);
+        }
+        if up {
+            let (x, y, d) = (w / 2.0, h * 0.44, h * 0.2);
+            CGContext::set_rgb_stroke_color(c, 1.0, 1.0, 1.0, 0.95);
+            CGContext::set_line_width(c, w * 0.045);
+            CGContext::set_line_cap(c, CGLineCap::Round);
+            CGContext::set_line_join(c, CGLineJoin::Round);
+            CGContext::move_to_point(c, x, y - d);
+            CGContext::add_line_to_point(c, x, y + d);
+            CGContext::move_to_point(c, x - d * 0.8, y + d * 0.2);
+            CGContext::add_line_to_point(c, x, y + d);
+            CGContext::add_line_to_point(c, x + d * 0.8, y + d * 0.2);
+            CGContext::stroke_path(c);
+        }
+        CGBitmapContextCreateImage(c)?
+    };
+    Some(Thumb {
+        image,
+        ratio: w / h,
+        histogram: Arc::new([[0; 64]; 3]),
+        side: need,
+        contents: inside.map(|i| i.1),
     })
 }
 
 #[derive(Default)]
 struct State {
-    wanted: Vec<(FileId, PathBuf)>,
+    wanted: Vec<(FileId, Job)>,
+    /// Folders being drawn.
+    folders: usize,
     need: i32,
     /// And the size being made.
     running: HashMap<FileId, i32>,
@@ -104,6 +258,8 @@ pub struct Thumbs {
     state: Mutex<State>,
     wake: Condvar,
     large: Mutex<()>,
+    /// The same for pictures on folders, so that a slow one does not hold up the photos.
+    large_inside: Mutex<()>,
 }
 
 impl Thumbs {
@@ -112,6 +268,7 @@ impl Thumbs {
             state: Mutex::default(),
             wake: Condvar::new(),
             large: Mutex::new(()),
+            large_inside: Mutex::new(()),
         });
         let ready = Arc::new(ready);
         for _ in 0..4 {
@@ -131,22 +288,29 @@ impl Thumbs {
 
     fn work(&self, ready: &dyn Fn(FileId)) {
         loop {
-            let (id, path, need) = {
+            let (id, job, need) = {
                 let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
                     // A larger version waits until the smaller one is finished.
-                    if let Some(i) = s.wanted.iter().position(|w| !s.running.contains_key(&w.0)) {
+                    if let Some(i) = s.wanted.iter().position(|w| {
+                        !s.running.contains_key(&w.0) && (s.folders < FOLDERS_AT_ONCE || !w.1.peeks())
+                    }) {
                         let next = s.wanted.remove(i);
                         let need = s.need;
                         s.running.insert(next.0, need);
+                        s.folders += usize::from(next.1.peeks());
                         break (next.0, next.1, need);
                     }
                     s = self.wake.wait(s).unwrap_or_else(|e| e.into_inner());
                 }
             };
-            let thumb = autoreleasepool(|_| load_thumb(&path, need, &self.large));
+            let thumb = autoreleasepool(|_| match &job {
+                Job::Image(p) => load_thumb(p, need, &self.large),
+                Job::Folder { path, peek, up } => folder_thumb(path, *peek, *up, need, &self.large_inside),
+            });
             let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
             s.running.remove(&id);
+            s.folders -= usize::from(job.peeks());
             match thumb {
                 Some(t) => drop(s.done.insert(id, t)),
                 None => drop(s.failed.insert(id)),
@@ -174,7 +338,7 @@ impl Thumbs {
     /// What is on screen, the most important first. Replaces the previous request, so fast
     /// scrolling does not leave a queue behind. `need` is the longer side in pixels; smaller
     /// thumbnails stay in use until the new ones are ready.
-    pub fn request(&self, files: Vec<(FileId, PathBuf)>, need: i32) {
+    pub fn request(&self, files: Vec<(FileId, Job)>, need: i32) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = vec![];
         s.need = need;
@@ -244,6 +408,36 @@ pub fn load_info(path: &Path) -> Option<Info> {
             lens: text(&exif, kCGImagePropertyExifLensModel)
                 .or_else(|| text(&aux, kCGImagePropertyExifAuxLensModel)),
             profile: text(&Some(s.props.clone()), kCGImagePropertyProfileName),
+            software: text(&tiff, kCGImagePropertyTIFFSoftware),
+            program: number(&exif, kCGImagePropertyExifExposureProgram).map(|v| v as u32),
+            metering: number(&exif, kCGImagePropertyExifMeteringMode).map(|v| v as u32),
+            flash: number(&exif, kCGImagePropertyExifFlash).map(|v| v as u32),
+            dpi: number(&Some(s.props.clone()), kCGImagePropertyDPIWidth),
+            place: {
+                let gps = get_dict(&s.props, kCGImagePropertyGPSDictionary);
+                let at = |value, reference, negative: &str| {
+                    let sign = match text(&gps, reference) {
+                        Some(r) if r.eq_ignore_ascii_case(negative) => -1.0,
+                        _ => 1.0,
+                    };
+                    number(&gps, value).filter(|v| v.is_finite()).map(|v| v * sign)
+                };
+                at(kCGImagePropertyGPSLatitude, kCGImagePropertyGPSLatitudeRef, "S").zip(at(
+                    kCGImagePropertyGPSLongitude,
+                    kCGImagePropertyGPSLongitudeRef,
+                    "W",
+                ))
+            },
+            kind: path
+                .extension()
+                .and_then(|e| UTType::typeWithFilenameExtension(&NSString::from_str(&e.to_string_lossy())))
+                .and_then(|t| t.localizedDescription())
+                .map(|s| s.to_string()),
+            folder: path.parent().map(|d| {
+                let home =
+                    std::env::home_dir().and_then(|h| Some(Path::new("~").join(d.strip_prefix(h).ok()?)));
+                home.as_deref().unwrap_or(d).display().to_string()
+            }),
             histogram: None,
             vector: s.format == Format::Vector,
             motion: svif_core::motion::find(path),

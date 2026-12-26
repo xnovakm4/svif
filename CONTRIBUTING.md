@@ -34,7 +34,7 @@ cargo build --profile selftest -p svif --features selftest
 SVIF_HIDDEN=1 SVIF_PART=grid SVIF_SELFTEST=/path/photo.jpg SVIF_CONFIG=/tmp/svif.txt SVIF_OUT=/tmp target/selftest/svif
 ```
 
-Parts: `panels`, `browse`, `zoom`, `formats`, `many`, `window`, `grid`, `video`, `dialogs`, `edit` (saves a file next to
+Parts: `panels`, `browse`, `zoom`, `formats`, `many`, `window`, `grid`, `folders` (needs subfolders), `video`, `dialogs`, `edit` (saves a file next to
 the photo) and `files` (**deletes files in the folder**, use a copy). `formats` goes
 through `SVIF_COUNT` files of the folder, one by default. `SVIF_LANGUAGE=cs` chooses the language.
 

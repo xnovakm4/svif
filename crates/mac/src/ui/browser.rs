@@ -6,15 +6,19 @@ use super::widgets::*;
 use super::*;
 use crate::app;
 use crate::command::Command;
+use crate::menu;
 use objc2::rc::Retained;
-use objc2::{MainThreadMarker, MainThreadOnly, sel};
+use objc2::{MainThreadMarker, MainThreadOnly, msg_send, sel};
 use objc2_app_kit::*;
 use objc2_foundation::*;
 use svif_core::grid::{LARGEST, SMALLEST};
 use svif_core::lang::tr;
+use svif_core::list::{Arrangement, Kind, SortBy};
 
 const BAR: f64 = 44.0;
 const TREE: f64 = 240.0;
+/// Sorting, filtering and searching.
+const TOOLS: f64 = 44.0;
 
 pub struct Browser {
     pub view: Retained<Plain>,
@@ -25,7 +29,12 @@ pub struct Browser {
     placed: std::cell::Cell<bool>,
     bar: Retained<Plain>,
     line: Retained<Plain>,
-    count: Retained<NSTextField>,
+    name: Retained<NSTextField>,
+    details: Retained<NSTextField>,
+    pub search: Retained<NSSearchField>,
+    sort: Retained<NSPopUpButton>,
+    order: Retained<Button>,
+    kind: Retained<NSPopUpButton>,
     empty: Retained<NSTextField>,
     slider: Retained<NSSlider>,
     photo: Retained<Button>,
@@ -37,7 +46,84 @@ impl Browser {
         let view = Plain::new(mtm, rect(0.0, 0.0, 900.0, 560.0));
         view.setHidden(true);
         let grid = GridView::new(mtm);
-        let right = GridScroll::new(mtm, &grid);
+        let scroll = GridScroll::new(mtm, &grid);
+        let right = Plain::new(mtm, rect(0.0, 0.0, 700.0, 516.0));
+        right.paint(|b| {
+            grey(24.0, 1.0).setFill();
+            NSBezierPath::fillRect(b);
+        });
+        let popup = |x: f64, names: [&str; 4], commands: [Command; 4], tip: &str| {
+            let p = NSPopUpButton::initWithFrame_pullsDown(
+                NSPopUpButton::alloc(mtm),
+                rect(x, 9.0, 60.0, 26.0),
+                false,
+            );
+            for (n, c) in names.into_iter().zip(commands) {
+                p.addItemWithTitle(&ns(n));
+                if let Some(i) = p.lastItem() {
+                    i.setTag(c.tag());
+                    unsafe {
+                        i.setTarget(Some(app::target(mtm)));
+                        i.setAction(Some(sel!(svifCommand:)));
+                    }
+                }
+            }
+            p.setRefusesFirstResponder(true);
+            p.setToolTip(Some(&ns(tip)));
+            p.setAccessibilityLabel(Some(&ns(tip)));
+            p.sizeToFit();
+            right.addSubview(&p);
+            p
+        };
+        let sort = popup(12.0, menu::sort_names(), menu::SORTS, tr().sort);
+        let x = 12.0 + sort.frame().size.width + 4.0;
+        let order = Button::new(
+            mtm,
+            Look::Text,
+            "",
+            Command::SortReverse,
+            tr().sort_descending,
+            rect(x, 7.0, 32.0, 30.0),
+        );
+        right.addSubview(&order);
+        let kind = popup(x + 44.0, menu::kind_names(), menu::KINDS, tr().show_only);
+        let x = x + 44.0 + kind.frame().size.width + 12.0;
+        let search = NSSearchField::initWithFrame(
+            NSSearchField::alloc(mtm),
+            rect(x, 9.0, (700.0 - 12.0 - x).max(60.0), 26.0),
+        );
+        search.setPlaceholderString(Some(&ns(tr().search)));
+        search.setToolTip(Some(&ns(&tip(tr().search, "Cmd+F"))));
+        search.setSendsSearchStringImmediately(true);
+        unsafe {
+            search.setTarget(Some(app::target(mtm)));
+            search.setAction(Some(sel!(svifSearch:)));
+            let _: () = msg_send![&search, setDelegate: app::target(mtm)];
+        }
+        right.addSubview(&search);
+        // Follows the width of the pane, which the user may make very narrow for a while.
+        search.setTranslatesAutoresizingMaskIntoConstraints(false);
+        let end = search
+            .trailingAnchor()
+            .constraintEqualToAnchor_constant(&right.trailingAnchor(), -12.0);
+        end.setPriority(900.0);
+        for c in [
+            end,
+            search
+                .leadingAnchor()
+                .constraintEqualToAnchor_constant(&right.leadingAnchor(), x),
+            search
+                .topAnchor()
+                .constraintEqualToAnchor_constant(&right.topAnchor(), 9.0),
+            search.widthAnchor().constraintGreaterThanOrEqualToConstant(60.0),
+        ] {
+            c.setActive(true);
+        }
+        scroll.setFrame(rect(0.0, TOOLS, 700.0, 516.0 - TOOLS));
+        scroll.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
+        right.addSubview(&scroll);
         let (tree, left) = Tree::new(mtm);
         let split = NSSplitView::initWithFrame(NSSplitView::alloc(mtm), rect(0.0, 0.0, 900.0, 516.0));
         split.setVertical(true);
@@ -54,7 +140,9 @@ impl Browser {
             NSBezierPath::fillRect(b);
         });
         let line = separator(mtm, rect(0.0, 0.0, 900.0, 1.0));
-        let count = label(mtm, &digits(13.0, Weight::Regular), &dim());
+        let name = label(mtm, &digits(13.0, Weight::Medium), &ink());
+        let details = label(mtm, &digits(11.0, Weight::Regular), &dim());
+        details.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
         let empty = label(mtm, &font(15.0, Weight::Regular), &dim());
         empty.setHidden(true);
         empty.setAlignment(NSTextAlignment::Center);
@@ -91,7 +179,7 @@ impl Browser {
         slider.setRefusesFirstResponder(true);
         slider.setToolTip(Some(&ns(&tip(tr().thumbnail_size, "+ −"))));
         slider.setAccessibilityLabel(Some(&ns(tr().thumbnail_size)));
-        for v in [&*line as &NSView, &count, &photo, &full, &slider] {
+        for v in [&*line as &NSView, &name, &details, &photo, &full, &slider] {
             bar.addSubview(v);
         }
         view.addSubview(&split);
@@ -102,11 +190,16 @@ impl Browser {
             grid,
             tree,
             split,
-            sides: [left.into_super(), right.into_super().into_super()],
+            sides: [left.into_super(), right.into_super()],
             placed: std::cell::Cell::new(false),
             bar,
             line,
-            count,
+            name,
+            details,
+            search,
+            sort,
+            order,
+            kind,
             empty,
             slider,
             photo,
@@ -132,9 +225,24 @@ impl Browser {
         let photo = full - 6.0 - self.photo.frame().size.width;
         self.full.setFrameOrigin(NSPoint::new(full, 6.0));
         self.photo.setFrameOrigin(NSPoint::new(photo, 6.0));
-        self.count.setFrame(rect(14.0, 13.0, photo - 30.0, 18.0));
+        self.name.setFrame(rect(14.0, 5.0, photo - 30.0, 18.0));
+        self.details.setFrame(rect(14.0, 23.0, photo - 30.0, 16.0));
         self.empty
             .setFrame(rect(240.0, s.height / 2.0 - 40.0, s.width - 250.0, 24.0));
+    }
+
+    /// Width of the pane with thumbnails.
+    #[cfg(feature = "selftest")]
+    pub fn squeeze_for_test(&self, w: f64) {
+        self.split
+            .setPosition_ofDividerAtIndex(self.split.frame().size.width - w, 0);
+    }
+    /// The right end of the search field and of the pane.
+    #[cfg(feature = "selftest")]
+    pub fn search_for_test(&self) -> (f64, f64) {
+        self.view.layoutSubtreeIfNeeded();
+        let f = self.search.frame();
+        (f.origin.x + f.size.width, self.sides[1].frame().size.width)
     }
 
     pub fn set_side(&self, v: f64) {
@@ -144,8 +252,33 @@ impl Browser {
         self.grid.set_side(v);
     }
 
-    pub fn set_count(&self, count: &str) {
-        set_text(&self.count, count);
+    pub fn set_status(&self, name: &str, details: &str) {
+        set_text(&self.name, name);
+        set_text(&self.details, details);
+        // The end may not fit.
+        self.details.setToolTip(Some(&ns(details)));
+    }
+
+    pub fn set_arrangement(&self, a: &Arrangement) {
+        let sort = match a.by {
+            SortBy::Name => Command::SortName,
+            SortBy::Date => Command::SortDate,
+            SortBy::Size => Command::SortSize,
+            SortBy::Type => Command::SortType,
+        };
+        let kind = match a.kind {
+            Kind::All => Command::ShowAll,
+            Kind::Pictures => Command::ShowPictures,
+            Kind::Raw => Command::ShowRaw,
+            Kind::Drawings => Command::ShowDrawings,
+        };
+        self.sort.selectItemWithTag(sort.tag());
+        self.kind.selectItemWithTag(kind.tag());
+        self.order.set_text(if a.descending { "↓" } else { "↑" });
+        let s = ns(&a.search);
+        if self.search.stringValue() != s {
+            self.search.setStringValue(&s);
+        }
     }
 
     /// Why there is nothing to see. Hidden otherwise, so that it does not catch the mouse.

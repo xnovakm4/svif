@@ -11,6 +11,10 @@ pub type FileId = u64;
 /// Implemented by the platform so that the order matches its file manager.
 pub trait NameOrder {
     fn compare(&self, a: &str, b: &str) -> Ordering;
+    /// Whether a search for `what` finds this name.
+    fn contains(&self, name: &str, what: &str) -> bool {
+        name.to_lowercase().contains(&what.to_lowercase())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,20 +45,121 @@ pub fn file_name(p: &Path) -> String {
         .unwrap_or_default()
 }
 
-pub const EXTENSIONS: &[&str] = &[
+const PICTURES: &[&str] = &[
     "jpg", "jpeg", "jpe", "jfif", "png", "heic", "heics", "heif", "hif", "avif", "tif", "tiff", "webp",
-    "gif", "bmp", "jxl", "jp2", "j2k", "mpo", "psd", "tga", "ico", "icns", "exr", "hdr", // RAW
-    "dng", "cr2", "cr3", "crw", "nef", "nrw", "arw", "srf", "sr2", "raf", "orf", "rw2", "pef", "srw", "raw",
-    "rwl", "3fr", "fff", "iiq", "erf", "mrw", "dcr", "mos", // Drawings
-    "svg", "svgz", "pdf", "ai",
+    "gif", "bmp", "jxl", "jp2", "j2k", "mpo", "psd", "tga", "ico", "icns", "exr", "hdr",
 ];
+const RAW: &[&str] = &[
+    "dng", "cr2", "cr3", "crw", "nef", "nrw", "arw", "srf", "sr2", "raf", "orf", "rw2", "pef", "srw", "raw",
+    "rwl", "3fr", "fff", "iiq", "erf", "mrw", "dcr", "mos",
+];
+const DRAWINGS: &[&str] = &["svg", "svgz", "pdf", "ai"];
+
+/// What the browser shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Kind {
+    #[default]
+    All,
+    Pictures,
+    Raw,
+    Drawings,
+}
+
+impl Kind {
+    pub fn fits(self, p: &Path) -> bool {
+        let list = match self {
+            Kind::All => return true,
+            Kind::Pictures => PICTURES,
+            Kind::Raw => RAW,
+            Kind::Drawings => DRAWINGS,
+        };
+        list.contains(&&*extension(p))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SortBy {
+    #[default]
+    Name,
+    /// When the file was changed.
+    Date,
+    Size,
+    Type,
+}
+
+/// How the folder is shown. The same order is used for browsing one by one.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Arrangement {
+    pub by: SortBy,
+    pub descending: bool,
+    pub kind: Kind,
+    pub search: String,
+}
+
+impl Arrangement {
+    pub fn is_partial(&self) -> bool {
+        self.kind != Kind::All || !self.search.trim().is_empty()
+    }
+
+    /// Every word has to be somewhere in the name.
+    pub fn finds(&self, name: &str, order: &dyn NameOrder) -> bool {
+        self.search.split_whitespace().all(|w| order.contains(name, w))
+    }
+
+    /// `files` come in the order of names, which also decides between equal ones.
+    pub fn files(&self, files: &[FoundFile], order: &dyn NameOrder) -> Vec<FoundFile> {
+        let mut v: Vec<FoundFile> = files
+            .iter()
+            .filter(|f| self.kind.fits(&f.path) && self.finds(&file_name(&f.path), order))
+            .cloned()
+            .collect();
+        match self.by {
+            SortBy::Name => {}
+            SortBy::Date => v.sort_by_key(|f| f.modified),
+            SortBy::Size => v.sort_by_key(|f| f.size),
+            SortBy::Type => v.sort_by_cached_key(|f| extension(&f.path)),
+        }
+        if self.descending {
+            v.reverse();
+        }
+        v
+    }
+
+    /// Folders have no size or type, there they stay in the order of names.
+    pub fn folders(&self, folders: &[FoundFolder], order: &dyn NameOrder) -> Vec<FoundFolder> {
+        let found = folders.iter().filter(|f| self.finds(&f.name, order));
+        let mut v: Vec<FoundFolder> = found.cloned().collect();
+        if self.by == SortBy::Date {
+            v.sort_by_key(|f| f.modified);
+        }
+        if self.descending && matches!(self.by, SortBy::Name | SortBy::Date) {
+            v.reverse();
+        }
+        v
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FoundFolder {
+    pub path: PathBuf,
+    /// As the system shows it, which may be translated.
+    pub name: String,
+    pub modified: Option<SystemTime>,
+}
+
+fn extension(p: &Path) -> String {
+    p.extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default()
+}
 
 pub fn is_image(p: &Path) -> bool {
     let hidden = p.file_name().is_none_or(|n| n.to_string_lossy().starts_with('.'));
     !hidden
-        && p.extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| EXTENSIONS.iter().any(|x| x.eq_ignore_ascii_case(e)))
+        && p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+            let mut all = PICTURES.iter().chain(RAW).chain(DRAWINGS);
+            all.any(|x| x.eq_ignore_ascii_case(e))
+        })
 }
 
 pub struct Listing {
@@ -141,6 +246,8 @@ pub struct FileList {
     current: usize,
     direction: Direction,
     next_id: FileId,
+    /// Files that are filtered out now. They keep their ids, so nothing is decoded again.
+    away: HashMap<PathBuf, Entry>,
 }
 
 impl Default for FileList {
@@ -150,6 +257,7 @@ impl Default for FileList {
             current: 0,
             direction: Direction::Forward,
             next_id: 1,
+            away: HashMap::new(),
         }
     }
 }
@@ -180,6 +288,7 @@ impl FileList {
     /// Starts over with other files.
     pub fn reset(&mut self, files: Vec<FoundFile>, current: usize) {
         self.entries.clear();
+        self.away.clear();
         self.direction = Direction::Forward;
         self.current = 0;
         self.update(files);
@@ -225,7 +334,7 @@ impl FileList {
                     place.insert(*j, i);
                     if e.file == f { Some(e.id) } else { None }
                 }
-                None => None,
+                None => self.away.remove(&f.path).filter(|e| e.file == f).map(|e| e.id),
             };
             let id = id.unwrap_or_else(|| {
                 self.next_id += 1;
@@ -238,6 +347,11 @@ impl FileList {
             .find_map(|j| place.get(&j))
             .or_else(|| (0..old_current.min(old.len())).rev().find_map(|j| place.get(&j)));
         self.current = survivor.copied().unwrap_or(0);
+        for (j, e) in old.into_iter().enumerate() {
+            if !place.contains_key(&j) {
+                self.away.insert(e.file.path.clone(), e);
+            }
+        }
     }
 
     pub fn remove(&mut self, id: FileId) -> Option<Entry> {
@@ -437,5 +551,89 @@ mod tests {
         let first = l.entries()[0].id;
         l.remove(first);
         assert_eq!(l.current().unwrap().name(), "2");
+    }
+
+    fn file(name: &str, day: u64, size: u64) -> FoundFile {
+        FoundFile {
+            path: PathBuf::from("/f").join(name),
+            modified: Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(day * 86400)),
+            size,
+        }
+    }
+
+    #[test]
+    fn arranging_files() {
+        let all = [
+            file("a.png", 3, 10),
+            file("b.JPG", 1, 30),
+            file("c.nef", 2, 20),
+            file("d b.svg", 2, 5),
+        ];
+        let names = |a: Arrangement| -> String {
+            let v = a.files(&all, &Plain);
+            v.iter().map(|f| file_name(&f.path)[..1].to_string()).collect()
+        };
+        let by = |by, descending| Arrangement {
+            by,
+            descending,
+            ..Default::default()
+        };
+        assert_eq!(names(by(SortBy::Name, false)), "abcd");
+        assert_eq!(names(by(SortBy::Name, true)), "dcba");
+        assert_eq!(names(by(SortBy::Date, false)), "bcda");
+        assert_eq!(names(by(SortBy::Size, true)), "bcad");
+        assert_eq!(names(by(SortBy::Type, false)), "bcad");
+        let only = |kind, search: &str| Arrangement {
+            kind,
+            search: search.into(),
+            ..Default::default()
+        };
+        assert_eq!(names(only(Kind::Pictures, "")), "ab");
+        assert_eq!(names(only(Kind::Raw, "")), "c");
+        assert_eq!(names(only(Kind::Drawings, "")), "d");
+        assert_eq!(names(only(Kind::All, "B")), "bd");
+        assert_eq!(names(only(Kind::All, " svg  D ")), "d");
+        assert_eq!(names(only(Kind::Raw, "b")), "");
+        assert!(!only(Kind::All, "  ").is_partial() && only(Kind::Raw, "").is_partial());
+    }
+
+    #[test]
+    fn arranging_folders() {
+        let f = |name: &str, day| FoundFolder {
+            path: PathBuf::from("/f").join(name),
+            name: name.into(),
+            modified: file(name, day, 0).modified,
+        };
+        let all = [f("a", 2), f("b", 1), f("c", 3)];
+        let names = |by, descending, search: &str| -> String {
+            let a = Arrangement {
+                by,
+                descending,
+                kind: Kind::Raw,
+                search: search.into(),
+            };
+            a.folders(&all, &Plain).into_iter().map(|f| f.name).collect()
+        };
+        assert_eq!(names(SortBy::Name, true, ""), "cba");
+        assert_eq!(names(SortBy::Date, false, ""), "bac");
+        assert_eq!(names(SortBy::Size, true, ""), "abc");
+        assert_eq!(names(SortBy::Name, false, "B"), "b");
+    }
+
+    #[test]
+    fn filtered_files_come_back_with_their_ids() {
+        let all = vec![file("a.png", 1, 1), file("b.png", 1, 1), file("c.png", 1, 1)];
+        let mut l = FileList::default();
+        l.reset(all.clone(), 1);
+        let ids: Vec<FileId> = l.entries().iter().map(|e| e.id).collect();
+        l.update(vec![all[2].clone()]);
+        assert_eq!((l.len(), l.index()), (1, 0));
+        // Changed while it was away.
+        let new = vec![file("a.png", 2, 1), all[1].clone(), all[2].clone()];
+        l.update(new);
+        let back: Vec<FileId> = l.entries().iter().map(|e| e.id).collect();
+        assert_eq!(back[1..], ids[1..]);
+        assert_ne!(back[0], ids[0]);
+        assert_eq!(l.index(), 2);
     }
 }

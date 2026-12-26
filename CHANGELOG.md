@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.0
+
+- The browser shows folders before the photos, with pictures from them, and the enclosing folder first.
+- Photos can be sorted by name, date, size and type, filtered by kind, and searched by name.
+- The bar under the thumbnails shows details of the marked photo or folder.
+- Installing, updating, file types and the list of controls are in the menu even without a photo.
+- Information about the photo has more details: exposure program, metering, flash, place, software, resolution, kind
+  and folder.
+- With displays side by side, moving past the shared edge opens its panel for a second, so there is time to come back.
+
 ## 0.3.0
 
 - The application is in English and Czech, by the system or by the choice in Settings → Language.

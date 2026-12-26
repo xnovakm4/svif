@@ -464,20 +464,15 @@ impl App {
                 m.edits.remove(&from);
             }
             // Files opened together are not watched, a new version has to be noticed here.
-            let replaced = m.fixed && m.list.entries().iter().any(|e| e.path() == to);
+            let replaced = m.fixed && m.all.iter().any(|f| f.path == to);
             if replaced {
-                let files = m.list.entries().iter().map(|e| {
-                    if e.path() == to {
-                        found(&to)
-                    } else {
-                        e.file.clone()
-                    }
-                });
-                let files: Vec<FoundFile> = files.collect();
-                m.list.update(files);
+                for f in m.all.iter_mut().filter(|f| f.path == to) {
+                    *f = found(&to);
+                }
+                m.arrange();
             }
             (
-                m.list.current().is_some_and(|c| c.file.path == from),
+                m.marked().is_none() && m.list.current().is_some_and(|c| c.file.path == from),
                 !m.fixed && m.folder.as_deref() == to.parent(),
                 taken,
                 replaced,
@@ -509,11 +504,11 @@ impl App {
     pub(super) fn may_quit(&'static self) -> bool {
         let (n, first, saving) = {
             let m = self.m.borrow();
-            let first = m
-                .list
-                .entries()
-                .iter()
-                .position(|e| m.edits.get(e.path()).is_some_and(Edit::is_precious));
+            // A filter may be hiding it.
+            let mut all = m.all.iter().map(|f| &f.path);
+            let first = all
+                .find(|p| m.edits.get(*p).is_some_and(Edit::is_precious))
+                .cloned();
             (m.precious(), first, !m.saving.is_empty())
         };
         if saving {
@@ -531,7 +526,8 @@ impl App {
             fill(tr().quit_more, &[("count", &n)])
         }));
         a.setInformativeText(&ns(tr().quit_note));
-        if first.is_some() {
+        let can_save = first.is_some();
+        if can_save {
             a.addButtonWithTitle(&ns(&more(tr().save)));
         }
         let drop = a.addButtonWithTitle(&ns(tr().quit_discard));
@@ -540,14 +536,14 @@ impl App {
         a.addButtonWithTitle(&ns(tr().quit_stay))
             .setKeyEquivalent(ns_string!("\u{1b}"));
         let mut i = a.runModal() - NSAlertFirstButtonReturn;
-        if first.is_none() {
+        if !can_save {
             i += 1;
         }
         if i == 0 {
             // After the termination was called off.
             after(0.05, move |a| {
-                if let Some(i) = first {
-                    a.select(i);
+                if let Some(p) = &first {
+                    a.show_hidden(p);
                 }
                 a.ask_save();
             });

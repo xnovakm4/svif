@@ -69,6 +69,17 @@ commands!(
     Install,
     Update,
     FileTypes,
+    SortName,
+    SortDate,
+    SortSize,
+    SortType,
+    SortReverse,
+    ShowAll,
+    ShowPictures,
+    ShowRaw,
+    ShowDrawings,
+    Find,
+    Parent,
 );
 
 impl Command {

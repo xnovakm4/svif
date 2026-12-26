@@ -3,11 +3,194 @@
 use super::*;
 use crate::ui::grid::Item;
 use svif_core::grid::{LARGEST, SMALLEST};
-use svif_core::info::position;
-use svif_core::lang::tr;
+use svif_core::info::{format_date, position};
+use svif_core::lang::{fill, tr};
 
 /// After this pause the marked photo is prepared, so that opening it is immediate.
 const PREPARE: f64 = 0.25;
+/// And after this one its details are read.
+const DETAILS: f64 = 0.06;
+
+/// Ids of folders do not mix with those of files.
+const FOLDER_IDS: FileId = 1 << 63;
+
+pub struct Folder {
+    pub id: FileId,
+    pub path: PathBuf,
+    pub name: String,
+    pub modified: Option<std::time::SystemTime>,
+    /// The parent of the folder being shown.
+    pub up: bool,
+    /// Its content can be read without the system asking the user.
+    peek: bool,
+}
+
+impl Folder {
+    pub fn job(&self) -> Job {
+        Job::Folder {
+            path: self.path.clone(),
+            peek: self.peek,
+            up: self.up,
+        }
+    }
+}
+
+/// The system asks about these places. The user should be asked only after going there.
+fn is_guarded(p: &Path, entered: &HashSet<PathBuf>) -> bool {
+    // Every application and every cloud service has its own permission there.
+    let library = std::env::home_dir().unwrap_or_default().join("Library");
+    let services = p.starts_with(&library) && p.components().count() <= library.components().count() + 2;
+    let guarded = services
+        || p.parent() == Some(Path::new("/Volumes"))
+        || std::env::home_dir().is_some_and(|h| {
+            p.parent() == Some(&h)
+                && ["Desktop", "Documents", "Downloads", "Library", "Music"]
+                    .iter()
+                    .any(|n| p.ends_with(n))
+        });
+    guarded && !entered.contains(p)
+}
+
+impl Model {
+    fn arrangement(&self) -> Arrangement {
+        Arrangement {
+            by: self.cfg.sort_by,
+            descending: self.cfg.sort_descending,
+            kind: self.kind,
+            search: self.search.clone(),
+        }
+    }
+
+    /// Files and folders in the order and choice of the user.
+    fn arranged(&mut self) -> Vec<FoundFile> {
+        let a = self.arrangement();
+        if std::mem::take(&mut self.mark_auto) {
+            self.mark = None;
+        }
+        let marked = self
+            .mark
+            .and_then(|i| self.folders.get(i))
+            .map(|f| f.path.clone());
+        let up = self.around.up.iter().map(|f| (f.clone(), true));
+        let inside = a.folders(&self.around.inside, &FinderOrder);
+        let found: Vec<_> = up.chain(inside.into_iter().map(|f| (f, false))).collect();
+        self.folders.clear();
+        for (f, up) in found {
+            let peek = !up && !is_guarded(&f.path, &self.entered);
+            let next = FOLDER_IDS + self.folder_next;
+            let key = (f.path.clone(), f.modified, peek);
+            // The same folder looks different as a parent, with an arrow.
+            let id = *self.folder_ids.entry(key).or_insert_with(|| {
+                self.folder_next += 1;
+                next
+            }) | (FileId::from(up) << 62);
+            self.folders.push(Folder {
+                id,
+                path: f.path,
+                name: f.name,
+                modified: f.modified,
+                up,
+                peek,
+            });
+        }
+        self.mark = marked.and_then(|p| self.folders.iter().position(|f| f.path == p));
+        a.files(&self.all, &FinderOrder)
+    }
+
+    /// After a change of the files, the order or the filter.
+    pub(super) fn arrange(&mut self) {
+        let files = self.arranged();
+        self.list.update(files);
+        if let Some(p) = &self.anchor {
+            self.list.select_path(p);
+        }
+        self.settle_mark();
+    }
+
+    /// The first listing. The opened file has to be seen whatever the filter is.
+    pub(super) fn adopt_all(&mut self, files: Vec<FoundFile>, opened: Option<usize>) {
+        let path = opened.and_then(|i| files.get(i)).map(|f| f.path.clone());
+        if path.as_ref().is_some_and(|p| !self.kind.fits(p)) {
+            self.kind = Kind::All;
+        }
+        self.all = files;
+        let files = self.arranged();
+        let i = path
+            .as_ref()
+            .and_then(|p| files.iter().position(|f| f.path == *p));
+        if self.list.is_empty() {
+            self.list.reset(files, i.unwrap_or(0));
+        } else {
+            self.list.adopt(files, i);
+        }
+        self.anchor = path;
+        self.settle_mark();
+    }
+
+    /// Something has to be marked, a photo if there is one.
+    pub(super) fn settle_mark(&mut self) {
+        if self.mark.is_some_and(|i| i >= self.folders.len()) {
+            self.mark = None;
+        }
+        if self.mark.is_none() && self.list.is_empty() && !self.folders.is_empty() {
+            self.mark = Some(1.min(self.folders.len() - 1));
+            self.mark_auto = true;
+        }
+    }
+
+    /// In a folder just opened: where the user came from, else the first thing in it.
+    pub(super) fn mark_first(&mut self) {
+        let from = self.came_from.take();
+        let from = from.and_then(|p| self.folders.iter().position(|f| f.path == p));
+        self.mark = from.or_else(|| self.folders.iter().position(|f| !f.up));
+        self.settle_mark();
+    }
+
+    /// The photo the user works with is the one to come back to after filtering.
+    pub(super) fn keep_current(&mut self) {
+        if self.marked().is_none() {
+            self.anchor = self.list.current().map(|c| c.file.path.clone());
+        }
+    }
+
+    /// Files with unusual names were opened explicitly, a listing of the folder lacks them.
+    pub(super) fn keep_unusual(&self, files: &mut Vec<FoundFile>) {
+        for (i, f) in self.all.iter().enumerate() {
+            let p = &f.path;
+            if !svif_core::list::is_image(p) && !files.iter().any(|g| g.path == *p) && p.exists() {
+                files.insert(i.min(files.len()), f.clone());
+            }
+        }
+    }
+
+    pub(super) fn go_to(&mut self, p: &Path) {
+        if let Some(i) = self.list.entries().iter().position(|e| e.path() == p) {
+            self.list.select(i);
+            self.mark = None;
+            self.anchor = Some(p.to_path_buf());
+        }
+    }
+
+    pub(super) fn marked(&self) -> Option<&Folder> {
+        self.mark.filter(|_| self.grid).and_then(|i| self.folders.get(i))
+    }
+
+    /// What copying and showing in Finder work with.
+    pub(super) fn target(&self) -> Option<PathBuf> {
+        match self.marked() {
+            Some(f) => Some(f.path.clone()),
+            None => self.list.current().map(|c| c.file.path.clone()),
+        }
+    }
+
+    /// Position in the browser, folders come first.
+    fn tile(&self) -> usize {
+        match self.mark {
+            Some(i) if i < self.folders.len() => i,
+            _ => self.folders.len() + self.list.index(),
+        }
+    }
+}
 
 impl App {
     pub fn tree(&self) -> &crate::ui::tree::Tree {
@@ -18,9 +201,127 @@ impl App {
     pub fn open_folder(&'static self, dir: PathBuf) {
         let same = self.m.borrow().folder.as_deref() == Some(&dir) && !self.m.borrow().fixed;
         if !same {
-            self.open_here(vec![dir]);
+            let from = self.m.borrow().folder.clone();
+            self.focus_photos();
+            self.open_here(vec![dir.clone()]);
+            let mut m = self.m.borrow_mut();
+            m.came_from = from.filter(|f| f.parent() == Some(&dir));
         }
     }
+
+    pub(super) fn open_parent(&'static self) {
+        let up = self.m.borrow().around.up.as_ref().map(|f| f.path.clone());
+        let Some(up) = up else { return };
+        if !self.m.borrow().grid {
+            self.show_grid(true);
+        }
+        self.open_folder(up);
+    }
+
+    // ---- Sorting, filtering, searching -----------------------------------------------------
+
+    fn rearrange(&'static self) {
+        self.m.borrow_mut().arrange();
+        self.sync_arrangement();
+        self.files_changed();
+        if !self.m.borrow().grid {
+            self.sync_empty();
+            self.refresh_position(true);
+        }
+    }
+
+    pub(super) fn sort(&'static self, f: impl Fn(&mut Config) + 'static) {
+        self.configure(f);
+        self.rearrange();
+    }
+
+    pub(super) fn show_kind(&'static self, k: Kind) {
+        self.m.borrow_mut().kind = k;
+        self.rearrange();
+    }
+
+    /// Goes to a photo of this folder even when the filter hides it.
+    pub(super) fn show_hidden(&'static self, p: &Path) {
+        {
+            let mut m = self.m.borrow_mut();
+            if !m.list.entries().iter().any(|e| e.path() == p) {
+                m.kind = Kind::All;
+                m.search.clear();
+                m.arrange();
+            }
+            m.go_to(p);
+        }
+        self.sync_arrangement();
+        self.files_changed();
+    }
+
+    pub fn set_search(&'static self, s: String) {
+        if self.m.borrow().search != s {
+            self.m.borrow_mut().search = s;
+            self.rearrange();
+        }
+    }
+
+    pub(super) fn sync_arrangement(&self) {
+        let a = self.m.borrow().arrangement();
+        self.ui.browser.set_arrangement(&a);
+    }
+
+    pub(super) fn start_search(&'static self) {
+        if !self.m.borrow().grid {
+            self.show_grid(true);
+        }
+        self.ui.window.makeFirstResponder(Some(&self.ui.browser.search));
+    }
+
+    /// Keys go back to the photos. What was found stays, unless it is to be cleared.
+    pub fn end_search(&'static self, clear: bool) {
+        if clear {
+            self.set_search(String::new());
+        }
+        self.focus_photos();
+    }
+
+    pub fn focus_photos(&self) {
+        if self.ui.browser.search.currentEditor().is_some() {
+            self.ui.window.makeFirstResponder(Some(&self.ui.stage));
+        }
+    }
+
+    /// Usual shortcuts of a text field. The menu has them for photos.
+    pub(super) fn edit_search(&self, e: &NSEvent) -> bool {
+        let Some(t) = self.ui.browser.search.currentEditor() else {
+            return false;
+        };
+        let mods = e.modifierFlags() & NSEventModifierFlags::DeviceIndependentFlagsMask;
+        let extra = NSEventModifierFlags::Control | NSEventModifierFlags::Option;
+        if !mods.contains(NSEventModifierFlags::Command) || mods.intersects(extra) {
+            return false;
+        }
+        let key = e
+            .charactersIgnoringModifiers()
+            .map(|s| s.to_string().to_lowercase());
+        match (key.as_deref(), e.keyCode()) {
+            (Some("c"), _) => unsafe { t.copy(None) },
+            (Some("x"), _) => unsafe { t.cut(None) },
+            (Some("v"), _) => unsafe { t.paste(None) },
+            (Some("a"), _) => unsafe { t.selectAll(None) },
+            (Some("z"), _) => {
+                if let Some(u) = t.undoManager() {
+                    if mods.contains(NSEventModifierFlags::Shift) {
+                        u.redo();
+                    } else {
+                        u.undo();
+                    }
+                }
+            }
+            (_, 51) => unsafe { t.deleteToBeginningOfLine(None) },
+            _ => return false,
+        }
+        true
+    }
+
+    // ---- Browser -------------------------------------------------------------------------------
 
     /// Switches the content of the window. In the full screen it also changes to the window.
     pub(super) fn show_grid(&'static self, on: bool) {
@@ -40,8 +341,20 @@ impl App {
     pub(super) fn sync_browser(&'static self) {
         let on = self.m.borrow().grid;
         self.stop_video();
+        // Hiding a view with the cursor would leave the keyboard nowhere.
+        self.focus_photos();
         self.ui.browser.view.setHidden(!on);
+        {
+            let mut m = self.m.borrow_mut();
+            if !on {
+                m.mark = None;
+                m.keep_current();
+            }
+            m.mark = None;
+            m.settle_mark();
+        }
         if on {
+            self.sync_arrangement();
             self.end_crop();
             self.ui.hud.hide(false);
             self.ui.help.view.setHidden(true);
@@ -92,7 +405,9 @@ impl App {
     pub(super) fn prepare_soon(&'static self) {
         let i = self.m.borrow().list.index();
         after(PREPARE, move |a| {
-            let same = a.m.borrow().list.index() == i && a.m.borrow().grid;
+            let m = a.m.borrow();
+            let same = m.list.index() == i && m.grid && m.marked().is_none();
+            drop(m);
             if same {
                 a.prepare_current();
             }
@@ -105,22 +420,29 @@ impl App {
         }
         let (items, i, count, empty) = {
             let m = self.m.borrow();
-            let items: Vec<Item> = m
-                .list
-                .entries()
-                .iter()
-                .map(|e| {
+            let folders = m.folders.iter().map(|f| Item {
+                id: f.id,
+                name: f.name.clone(),
+                quarter: 0,
+                edited: false,
+                folder: true,
+            });
+            let items: Vec<Item> = folders
+                .chain(m.list.entries().iter().map(|e| {
                     let edit = m.edits.get(e.path()).copied().unwrap_or_default();
                     Item {
                         id: e.id,
                         name: e.name(),
                         quarter: edit.turn,
                         edited: !edit.is_empty(),
+                        folder: false,
                     }
-                })
+                }))
                 .collect();
-            let empty = if !m.list.is_empty() {
+            let empty = if !m.list.is_empty() || m.folders.iter().any(|f| !f.up) {
                 ""
+            } else if m.listed && m.arrangement().is_partial() {
+                tr().nothing_found
             } else if m.folder.is_none() {
                 tr().choose_folder
             } else if m.listed {
@@ -128,30 +450,121 @@ impl App {
             } else {
                 tr().loading
             };
-            (items, m.list.index(), self.grid_text(&m), empty)
+            (items, m.tile(), self.grid_text(&m), empty)
         };
-        self.ui.browser.set_count(&count);
+        self.ui.browser.set_status(&count.0, &count.1);
         self.ui.browser.set_empty(empty);
         self.ui.browser.grid.set_items(items, i);
         self.grid_moved();
     }
 
-    fn grid_text(&self, m: &Model) -> String {
-        match m.list.current() {
-            Some(c) => format!("{}   {}", position(m.list.index() + 1, m.list.len()), c.name()),
-            None => String::new(),
+    /// The name and the details below it.
+    fn grid_text(&self, m: &Model) -> (String, String) {
+        let time = |t: Option<std::time::SystemTime>| t.and_then(files::local_time);
+        let (mut name, details) = if let Some(f) = m.marked() {
+            let inside = self.thumbs.get(f.id).and_then(|t| t.contents);
+            let inside = inside.map(|(images, folders)| {
+                fill(
+                    tr().folder_contents,
+                    &[("images", &images), ("folders", &folders)],
+                )
+            });
+            let what = if f.up { tr().parent } else { tr().marked_folder };
+            let mut v = vec![what.to_string()];
+            v.extend(inside);
+            v.extend(time(f.modified).map(|t| format_date(&t)));
+            (f.name.clone(), v.join("  ·  "))
+        } else if let Some(c) = m.list.current() {
+            let date = time(c.file.modified);
+            let mut s = Info::status(m.infos.get(&c.id), c.file.size, date.as_deref());
+            if let Some(e) = m.edit(c.id).describe() {
+                s = format!("{e}  ·  {s}");
+            }
+            let at = position(m.list.index() + 1, m.list.len());
+            (format!("{}   {at}", c.name()), s)
+        } else {
+            return Default::default();
+        };
+        if m.arrangement().is_partial() {
+            let (shown, all) = (m.list.len(), m.all.len());
+            name += "   ";
+            name += &fill(tr().shown_part, &[("shown", &shown), ("all", &all)]);
+        }
+        (name, details)
+    }
+
+    pub(super) fn refresh_status(&self) {
+        let m = self.m.borrow();
+        if m.grid {
+            let (name, details) = self.grid_text(&m);
+            self.ui.browser.set_status(&name, &details);
         }
     }
 
     /// The marked photo changed.
     pub(super) fn grid_position(&'static self) {
-        let (i, text) = {
+        let (i, photo) = {
             let m = self.m.borrow();
-            (m.list.index(), self.grid_text(&m))
+            (m.tile(), m.marked().is_none())
         };
-        self.ui.browser.set_count(&text);
         self.ui.browser.grid.set_current(i);
         self.grid_moved();
+        // Not for every photo while an arrow is held.
+        after(DETAILS, move |a| {
+            let same = photo && a.m.borrow().grid && a.m.borrow().tile() == i;
+            if same {
+                a.refresh_info();
+            }
+        });
+    }
+
+    /// Marks a folder or a photo by its position in the browser.
+    pub fn select_tile(&'static self, i: usize) {
+        let folders = self.m.borrow().folders.len();
+        if i < folders {
+            {
+                let mut m = self.m.borrow_mut();
+                m.mark = Some(i);
+                m.mark_auto = false;
+                m.mark_pending = false;
+            }
+            return self.grid_position();
+        }
+        let was = self.m.borrow_mut().mark.take();
+        let moved = self.m.borrow_mut().list.select(i - folders);
+        if moved || was.is_some() {
+            self.moved(0.0);
+        }
+        self.m.borrow_mut().keep_current();
+    }
+
+    /// Enter or a double click.
+    pub fn open_tile(&'static self, event: f64) {
+        let dir = self.m.borrow().marked().map(|f| f.path.clone());
+        match dir {
+            Some(d) => self.open_folder(d),
+            None => self.run(Command::Window, event),
+        }
+    }
+
+    /// Commands that mean something else among thumbnails. Returns false for the others.
+    pub(super) fn run_in_grid(&'static self, c: Command) -> bool {
+        let (i, n, folder) = {
+            let m = self.m.borrow();
+            (m.tile(), m.folders.len() + m.list.len(), m.marked().is_some())
+        };
+        match c {
+            Command::Next if i + 1 < n => self.select_tile(i + 1),
+            Command::Prev if i > 0 => self.select_tile(i - 1),
+            Command::First if n > 0 => self.select_tile(0),
+            Command::Last if n > 0 => self.select_tile(n - 1),
+            Command::Next | Command::Prev | Command::First | Command::Last => {}
+            Command::Copy if folder => self.copy(),
+            Command::Reveal if folder => self.reveal(),
+            // The photo that is not marked must not be touched.
+            _ => return folder,
+        }
+        true
     }
 
     /// Other thumbnails are visible now.
@@ -193,7 +606,7 @@ impl App {
     /// Returns false for keys that mean the same as with a photo.
     pub(super) fn grid_key(&'static self, e: &NSEvent) -> bool {
         let g = self.ui.browser.grid.grid();
-        let i = self.m.borrow().list.index();
+        let i = self.m.borrow().tile();
         let page = g.page(self.ui.browser.grid.window_part().1);
         let to = match e.keyCode() {
             123 => i.saturating_sub(1),
@@ -210,15 +623,17 @@ impl App {
                 self.scale_grid(1.0 / 1.15);
                 return true;
             }
-            49 => {
+            36 | 49 | 76 => {
                 if !e.isARepeat() {
-                    self.run(Command::Window, e.timestamp());
+                    self.open_tile(e.timestamp());
                 }
                 return true;
             }
             _ => return false,
         };
-        self.select(to);
+        if g.count > 0 {
+            self.select_tile(to);
+        }
         true
     }
 
@@ -227,6 +642,33 @@ impl App {
     pub fn missing_tiles(&self) -> usize {
         let v = self.ui.browser.grid.missing();
         v.into_iter().filter(|id| !self.thumbs.is_broken(*id)).count()
+    }
+
+    /// Names of folders and photos in the browser, and which one is marked.
+    #[cfg(feature = "selftest")]
+    pub fn tiles_for_test(&self) -> (Vec<String>, Vec<String>, String) {
+        let m = self.m.borrow();
+        let folders = m.folders.iter().map(|f| f.name.clone()).collect();
+        let files = m.list.entries().iter().map(|e| e.name()).collect();
+        let marked = m.target().map(|p| file_name(&p)).unwrap_or_default();
+        (folders, files, marked)
+    }
+
+    #[cfg(feature = "selftest")]
+    pub fn unsaved_for_test(&self) -> usize {
+        self.m.borrow().edits.values().filter(|e| !e.is_empty()).count()
+    }
+
+    #[cfg(feature = "selftest")]
+    pub fn has_keys_for_test(&self) -> bool {
+        let stage: &NSResponder = &self.ui.stage;
+        let first = self.ui.window.firstResponder();
+        first.is_some_and(|f| std::ptr::eq(&*f, stage))
+    }
+
+    #[cfg(feature = "selftest")]
+    pub fn status_for_test(&self) -> (String, String) {
+        self.grid_text(&self.m.borrow())
     }
 
     #[cfg(feature = "selftest")]

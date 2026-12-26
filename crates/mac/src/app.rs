@@ -9,7 +9,7 @@ use crate::files::{self, FinderOrder, Trashed};
 use crate::gpu::{Gpu, Refined, Scene};
 use crate::loader::{Event, Loader, Pic};
 use crate::menu;
-use crate::thumbs::{Thumbs, load_info};
+use crate::thumbs::{Job, Thumbs, load_info};
 use crate::ui::bottom::{self, Bottom};
 use crate::ui::browser::Browser;
 use crate::ui::crop::Crop;
@@ -40,7 +40,9 @@ use svif_core::geom::{Point, Rect, Size};
 use svif_core::info::Info;
 use svif_core::info::position;
 use svif_core::lang::{fill, tr};
-use svif_core::list::{FileId, FileList, FoundFile, Listing, file_name, read_folder};
+use svif_core::list::{
+    Arrangement, FileId, FileList, FoundFile, FoundFolder, Kind, Listing, SortBy, file_name, read_folder,
+};
 use svif_core::pointer::{self, Pointer};
 use svif_core::scroll::{self, ScrollEvent, Scroller};
 use svif_core::store::{Key, Tier};
@@ -109,7 +111,7 @@ struct Display {
 
 struct Undo {
     file: Trashed,
-    /// Where it was in the list, for files that were opened together.
+    /// Where it was among all files, for files that were opened together.
     index: usize,
     listing: u64,
 }
@@ -139,6 +141,27 @@ struct Model {
     wheel_at: f64,
 
     folder: Option<PathBuf>,
+    /// All images of the folder by name. `list` has them filtered and sorted.
+    all: Vec<FoundFile>,
+    around: Around,
+    kind: Kind,
+    search: String,
+    /// The photo chosen last. It becomes current again when the filter lets it back.
+    anchor: Option<PathBuf>,
+    /// Folders in the browser, before the photos.
+    folders: Vec<browse::Folder>,
+    folder_ids: HashMap<(PathBuf, Option<std::time::SystemTime>, bool), FileId>,
+    /// The marked folder in the browser, otherwise the current photo is marked.
+    mark: Option<usize>,
+    /// Marked only because there was no photo.
+    mark_auto: bool,
+    /// The folder was just opened and the user has not marked anything in it.
+    mark_pending: bool,
+    folder_next: FileId,
+    /// Folders the user has been to, so the system does not ask about them.
+    entered: HashSet<PathBuf>,
+    /// The folder being left for its parent.
+    came_from: Option<PathBuf>,
     /// Several files were opened together, the folder does not matter.
     fixed: bool,
     listing: u64,
@@ -205,6 +228,37 @@ pub struct App {
     watcher: RefCell<Option<notify::RecommendedWatcher>>,
     settings: PathBuf,
     playing: RefCell<Option<edits::Playing>>,
+}
+
+/// Folders next to the images.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Around {
+    up: Option<FoundFolder>,
+    inside: Vec<FoundFolder>,
+}
+
+impl Around {
+    fn new(dir: &Path, name: fn(&Path) -> String) -> Around {
+        let up = dir.parent().map(|p| FoundFolder {
+            path: p.to_path_buf(),
+            name: name(p),
+            modified: None,
+        });
+        Around { up, inside: vec![] }
+    }
+
+    /// Runs off the main thread.
+    fn read(dir: &Path) -> Around {
+        let mut a = Around::new(dir, files::shown_name);
+        a.inside = files::subfolders(dir);
+        a
+    }
+}
+
+/// Everything about a folder. Runs off the main thread.
+fn read_all(dir: &Path, file: Option<&Path>) -> std::io::Result<(Listing, Around)> {
+    let l = read_folder(dir, &FinderOrder, file)?;
+    Ok((l, Around::read(dir)))
 }
 
 fn settings_path() -> PathBuf {
@@ -305,6 +359,19 @@ impl App {
             stepped_at: 0.0,
             wheel_at: 0.0,
             folder: None,
+            all: vec![],
+            around: Around::default(),
+            kind: Kind::All,
+            search: String::new(),
+            anchor: None,
+            folders: vec![],
+            folder_ids: HashMap::new(),
+            mark: None,
+            mark_auto: false,
+            mark_pending: false,
+            folder_next: 0,
+            entered: HashSet::new(),
+            came_from: None,
             fixed: false,
             listing: 0,
             listed: false,
@@ -357,6 +424,8 @@ impl App {
     /// From Finder, by dropping or from the menu. A photo is there to be seen, so thumbnails
     /// give way to the full screen.
     pub fn open(&'static self, paths: Vec<PathBuf>) {
+        // Nothing of it may be hidden by a filter chosen earlier.
+        self.m.borrow_mut().kind = Kind::All;
         let photo = paths.first().is_some_and(|p| !p.is_dir());
         self.open_here(paths);
         if photo && self.m.borrow().grid {
@@ -378,6 +447,15 @@ impl App {
             m.reading.clear();
             m.failed = false;
             m.fixed = paths.len() > 1;
+            m.search.clear();
+            m.mark = None;
+            m.anchor = None;
+            m.folders.clear();
+            m.mark_pending = false;
+            // Their pictures may be out of date.
+            m.folder_ids.clear();
+            m.around = Around::default();
+            m.came_from = None;
             m.holding = false;
             m.hold_until = None;
             m.listing
@@ -401,8 +479,11 @@ impl App {
                 .collect();
             {
                 let mut m = self.m.borrow_mut();
+                // Everything chosen has to be seen.
+                m.kind = Kind::All;
                 m.folder = files.first().and_then(|f| f.path.parent()).map(Path::to_path_buf);
-                m.list.reset(files, 0);
+                m.list.reset(vec![], 0);
+                m.adopt_all(files, Some(0));
                 m.listed = true;
             }
             self.files_changed();
@@ -418,13 +499,18 @@ impl App {
             };
             {
                 let mut m = self.m.borrow_mut();
+                m.around = Around::new(&dir, file_name);
                 m.folder = Some(dir.clone());
-                m.list.reset(file.iter().map(|f| found(f)).collect(), 0);
+                m.list.reset(vec![], 0);
+                let first: Vec<FoundFile> = file.iter().map(|f| found(f)).collect();
+                let opened = file.is_some().then_some(0);
+                m.adopt_all(first, opened);
             }
             // The image itself does not wait for the listing, which may ask for permission.
             self.files_changed();
             self.read_listing(generation, dir, file);
         }
+        self.sync_arrangement();
         let dir = {
             let m = self.m.borrow();
             m.folder.clone().filter(|_| m.grid)
@@ -441,7 +527,13 @@ impl App {
             let w = watch_folder(&dir);
             let l = read_folder(&dir, &FinderOrder, file.as_deref());
             let w = w.filter(|_| l.is_ok());
+            let ok = l.is_ok();
             on_main(move |a| a.listed(generation, l, w));
+            if ok {
+                // Photos do not wait for this, a slow disk may need a while.
+                let around = Around::read(&dir);
+                on_main(move |a| a.found_around(generation, around));
+            }
         });
     }
 
@@ -468,12 +560,13 @@ impl App {
             Ok(l) => {
                 {
                     let mut m = self.m.borrow_mut();
-                    if m.list.is_empty() {
-                        m.list.reset(l.files, l.opened.unwrap_or(0));
-                    } else {
-                        m.list.adopt(l.files, l.opened);
+                    if let Some(d) = m.folder.clone() {
+                        m.entered.insert(d);
                     }
+                    m.adopt_all(l.files, l.opened);
+                    m.mark_pending = m.grid && l.opened.is_none();
                 }
+                self.sync_arrangement();
                 self.files_changed();
                 if wanted {
                     self.appear();
@@ -488,6 +581,24 @@ impl App {
                 self.folder_error(&e);
             }
             Err(_) => {}
+        }
+    }
+
+    fn found_around(&'static self, generation: u64, around: Around) {
+        {
+            let mut m = self.m.borrow_mut();
+            if m.listing != generation {
+                return;
+            }
+            m.around = around;
+            m.arrange();
+            if std::mem::take(&mut m.mark_pending) {
+                m.mark_first();
+            }
+        }
+        if self.m.borrow().grid {
+            self.refresh_grid();
+            self.refresh_position(true);
         }
     }
 
@@ -530,7 +641,7 @@ impl App {
         let unwatched = self.watcher.borrow().is_none();
         in_background(move || {
             let w = if unwatched { watch_folder(&dir) } else { None };
-            let l = read_folder(&dir, &FinderOrder, None);
+            let l = read_all(&dir, None);
             on_main(move |a| {
                 if a.m.borrow().listing == generation {
                     if l.is_ok() && w.is_some() {
@@ -542,28 +653,21 @@ impl App {
         });
     }
 
-    fn relisted(&'static self, l: std::io::Result<Listing>) {
-        let mut l = match l {
+    fn relisted(&'static self, l: std::io::Result<(Listing, Around)>) {
+        let (mut l, around) = match l {
             Ok(l) => l,
             // The images already loaded stay, so there is something to look at.
             Err(e) => return self.folder_error(&e),
         };
         {
             let mut m = self.m.borrow_mut();
-            // A file with an unusual name was opened explicitly, the folder does not list it.
-            if let Some(c) = m.list.current()
-                && !l.files.iter().any(|f| f.path == c.file.path)
-                && !svif_core::list::is_image(c.path())
-                && c.path().exists()
-            {
-                let at = m.list.index().min(l.files.len());
-                l.files.insert(at, c.file.clone());
-            }
-            let same = m.list.entries().iter().map(|e| &e.file).eq(l.files.iter());
-            if same {
+            m.keep_unusual(&mut l.files);
+            if m.all == l.files && m.around == around {
                 return;
             }
-            m.list.update(l.files);
+            m.all = l.files;
+            m.around = around;
+            m.arrange();
         }
         self.files_changed();
     }
@@ -1246,6 +1350,9 @@ impl App {
         let (index, dir, holding, n) = {
             let mut m = self.m.borrow_mut();
             m.failed = false;
+            m.mark = None;
+            m.mark_pending = false;
+            m.anchor = m.list.current().map(|c| c.file.path.clone());
             (m.list.index(), m.list.direction(), m.holding, m.list.len())
         };
         self.check_crop();
@@ -1469,12 +1576,19 @@ impl App {
             ids.extend(self.ui.top.strip.needed());
         }
         let m = self.m.borrow();
-        let paths: HashMap<FileId, &Path> = m.list.entries().iter().map(|e| (e.id, e.path())).collect();
+        let jobs: HashMap<FileId, Job> = m
+            .list
+            .entries()
+            .iter()
+            .filter(|e| ids.contains(&e.id))
+            .map(|e| (e.id, Job::Image(e.file.path.clone())))
+            .chain(m.folders.iter().map(|f| (f.id, f.job())))
+            .collect();
         let mut seen = HashSet::new();
         let files = ids
             .into_iter()
             .filter(|i| seen.insert(*i))
-            .filter_map(|i| Some((i, paths.get(&i)?.to_path_buf())))
+            .filter_map(|i| Some((i, jobs.get(&i)?.clone())))
             .collect();
         drop(m);
         let need = if grid {
@@ -1487,7 +1601,9 @@ impl App {
 
     pub fn thumbs_ready(&'static self) {
         if self.m.borrow().grid {
-            return self.ui.browser.grid.update(&|id| self.thumbs.get(id));
+            self.ui.browser.grid.update(&|id| self.thumbs.get(id));
+            // What is inside a folder is known together with its picture.
+            return self.refresh_status();
         }
         if self.ui.top.slide.open.get() {
             self.ui.top.strip.update(&|id| self.thumbs.get(id));
@@ -1533,6 +1649,7 @@ impl App {
                     }
                     a.refresh_text();
                     a.show_info();
+                    a.refresh_status();
                 });
             }
         });
@@ -1616,7 +1733,15 @@ impl App {
             self.ui.empty.view.setHidden(!empty);
             self.sync_panels();
             if empty && self.m.borrow().folder.is_some() && self.m.borrow().visible {
-                self.message(tr().no_images, false);
+                let partial = !self.m.borrow().all.is_empty();
+                self.message(
+                    if partial {
+                        tr().nothing_found
+                    } else {
+                        tr().no_images
+                    },
+                    false,
+                );
             }
             self.draw(0.0);
         }
@@ -1710,8 +1835,31 @@ impl App {
             Install => return self.ask_install(),
             Update => return self.ask_update(),
             FileTypes => return self.ask_types(),
+            Help => {
+                let v = &self.ui.help.view;
+                v.setHidden(!v.isHidden());
+                return;
+            }
+            SortName => return self.sort(|c| c.sort_by = SortBy::Name),
+            SortDate => return self.sort(|c| c.sort_by = SortBy::Date),
+            SortSize => return self.sort(|c| c.sort_by = SortBy::Size),
+            SortType => return self.sort(|c| c.sort_by = SortBy::Type),
+            SortReverse => {
+                let on = !self.cfg(|c| c.sort_descending);
+                return self.sort(move |c| c.sort_descending = on);
+            }
+            ShowAll => return self.show_kind(Kind::All),
+            ShowPictures => return self.show_kind(Kind::Pictures),
+            ShowRaw => return self.show_kind(Kind::Raw),
+            ShowDrawings => return self.show_kind(Kind::Drawings),
+            Find => return self.start_search(),
+            Parent => return self.open_parent(),
             _ => {}
         }
+        if self.m.borrow().grid && self.run_in_grid(c) {
+            return;
+        }
+        self.m.borrow_mut().keep_current();
         if self.m.borrow().list.is_empty() {
             return;
         }
@@ -1734,11 +1882,6 @@ impl App {
                 self.m.borrow_mut().panels.toggle_all();
                 return self.sync_panels();
             }
-            Help => {
-                let v = &self.ui.help.view;
-                v.setHidden(!v.isHidden());
-                return;
-            }
             Trash => return self.trash(),
             Crop => return self.start_crop(),
             Resize => return self.ask_size(),
@@ -1746,13 +1889,7 @@ impl App {
             Revert => return self.revert(),
             Play => return self.play(),
             Copy => return self.copy(),
-            Reveal => {
-                if let Some(u) = self.m.borrow().list.current().and_then(|c| files::url(c.path())) {
-                    NSWorkspace::sharedWorkspace()
-                        .activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&[u]));
-                }
-                return;
-            }
+            Reveal => return self.reveal(),
             RotateLeft | RotateRight => return self.rotate(if c == RotateLeft { 3 } else { 1 }, event),
             _ => {}
         }
@@ -1857,11 +1994,13 @@ impl App {
             Ok(file) => {
                 {
                     let mut m = self.m.borrow_mut();
-                    let index = m.list.position(id).unwrap_or(0);
+                    let index = m.all.iter().position(|f| f.path == file.original).unwrap_or(0);
                     let listing = m.listing;
                     m.edits.remove(&file.original);
+                    m.all.retain(|f| f.path != file.original);
                     m.trashed.push(Undo { file, index, listing });
                     m.list.remove(id);
+                    m.settle_mark();
                 }
                 self.files_changed();
                 if undo {
@@ -1912,11 +2051,10 @@ impl App {
         if fixed && generation == u.listing {
             {
                 let mut m = self.m.borrow_mut();
-                let mut files: Vec<FoundFile> = m.list.entries().iter().map(|e| e.file.clone()).collect();
-                let i = u.index.min(files.len());
-                files.insert(i, found(&path));
-                m.list.update(files);
-                m.list.select(i);
+                let i = u.index.min(m.all.len());
+                m.all.insert(i, found(&path));
+                m.arrange();
+                m.go_to(&path);
             }
             return self.files_changed();
         }
@@ -1930,17 +2068,22 @@ impl App {
         let generation = self.m.borrow().listing;
         let dir = path.parent().unwrap_or(Path::new("/")).to_path_buf();
         in_background(move || {
-            let l = read_folder(&dir, &FinderOrder, Some(&path));
+            let l = read_all(&dir, Some(&path));
             on_main(move |a| {
                 if a.m.borrow().listing != generation {
                     return;
                 }
-                if let Ok(l) = l {
+                if let Ok((l, around)) = l {
                     {
                         let mut m = a.m.borrow_mut();
-                        m.list.update(l.files);
-                        if let Some(i) = l.opened {
-                            m.list.select(i);
+                        let path = l.opened.map(|i| l.files[i].path.clone());
+                        let mut files = l.files;
+                        m.keep_unusual(&mut files);
+                        m.all = files;
+                        m.around = around;
+                        m.arrange();
+                        if let Some(p) = path {
+                            m.go_to(&p);
                         }
                     }
                     a.files_changed();
@@ -1949,8 +2092,15 @@ impl App {
         });
     }
 
+    fn reveal(&self) {
+        if let Some(u) = self.m.borrow().target().and_then(|p| files::url(&p)) {
+            NSWorkspace::sharedWorkspace()
+                .activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&[u]));
+        }
+    }
+
     fn copy(&'static self) {
-        let Some(u) = self.m.borrow().list.current().and_then(|c| files::url(c.path())) else {
+        let Some(u) = self.m.borrow().target().and_then(|p| files::url(&p)) else {
             return;
         };
         let board = NSPasteboard::generalPasteboard();
@@ -2018,14 +2168,15 @@ impl App {
     }
 
     /// Check marks and availability of menu items.
-    fn validate(&self, i: &NSMenuItem) -> bool {
+    pub fn validate(&self, i: &NSMenuItem) -> bool {
         use Command::*;
         let Some(c) = Command::from_tag(i.tag()) else {
             return true;
         };
         let m = self.m.borrow();
         // Shortcuts work in the whole application. In the Open panel they belong to its text.
-        let mine = !m.visible || self.ui.window.isKeyWindow();
+        // The self test runs in a window that never gets the keyboard.
+        let mine = !m.visible || self.ui.window.isKeyWindow() || cfg!(feature = "selftest");
         let any = m.visible && !m.list.is_empty() && mine;
         let pin = |e| Some(m.panels.is_pinned(e));
         let on = match c {
@@ -2048,13 +2199,33 @@ impl App {
             PhotoText => Some(m.cfg.photo_text),
             Window => Some(m.windowed),
             Grid => Some(m.grid),
+            SortName => Some(m.cfg.sort_by == SortBy::Name),
+            SortDate => Some(m.cfg.sort_by == SortBy::Date),
+            SortSize => Some(m.cfg.sort_by == SortBy::Size),
+            SortType => Some(m.cfg.sort_by == SortBy::Type),
+            SortReverse => Some(m.cfg.sort_descending),
+            ShowAll => Some(m.kind == Kind::All),
+            ShowPictures => Some(m.kind == Kind::Pictures),
+            ShowRaw => Some(m.kind == Kind::Raw),
+            ShowDrawings => Some(m.kind == Kind::Drawings),
             _ => None,
         };
         let enabled = match c {
             Undo => mine && !(m.trashed.is_empty() && m.trashing.is_empty()),
             Open | WheelBrowses | WheelZooms | DeviceAuto | DeviceMouse | DeviceTrackpad | Memory2
             | Memory4 | Memory8 | Blur | PhotoText | SettingsFile => true,
-            Window | Grid => m.visible && mine,
+            SortName | SortDate | SortSize | SortType | SortReverse | ShowAll | ShowPictures | ShowRaw
+            | ShowDrawings => true,
+            Window | Grid | Install | Update | FileTypes | Help | Find => m.visible && mine,
+            Parent => m.visible && mine && m.around.up.is_some(),
+            Next | Prev | First | Last => m.visible && mine && !(m.list.is_empty() && m.folders.is_empty()),
+            Copy | Reveal => m.visible && mine && m.target().is_some(),
+            Trash | Crop | Resize | RotateLeft | RotateRight | Play | Save | Revert | Full | Fit | Fill
+            | Lock | PinTop | PinLeft | PinRight | PinBottom
+                if m.marked().is_some() =>
+            {
+                false
+            }
             Save | Revert => any && m.list.current().is_some_and(|c| !m.edit(c.id).is_empty()),
             Leave => m.visible || !mine,
             _ => any,
@@ -2071,6 +2242,9 @@ impl App {
     // ---- Keys -----------------------------------------------------------------------------------
 
     pub fn key_equivalent(&'static self, e: &NSEvent) -> bool {
+        if self.edit_search(e) {
+            return true;
+        }
         let mods = e.modifierFlags() & NSEventModifierFlags::DeviceIndependentFlagsMask;
         let extra = NSEventModifierFlags::Control | NSEventModifierFlags::Option;
         if !mods.contains(NSEventModifierFlags::Command) || mods.intersects(extra) {
@@ -2268,10 +2442,20 @@ impl App {
     }
 
     pub fn mouse_left(&'static self) {
-        {
+        // The event may still carry the last position inside.
+        let w = &self.ui.window;
+        let p = w.convertPointFromScreen(NSEvent::mouseLocation());
+        let p = ui::point(self.ui.stage.convertPoint_fromView(p, None));
+        let opened = {
             let mut m = self.m.borrow_mut();
-            m.panels.mouse_left(now());
+            let m = &mut *m;
             m.cursor = Point::new(-1.0, -1.0);
+            let photo = !m.grid && m.crop.is_none() && !m.list.is_empty();
+            let p = if photo { p } else { Point::new(0.0, 0.0) };
+            m.panels.mouse_left(now(), p, &m.cfg)
+        };
+        if opened {
+            self.sync_panels();
         }
         self.ui.top.strip.set_hover(None);
         self.arm();
@@ -2632,6 +2816,23 @@ define_class!(
         fn grid_size(&self, sender: &NSSlider) {
             let v = sender.doubleValue();
             with(|a| a.set_grid_size(v));
+        }
+
+        #[unsafe(method(svifSearch:))]
+        fn search(&self, sender: &NSSearchField) {
+            let s = sender.stringValue().to_string();
+            with(|a| a.set_search(s));
+        }
+
+        /// Enter, the down arrow and Esc leave the search field.
+        #[unsafe(method(control:textView:doCommandBySelector:))]
+        fn search_command(&self, _c: &NSControl, _t: &NSTextView, s: objc2::runtime::Sel) -> bool {
+            let clear = s == sel!(cancelOperation:);
+            let leave = clear || s == sel!(insertNewline:) || s == sel!(moveDown:);
+            if leave {
+                with(|a| a.end_search(clear));
+            }
+            leave
         }
 
         #[unsafe(method(svifCropSize:))]

@@ -24,6 +24,7 @@ impl Edge {
 pub struct EdgeMap {
     pub size: Size,
     shared: [Vec<(f64, f64)>; 4],
+    window: bool,
 }
 
 impl EdgeMap {
@@ -61,6 +62,7 @@ impl EdgeMap {
         Self {
             size: Size::new(me.w, me.h),
             shared,
+            window: false,
         }
     }
 
@@ -69,6 +71,7 @@ impl EdgeMap {
         Self {
             size,
             shared: std::array::from_fn(|_| vec![(0.0, f64::INFINITY)]),
+            window: true,
         }
     }
 
@@ -76,6 +79,24 @@ impl EdgeMap {
         self.shared[edge.index()]
             .iter()
             .any(|&(a, b)| along >= a && along < b)
+    }
+
+    /// The edge behind which `p` lies, when another display is there. Only the middle half,
+    /// where the panels are.
+    pub fn crossed(&self, p: Point) -> Option<Edge> {
+        let Size { w, h } = self.size;
+        let middle = |v: f64, len: f64| v > len * 0.25 && v < len * 0.75;
+        if self.window {
+            return None;
+        }
+        let (e, along) = match p {
+            _ if middle(p.y, h) && p.x < 0.0 => (Edge::Left, p.y),
+            _ if middle(p.y, h) && p.x >= w => (Edge::Right, p.y),
+            _ if middle(p.x, w) && p.y < 0.0 => (Edge::Top, p.x),
+            _ if middle(p.x, w) && p.y >= h => (Edge::Bottom, p.x),
+            _ => return None,
+        };
+        self.is_shared(e, along).then_some(e)
     }
 
     /// The edge whose trigger zone contains `p`, and whether that part is shared.
@@ -206,13 +227,25 @@ impl Panels {
         changed
     }
 
-    /// The cursor went to another display.
-    pub fn mouse_left(&mut self, now: f64) {
+    /// The cursor went to another display and is at `p` now. Nothing stops it at a shared edge,
+    /// so passing it opens the panel for a moment, enough to come back. True when it opened.
+    pub fn mouse_left(&mut self, now: f64, p: Point, cfg: &Config) -> bool {
         self.candidate = None;
         self.last = None;
+        let to = self.map.crossed(p).filter(|e| !self.is_open(*e));
+        if let Some(e) = to
+            && cfg.shared_return > 0.0
+            && !self.down
+            && now >= self.guard_until
+        {
+            self.hot = Some(e);
+            self.leaving = Some(now + cfg.shared_return - cfg.close_delay);
+            return true;
+        }
         if self.hot.is_some() && self.leaving.is_none() {
             self.leaving = Some(now);
         }
+        false
     }
 
     /// Opens or closes what is due. Returns true when the visible set changed.
@@ -371,7 +404,7 @@ mod tests {
     }
 
     #[test]
-    fn crossing_a_shared_edge_never_opens() {
+    fn crossing_a_shared_edge_waits_for_a_return() {
         let (mut p, cfg) = panels(0);
         // 3000 pt/s towards the other display.
         for i in 0..10 {
@@ -383,18 +416,35 @@ mod tests {
                 &cfg,
             );
         }
-        p.mouse_left(1.05);
-        assert!(!p.tick(3.0, &cfg));
+        assert_eq!(p.hot(), None, "not before the edge");
+        let frame = Some(Rect::new(3208., 500., 220., 400.));
+        assert!(p.mouse_left(1.05, Point::new(3500., 600.), &cfg));
+        assert_eq!(p.hot(), Some(Edge::Right));
+        // Back in time, it stays.
+        assert!(!p.tick(1.9, &cfg));
+        p.mouse_moved(1.9, Point::new(3420., 600.), false, frame, &cfg);
+        p.mouse_moved(1.95, Point::new(3400., 600.), false, frame, &cfg);
+        assert!(!p.tick(5.0, &cfg));
+        // Gone for good, it closes.
+        p.mouse_left(5.1, Point::new(3500., 600.), &cfg);
+        assert!(p.tick(5.5, &cfg));
+        p.mouse_left(6.0, Point::new(3500., 600.), &cfg);
+        assert!(p.tick(7.1, &cfg));
+        // Far from the panel, where the cursor only passes by, and in an ordinary window.
+        assert!(!p.mouse_left(8.0, Point::new(3500., 100.), &cfg));
+        p.map = EdgeMap::window(Size::new(800., 600.));
+        assert!(!p.mouse_left(9.0, Point::new(900., 300.), &cfg));
         assert_eq!(p.hot(), None);
     }
 
     #[test]
     fn slow_approach_opens_shared_edge() {
         let (mut p, cfg) = panels(0);
-        p.mouse_moved(1.0, Point::new(3415., 500.), false, None, &cfg);
-        p.mouse_moved(1.1, Point::new(3425., 500.), false, None, &cfg);
-        p.mouse_moved(1.2, Point::new(3430., 500.), false, None, &cfg);
-        assert!(p.tick(1.25, &cfg));
+        p.mouse_moved(1.0, Point::new(3400., 500.), false, None, &cfg);
+        p.mouse_moved(1.1, Point::new(3412., 500.), false, None, &cfg);
+        p.mouse_moved(1.15, Point::new(3420., 500.), false, None, &cfg);
+        assert!(!p.tick(1.19, &cfg));
+        assert!(p.tick(1.21, &cfg));
         assert_eq!(p.hot(), Some(Edge::Right));
         // The same distance from a hard edge does nothing.
         let (mut p, cfg) = panels(0);

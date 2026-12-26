@@ -32,11 +32,33 @@ A trackpad zooms with a pinch, and a swipe goes to the next image.
 Move the cursor to an edge of the screen: thumbnails are at the top, editing on the left, information
 on the right and controls at the bottom. Keys 1 to 4 pin them in this order, 0 hides or shows all.
 
+With displays side by side the cursor does not stop at the shared edge. Slow down near it and the panel opens, or move
+past its middle part: the panel then waits a second for you to come back. `shared_return = 0` in the settings file turns
+the waiting off.
+
 ## Window with folders
 
 Enter switches between the full screen and a window, G switches the window between thumbnails and one
-photo. The slider, + and −, Cmd + wheel or a pinch change the size of thumbnails. Arrows move
-among them, PgDn and PgUp by a page. Enter, Space or a double click opens the photo in full screen.
+photo. The slider, + and −, Cmd + wheel or a pinch change the size of thumbnails.
+
+Folders come first and show a few pictures from them. The very first one, with an arrow, is the enclosing
+folder. Svif does not look into Desktop, Documents, Downloads and other disks before you open them, because macOS
+would ask about them.
+
+| Input | Action |
+|---|---|
+| Arrows | move among folders and photos, PgDn and PgUp by a page |
+| Enter, Space, double click | open the folder, or the photo in full screen |
+| Cmd+↑ | enclosing folder |
+| Cmd+F | search |
+
+Over the thumbnails you choose the order (name, date modified, size, type), its direction and the kind of images. The
+search looks for all the words in names in this folder, without regard to case and accents. Enter returns to the photos and
+Esc also clears the search. Browsing in full screen goes through the same photos in the same order. The order is
+remembered, the filter lasts until Svif quits.
+
+The bar below shows details of what is marked: the size, date, camera and exposure of a photo, or the number of images
+and folders inside a folder.
 
 ## Editing
 

@@ -1,5 +1,6 @@
 //! Every tunable number in one place, plus a tiny `key = value` file format.
 
+use crate::list::SortBy;
 use std::fmt::Write;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -7,6 +8,27 @@ pub enum ScrollDevice {
     Auto,
     Mouse,
     Trackpad,
+}
+
+impl Value for SortBy {
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "name" => Some(Self::Name),
+            "date" => Some(Self::Date),
+            "size" => Some(Self::Size),
+            "type" => Some(Self::Type),
+            _ => None,
+        }
+    }
+    fn show(&self) -> String {
+        match self {
+            Self::Name => "name",
+            Self::Date => "date",
+            Self::Size => "size",
+            Self::Type => "type",
+        }
+        .into()
+    }
 }
 
 trait Value: Sized {
@@ -104,15 +126,21 @@ config! {
     photo_text: bool = true;
     /// Size of thumbnails in the browser.
     grid_size: f64 = 180.0;
+    /// Order of files: name, date, size or type.
+    sort_by: SortBy = SortBy::Name;
+    sort_descending: bool = false;
     /// Blur the image behind the panels.
     panel_blur: bool = true;
     /// Trigger zone at an edge where the cursor stops.
     hard_zone: f64 = 2.0;
     hard_dwell: f64 = 0.050;
     /// Trigger zone at an edge shared with another display.
-    shared_zone: f64 = 20.0;
-    shared_dwell: f64 = 0.150;
-    shared_max_speed: f64 = 600.0;
+    shared_zone: f64 = 32.0;
+    shared_dwell: f64 = 0.100;
+    shared_max_speed: f64 = 900.0;
+    /// A panel opens when the cursor passes to another display, and waits this long for its
+    /// return. 0 turns it off.
+    shared_return: f64 = 1.0;
     /// Kept free at each corner for the macOS hot corners.
     corner: f64 = 40.0;
     panel_in: f64 = 0.120;

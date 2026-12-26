@@ -485,7 +485,7 @@ impl Empty {
     }
 }
 
-fn help() -> [(&'static str, &'static str); 28] {
+fn help() -> [(&'static str, &'static str); 30] {
     [
         (tr().help_edge, tr().help_edge_what),
         ("1 2 3 4", tr().help_pin),
@@ -513,6 +513,8 @@ fn help() -> [(&'static str, &'static str); 28] {
         ("D", tr().help_details),
         ("Enter", tr().help_window),
         ("G", tr().help_browser),
+        ("Cmd+F", tr().help_find),
+        ("Cmd+↑", tr().help_parent),
         ("F, Cmd+W", tr().help_hide),
         ("Esc", tr().help_quit),
     ]
