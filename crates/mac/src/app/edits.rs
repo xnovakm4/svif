@@ -52,7 +52,7 @@ impl App {
     /// Changes the edit of the image on screen. False when there is none.
     /// Moves of one drag have the same `gesture`, which is not zero.
     pub(super) fn change(&'static self, event: f64, gesture: u64, f: impl FnOnce(&mut Edit, Size)) -> bool {
-        let turned = {
+        let other_thumb = {
             let mut m = self.m.borrow_mut();
             let m = &mut *m;
             let Some(c) = m.list.current() else { return false };
@@ -62,7 +62,8 @@ impl App {
             let image = s.picture.orientation.apply(s.picture.stored);
             let path = c.file.path.clone();
             let mut e = m.edits.get(&path).cloned().unwrap_or_default();
-            let before = e.orient(Orientation::default());
+            // What the thumbnails show: their turn and the dot.
+            let before = (e.orient(Orientation::default()), m.edits.contains_key(&path));
             let pixels = (e.recipe(s.picture.orientation), e.strokes.clone());
             f(&mut e, image);
             e.settle(image);
@@ -70,12 +71,12 @@ impl App {
             if pixels != (e.recipe(s.picture.orientation), e.strokes.clone()) {
                 m.refined = None;
             }
-            let after = e.orient(Orientation::default());
-            m.set_edit(path, e, gesture);
-            before != after
+            let turn = e.orient(Orientation::default());
+            m.set_edit(path.clone(), e, gesture);
+            before != (turn, m.edits.contains_key(&path))
         };
         self.edit_shown(event, gesture != 0);
-        if turned {
+        if other_thumb {
             self.refresh_strip();
         } else {
             self.refresh_text();

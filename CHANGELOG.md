@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- The dot of a changed photo shows in the thumbnails right after a change of light and colors.
+
 ## 0.6.0
 
 - Changes that were not saved are remembered. Svif quits without asking, and the photo is as you left it after the next

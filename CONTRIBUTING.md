@@ -45,6 +45,9 @@ Parts: `panels`, `browse`, `zoom`, `formats`, `many`, `window`, `grid`, `folders
 the photo) and `files` (**deletes files in the folder**, use a copy). `formats` goes
 through `SVIF_COUNT` files of the folder, one by default. `SVIF_LANGUAGE=cs` chooses the language.
 
+The pictures in the README come from the part `pictures`. `scripts/pictures.sh` takes them again from a folder of photos made
+for it, never from private ones.
+
 ### Signing
 
 Without a certificate the application gets an ad-hoc signature. macOS may then ask for access to folders again after

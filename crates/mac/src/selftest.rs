@@ -249,6 +249,7 @@ pub fn start(a: &'static App) -> bool {
         "studio" => studio(&mut s),
         "updates" => updates(&mut s),
         "memory" => memory(&mut s, file.clone()),
+        "pictures" => pictures(&mut s),
         _ => {}
     }
     s.push(Box::new(|a| {
@@ -1495,6 +1496,119 @@ fn launch(s: &mut Vec<Step>, dir: PathBuf) {
         }));
     }
     s.push(Box::new(|_| std::process::exit(BAD.get().min(1) as i32)));
+}
+
+/// Pictures for the README, made by `scripts/pictures.sh` from a folder of drawn photos.
+fn pictures(s: &mut Vec<Step>) {
+    use crate::command::Command::*;
+    use NSEventType as T;
+    use svif_core::look::Control;
+    fn pull(a: &App, from: (f64, f64), to: (f64, f64)) {
+        let at = |k: f64| a.spot_for_test(from.0 + (to.0 - from.0) * k, from.1 + (to.1 - from.1) * k);
+        mouse(a, T::LeftMouseDown, at(0.0).x, at(0.0).y);
+        for i in 1..=10 {
+            let p = at(i as f64 / 10.0);
+            mouse(a, T::LeftMouseDragged, p.x, p.y);
+        }
+        mouse(a, T::LeftMouseUp, at(1.0).x, at(1.0).y);
+    }
+    // Two changed photos further in the folder.
+    for (steps, c) in [(3, ToneSepia), (3, ToneMono)] {
+        s.push(Box::new(move |a| {
+            (0..steps).for_each(|_| a.run(Next, 0.0));
+            0.3
+        }));
+        s.push(settle(4.0));
+        s.push(Box::new(move |a| {
+            a.run(c, 0.0);
+            0.3
+        }));
+    }
+    s.push(Box::new(|a| {
+        (0..6).for_each(|_| a.run(Prev, 0.0));
+        key(a, 29, "0", false, false);
+        // The message about the last change goes away.
+        3.0
+    }));
+    s.push(settle(4.0));
+    s.push(Box::new(|a| {
+        check(
+            a.dots_for_test() == 2,
+            "changed colors put a dot on the thumbnail",
+        );
+        a.run(ToneSepia, 0.0);
+        check(a.dots_for_test() == 3, "at once");
+        a.run(Undo, 0.0);
+        check(a.dots_for_test() == 2, "and undo removes it");
+        3.0
+    }));
+    s.push(settle(4.0));
+    s.push(Box::new(|a| {
+        shoot(a, "viewer");
+        key(a, 29, "0", false, false);
+        key(a, 8, "c", false, false);
+        key(a, 20, "3", false, false);
+        0.8
+    }));
+    s.push(Box::new(|a| {
+        shoot(a, "crop");
+        key(a, 53, "\u{1b}", false, false);
+        a.slider_changed(Control::Exposure as isize, 25.0, true);
+        a.slider_changed(Control::Contrast as isize, 20.0, true);
+        a.slider_changed(Control::Shadows as isize, 35.0, true);
+        a.slider_changed(Control::Temperature as isize, 30.0, true);
+        a.slider_changed(Control::Vibrance as isize, 40.0, true);
+        a.run(FlipAcross, 0.0);
+        a.run(Undo, 0.0);
+        a.run(Adjust, 0.0);
+        key(a, 32, "u", false, false);
+        3.0
+    }));
+    s.push(Box::new(|a| {
+        shoot(a, "light");
+        a.run(Adjust, 0.0);
+        key(a, 32, "u", false, false);
+        a.run(Next, 0.0);
+        0.4
+    }));
+    s.push(settle(4.0));
+    s.push(Box::new(|a| {
+        key(a, 45, "n", false, false);
+        // An ellipse around the sun, an arrow to the summit and a text at its end.
+        key(a, 25, "9", false, false);
+        pull(a, (0.46, 0.17), (0.62, 0.41));
+        key(a, 26, "7", false, false);
+        pull(a, (0.24, 0.30), (0.35, 0.46));
+        key(a, 29, "0", false, false);
+        let p = a.spot_for_test(0.13, 0.24);
+        mouse(a, T::LeftMouseDown, p.x, p.y);
+        mouse(a, T::LeftMouseUp, p.x, p.y);
+        if let Some(t) = a.studio_field().currentEditor() {
+            unsafe {
+                #[allow(deprecated)]
+                t.insertText(&NSString::from_str("Our way up"));
+            }
+        }
+        0.3
+    }));
+    s.push(Box::new(|a| {
+        let p = a.spot_for_test(0.5, 0.85);
+        mouse(a, T::LeftMouseDown, p.x, p.y);
+        mouse(a, T::LeftMouseUp, p.x, p.y);
+        3.0
+    }));
+    s.push(Box::new(|a| {
+        check(a.studio_for_test().0.marks.len() == 3, "three marks are drawn");
+        shoot(a, "drawing");
+        key(a, 53, "\u{1b}", false, false);
+        key(a, 36, "\r", false, false);
+        0.6
+    }));
+    s.push(Box::new(|a| {
+        a.resize_for_test(1300.0, 814.0);
+        3.0
+    }));
+    s.push(tiles("browser"));
 }
 
 /// Changes with their steps survive a restart. The folder is written to, it needs three photos.

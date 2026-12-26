@@ -752,6 +752,11 @@ impl App {
     }
 
     #[cfg(feature = "selftest")]
+    pub fn dots_for_test(&self) -> usize {
+        self.ui.top.strip.dots()
+    }
+
+    #[cfg(feature = "selftest")]
     pub fn history_view(&self) -> &crate::ui::history::History {
         &self.ui.history
     }

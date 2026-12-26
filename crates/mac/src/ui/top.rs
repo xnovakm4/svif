@@ -139,6 +139,13 @@ impl StripView {
             .count()
     }
 
+    /// How many thumbnails have a dot.
+    #[cfg(feature = "selftest")]
+    pub fn dots(&self) -> usize {
+        let tiles = self.ivars().tiles.borrow();
+        tiles.values().filter(|t| !t.badge.isHidden()).count()
+    }
+
     fn item_at(&self, p: NSPoint) -> Option<usize> {
         let v = self.ivars();
         let s = v.strip.borrow();
