@@ -19,7 +19,9 @@ else stays out of the way until you move the cursor to an edge.
 - **Panels at the edges.** Thumbnails, editing, photo information with a histogram, zoom. Pin those you like.
 - **Browser.** Enter switches to a window with a folder tree, folders with previews and
   thumbnails of any size. Sort, filter and search there.
-- **Editing.** Rotate, crop (free, by ratio or to a common size in pixels) and resize. The result is saved as a copy.
+- **Editing.** Rotate, flip, straighten, crop (free, by ratio or to a common size in pixels) and resize. Light and colors
+  with an instant preview: exposure, levels, curves, sharpness, noise and more. The result is saved as a copy.
+- **Sharing.** Slideshow, printing, copying the image and opening in another application.
 - **Videos in photos.** Plays Live Photos with the video next to them and motion photos with the video inside.
 - **Many formats.** JPEG, HEIC, PNG, WebP, AVIF, TIFF, RAW, PSD, SVG, PDF and more, see the [list](docs/usage.md#formats).
 - **English and Czech.** Another language is [one text file](docs/translating.md).
@@ -47,7 +49,8 @@ to open with a double click. Svif never changes these settings and never goes to
 | ← →, wheel, Space | previous and next image |
 | Click | whole image / 100% |
 | Enter | full screen / window with thumbnails |
-| C, R, L | crop, resize, rotate |
+| C, R, L, M | crop, resize, rotate, flip |
+| E | light and colors |
 | S, Z | save a copy, discard changes |
 | P | play the video in the photo |
 | Delete | move to Trash, asks first |

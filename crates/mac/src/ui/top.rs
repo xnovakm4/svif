@@ -15,6 +15,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use svif_core::lang::tr;
 use svif_core::list::FileId;
+use svif_core::orientation::Orientation;
 use svif_core::strip::{DEFAULT_RATIO, Strip};
 
 pub const HEIGHT: f64 = 136.0;
@@ -23,7 +24,7 @@ const LIFT: f64 = 6.0;
 
 pub struct Item {
     pub id: FileId,
-    pub quarter: u8,
+    pub turn: Orientation,
 }
 
 struct Tile {
@@ -31,7 +32,7 @@ struct Tile {
     image: Retained<CALayer>,
     loaded: bool,
     frame: NSRect,
-    quarter: u8,
+    turn: Orientation,
 }
 
 pub struct StripState {
@@ -155,7 +156,7 @@ impl StripView {
         let ratios = v.ratios.borrow();
         let ratio = |i: &Item| {
             let r = ratios.get(&i.id).copied().unwrap_or(DEFAULT_RATIO);
-            if i.quarter % 2 == 1 { 1.0 / r } else { r }
+            if i.turn.swaps_axes() { 1.0 / r } else { r }
         };
         v.strip
             .borrow_mut()
@@ -265,13 +266,16 @@ impl StripView {
                     image,
                     loaded: false,
                     frame: NSRect::ZERO,
-                    quarter: 255,
+                    turn: Orientation {
+                        mirror: false,
+                        quarter: 255,
+                    },
                 }
             });
             let place = |t: &mut Tile| {
-                if t.frame.size != frame.size || t.quarter != item.quarter {
-                    place_turned(&t.image, rect(0.0, 0.0, w, THUMB), item.quarter);
-                    t.quarter = item.quarter;
+                if t.frame.size != frame.size || t.turn != item.turn {
+                    place_turned(&t.image, rect(0.0, 0.0, w, THUMB), item.turn);
+                    t.turn = item.turn;
                 }
                 t.outer.setFrame(frame);
                 t.frame = frame;

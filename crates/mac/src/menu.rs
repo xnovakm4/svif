@@ -178,8 +178,21 @@ fn arranging(parent: &NSMenu, mtm: MainThreadMarker) {
 }
 
 fn changes(m: &NSMenu) {
+    plain(m, tr().rotate_left, RotateLeft);
+    plain(m, tr().rotate_right, RotateRight);
+    plain(m, tr().flip_across, FlipAcross);
+    plain(m, tr().flip_down, FlipDown);
     plain(m, &more(tr().crop), Crop);
     plain(m, &more(tr().resize), Resize);
+    rule(m, m.mtm());
+    plain(m, tr().auto, Auto);
+    plain(m, &more(tr().adjust), Adjust);
+    let s = sub(m, m.mtm(), tr().colors);
+    plain(&s, tr().tone_color, ToneColor);
+    plain(&s, tr().tone_mono, ToneMono);
+    plain(&s, tr().tone_sepia, ToneSepia);
+    rule(&s, m.mtm());
+    plain(&s, tr().negative, Negative);
 }
 
 pub fn main_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
@@ -205,20 +218,29 @@ pub fn main_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
 
     let file = sub(&bar, mtm, tr().menu_file);
     add(&file, &more(tr().open), Open, "o", CMD);
+    plain(&file, &more(tr().open_with), OpenWith);
     add(&file, tr().reveal, Reveal, "r", CMD | NSEventModifierFlags::Shift);
+    rule(&file, mtm);
+    add(&file, &more(tr().print), Print, "p", CMD);
     rule(&file, mtm);
     add(&file, &more(tr().to_trash), Trash, "\u{8}", CMD);
     rule(&file, mtm);
     add(&file, tr().close, Leave, "w", CMD);
 
     let edit = sub(&bar, mtm, tr().menu_edit);
-    add(&edit, tr().restore, Undo, "z", CMD);
+    add(&edit, tr().undo, Undo, "z", CMD);
+    add(&edit, tr().redo, Redo, "z", CMD | NSEventModifierFlags::Shift);
     rule(&edit, mtm);
     add(&edit, tr().copy, Copy, "c", CMD);
+    add(
+        &edit,
+        tr().copy_image,
+        CopyImage,
+        "c",
+        CMD | NSEventModifierFlags::Shift,
+    );
     add(&edit, tr().find, Find, "f", CMD);
     rule(&edit, mtm);
-    plain(&edit, tr().rotate_left, RotateLeft);
-    plain(&edit, tr().rotate_right, RotateRight);
     changes(&edit);
     rule(&edit, mtm);
     add(&edit, &more(tr().save_copy), Save, "s", CMD);
@@ -227,6 +249,7 @@ pub fn main_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
     let view = sub(&bar, mtm, tr().menu_view);
     plain(&view, tr().show_in_window, Window);
     plain(&view, tr().browser, Grid);
+    plain(&view, tr().slideshow, Slideshow);
     plain(&view, tr().play, Play);
     plain(&view, tr().details, PhotoText);
     rule(&view, mtm);
@@ -268,15 +291,23 @@ pub fn context_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
     plain(&m, tr().fill, Fill);
     plain(&m, tr().lock_zoom, Lock);
     rule(&m, mtm);
-    plain(&m, tr().rotate_left, RotateLeft);
-    plain(&m, tr().rotate_right, RotateRight);
     changes(&m);
     add(&m, &more(tr().save_copy), Save, "s", CMD);
     plain(&m, tr().revert, Revert);
     rule(&m, mtm);
+    plain(&m, tr().slideshow, Slideshow);
     plain(&m, tr().play, Play);
     rule(&m, mtm);
     add(&m, tr().copy, Copy, "c", CMD);
+    add(
+        &m,
+        tr().copy_image,
+        CopyImage,
+        "c",
+        CMD | NSEventModifierFlags::Shift,
+    );
+    plain(&m, &more(tr().open_with), OpenWith);
+    add(&m, &more(tr().print), Print, "p", CMD);
     add(&m, tr().reveal, Reveal, "r", CMD | NSEventModifierFlags::Shift);
     add(&m, &more(tr().to_trash), Trash, "\u{8}", CMD);
     rule(&m, mtm);

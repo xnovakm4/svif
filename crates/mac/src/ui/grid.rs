@@ -16,12 +16,13 @@ use std::collections::{HashMap, HashSet};
 use svif_core::grid::Grid;
 use svif_core::lang::tr;
 use svif_core::list::FileId;
+use svif_core::orientation::Orientation;
 
 #[derive(Clone, PartialEq)]
 pub struct Item {
     pub id: FileId,
     pub name: String,
-    pub quarter: u8,
+    pub turn: Orientation,
     /// Has changes that are not saved.
     pub edited: bool,
     pub folder: bool,
@@ -340,7 +341,7 @@ impl GridView {
                     .setBackgroundColor(on.then(|| grey(255.0, 0.13).CGColor()).as_deref());
                 t.outer.setBorderWidth(if on { 2.0 } else { 0.0 });
                 t.outer.setBorderColor(Some(&accent().CGColor()));
-                place_turned(&t.image, rect(7.0, 7.0, c.w - 14.0, g.side - 10.0), item.quarter);
+                place_turned(&t.image, rect(7.0, 7.0, c.w - 14.0, g.side - 10.0), item.turn);
                 t.text.setContentsScale(scale);
                 t.text.setFrame(rect(6.0, g.side + 2.0, c.w - 12.0, 16.0));
                 t.text.setForegroundColor(Some(

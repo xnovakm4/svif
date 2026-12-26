@@ -1,17 +1,47 @@
-//! Unsaved changes of one image: turn, then crop, then resize. The file is never touched,
-//! the screen shows the result and saving writes a copy.
+//! Unsaved changes of one image: turn over, turn, straighten, crop, resize, and colours.
+//! The file is never touched, the screen shows the result and saving writes a copy.
 
 use crate::geom::{Point, Rect, Size};
 use crate::lang::{fill, tr};
+use crate::look::Look;
+use crate::orientation::Orientation;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Edit {
+    /// Left to right, before turning.
+    pub flip: bool,
     /// Quarter turns to the right.
     pub turn: u8,
-    /// Whole pixels of the turned image.
+    /// Degrees to the right on top of that. The image is cut so that no corner stays empty.
+    pub angle: f32,
+    /// Whole pixels of the turned and straightened image.
     pub crop: Option<Rect>,
     /// Size of the result in pixels.
     pub size: Option<Size>,
+    pub look: Look,
+}
+
+/// Changes that need new pixels, not just another place on the screen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Recipe {
+    /// Degrees to the right in the stored orientation.
+    pub angle: f32,
+    pub look: Look,
+}
+
+/// Degrees to each side.
+pub const MAX_ANGLE: f32 = 45.0;
+
+/// The largest part with the same proportions that stays full after turning.
+pub fn straightened(s: Size, angle: f32) -> Size {
+    if angle == 0.0 {
+        return s;
+    }
+    let (sin, cos) = (angle as f64).to_radians().sin_cos();
+    let (sin, cos) = (sin.abs(), cos.abs());
+    let k = (s.w / (s.w * cos + s.h * sin)).min(s.h / (s.w * sin + s.h * cos));
+    let whole = |v: f64| (v * k + 1e-6).floor().max(1.0);
+    Size::new(whole(s.w), whole(s.h))
 }
 
 pub const SIZES: &[(f64, f64)] = &[
@@ -40,18 +70,41 @@ impl Edit {
 
     /// Something that took work, unlike a turn made just to look at the image.
     pub fn is_precious(&self) -> bool {
-        self.crop.is_some() || self.size.is_some()
+        self.crop.is_some() || self.size.is_some() || self.angle != 0.0 || !self.look.is_empty()
+    }
+
+    /// The image before cropping.
+    pub fn frame(&self, image: Size) -> Size {
+        straightened(turned(image, self.turn), self.angle)
+    }
+
+    /// Orientation for display of a file that has the orientation `o` itself.
+    pub fn orient(&self, o: Orientation) -> Orientation {
+        if self.flip { o.flipped() } else { o }.turned(self.turn)
+    }
+
+    pub fn recipe(&self, o: Orientation) -> Option<Recipe> {
+        // A mirrored image turns the other way.
+        let angle = if self.orient(o).mirror {
+            -self.angle
+        } else {
+            self.angle
+        };
+        (self.angle != 0.0 || !self.look.is_empty()).then_some(Recipe {
+            angle,
+            look: self.look,
+        })
     }
 
     /// The cut out part. `image` is the size before all changes.
     fn part(&self, image: Size) -> Rect {
-        let t = turned(image, self.turn);
+        let t = self.frame(image);
         self.crop.unwrap_or(Rect::new(0.0, 0.0, t.w, t.h))
     }
 
     /// Does not reach out of the image. False after the file was replaced by a smaller one.
     pub fn suits(&self, image: Size) -> bool {
-        let t = turned(image, self.turn);
+        let t = self.frame(image);
         self.crop
             .is_none_or(|c| c.x >= 0.0 && c.y >= 0.0 && c.right() <= t.w && c.bottom() <= t.h)
     }
@@ -63,18 +116,48 @@ impl Edit {
 
     pub fn rotate(&mut self, quarters: u8, image: Size) {
         for _ in 0..quarters % 4 {
-            let t = turned(image, self.turn);
+            let t = self.frame(image);
             self.crop = self.crop.map(|c| Rect::new(t.h - c.bottom(), c.x, c.h, c.w));
             self.size = self.size.map(|s| Size::new(s.h, s.w));
             self.turn = (self.turn + 1) % 4;
         }
     }
 
+    /// Turns the displayed image over, left to right or upside down.
+    pub fn turn_over(&mut self, upside_down: bool, image: Size) {
+        let t = self.frame(image);
+        self.crop = self.crop.map(|c| {
+            if upside_down {
+                Rect::new(c.x, t.h - c.bottom(), c.w, c.h)
+            } else {
+                Rect::new(t.w - c.right(), c.y, c.w, c.h)
+            }
+        });
+        self.flip = !self.flip;
+        self.turn = (4 - self.turn % 4 + if upside_down { 2 } else { 0 }) % 4;
+        self.angle = -self.angle;
+    }
+
+    /// The crop keeps its place, as far as it fits.
+    pub fn straighten(&mut self, angle: f32, image: Size) {
+        let before = self.frame(image);
+        // No negative zero, equal edits have to compare as equal.
+        self.angle = (angle.clamp(-MAX_ANGLE, MAX_ANGLE) * 10.0).round() / 10.0 + 0.0;
+        let t = self.frame(image);
+        self.crop = self.crop.map(|c| {
+            let k = (t.w / c.w).min(t.h / c.h).min(1.0);
+            let (w, h) = ((c.w * k).floor().max(1.0), (c.h * k).floor().max(1.0));
+            let x = c.x + (c.w - w) / 2.0 + (t.w - before.w) / 2.0;
+            let y = c.y + (c.h - h) / 2.0 + (t.h - before.h) / 2.0;
+            Rect::new(x.round().clamp(0.0, t.w - w), y.round().clamp(0.0, t.h - h), w, h)
+        });
+    }
+
     /// Cuts `r`, given in pixels of the result so far.
     pub fn cut(&mut self, r: Rect, image: Size) {
         let (p, s) = (self.part(image), self.result(image));
         let (kx, ky) = (p.w / s.w, p.h / s.h);
-        let t = turned(image, self.turn);
+        let t = self.frame(image);
         let x = (p.x + r.x * kx).round().clamp(0.0, t.w - 1.0);
         let y = (p.y + r.y * ky).round().clamp(0.0, t.h - 1.0);
         let w = (r.w * kx).round().clamp(1.0, t.w - x);
@@ -98,7 +181,7 @@ impl Edit {
         if self.crop.is_none() {
             return shown;
         }
-        let (p, t) = (self.part(image), turned(image, self.turn));
+        let (p, t) = (self.part(image), self.frame(image));
         let (kx, ky) = (shown.w / p.w, shown.h / p.h);
         const E: f64 = 1e-6;
         let x0 = (shown.x - p.x * kx + E).floor();
@@ -117,8 +200,18 @@ impl Edit {
             3 => v.push(tr().turned_left.into()),
             _ => {}
         }
+        if self.flip {
+            v.push(tr().turned_over.into());
+        }
+        if self.angle != 0.0 {
+            let angle = format!("{:.1}", self.angle.abs()).replace('.', tr().decimal_separator);
+            v.push(fill(tr().straightened, &[("angle", &angle)]));
+        }
         v.extend(self.crop.map(|c| fill(tr().cropped, &[("w", &c.w), ("h", &c.h)])));
         v.extend(self.size.map(|s| fill(tr().resized, &[("w", &s.w), ("h", &s.h)])));
+        if !self.look.is_empty() {
+            v.push(tr().look_changed.into());
+        }
         (!v.is_empty()).then(|| v.join(", "))
     }
 }
@@ -427,6 +520,7 @@ mod tests {
             turn: 0,
             crop: Some(Rect::new(100., 200., 640., 480.)),
             size: Some(Size::new(320., 240.)),
+            ..Default::default()
         };
         let mut e = start;
         e.rotate(1, I);
@@ -456,6 +550,74 @@ mod tests {
         e.resize(I, I);
         assert!(e.is_empty());
         assert!(!Edit { turn: 1, ..e }.is_precious());
+    }
+
+    #[test]
+    fn turning_over_and_back() {
+        let start = Edit {
+            turn: 1,
+            angle: 3.0,
+            crop: Some(Rect::new(10., 200., 640., 480.)),
+            ..Default::default()
+        };
+        for upside_down in [false, true] {
+            let mut e = start;
+            e.turn_over(upside_down, I);
+            assert!(e.flip && e.angle == -3.0 && e.suits(I));
+            assert_ne!(e.crop, start.crop);
+            e.turn_over(upside_down, I);
+            assert_eq!(e, start);
+        }
+        // Both ways make half a turn.
+        let mut e = Edit::default();
+        e.turn_over(true, I);
+        e.turn_over(false, I);
+        assert_eq!(
+            e,
+            Edit {
+                turn: 2,
+                ..Default::default()
+            }
+        );
+        // The upper left corner goes to the right.
+        let mut e = Edit {
+            turn: 1,
+            ..Default::default()
+        };
+        let before = e.orient(Orientation::default()).to_stored(0.0, 0.2);
+        e.turn_over(false, I);
+        let after = e.orient(Orientation::default()).to_stored(1.0, 0.2);
+        assert!((before.0 - after.0).abs() < 1e-9 && (before.1 - after.1).abs() < 1e-9);
+    }
+
+    #[test]
+    fn straightening() {
+        // Every corner of the result comes from inside of the image.
+        for (w, h) in [(6000., 4000.), (4000., 6000.), (1000., 1000.), (9000., 300.)] {
+            for a in [-45.0f32, -7.3, 0.1, 2.0, 30.0] {
+                let f = straightened(Size::new(w, h), a);
+                let (s, c) = (a as f64).to_radians().sin_cos();
+                for (x, y) in [(f.w, f.h), (-f.w, f.h)] {
+                    let (x, y) = (x / 2.0, y / 2.0);
+                    let (u, v) = (x * c + y * s, -x * s + y * c);
+                    assert!(
+                        u.abs() <= w / 2.0 + 1e-3 && v.abs() <= h / 2.0 + 1e-3,
+                        "{w} {h} {a}"
+                    );
+                }
+            }
+        }
+        let mut e = Edit::default();
+        e.cut(Rect::new(0., 0., 5000., 4000.), I);
+        e.straighten(5.04, I);
+        assert_eq!(e.angle, 5.0);
+        assert!(e.suits(I), "{e:?}");
+        assert!(e.is_precious() && e.recipe(Orientation::default()).unwrap().angle == 5.0);
+        let mirrored = Orientation::default().flipped();
+        assert_eq!(e.recipe(mirrored).unwrap().angle, -5.0);
+        let mut e = Edit::default();
+        e.straighten(-0.01, I);
+        assert!(e.is_empty() && e.angle.is_sign_positive());
     }
 
     #[test]
@@ -496,7 +658,7 @@ mod tests {
         let e = Edit {
             turn: 1,
             crop: Some(Rect::new(0., 0., 640., 480.)),
-            size: None,
+            ..Default::default()
         };
         assert_eq!(e.describe().unwrap(), "turned right, crop 640 × 480");
         assert_eq!(Edit::default().describe(), None);

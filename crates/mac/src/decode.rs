@@ -302,6 +302,7 @@ impl Source {
                 stored: self.size,
                 orientation: self.orientation,
                 bytes,
+                opaque,
             });
         }
         pad(&pixels, (w, h), (pw, ph), row);
@@ -317,6 +318,7 @@ impl Source {
             stored: self.size,
             orientation: self.orientation,
             bytes,
+            opaque,
         })
     }
 }

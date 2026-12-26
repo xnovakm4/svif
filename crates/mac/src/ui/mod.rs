@@ -1,5 +1,6 @@
 //! Views. They only show state and send commands; decisions are made in `app`.
 
+pub mod adjust;
 pub mod bottom;
 pub mod browser;
 pub mod crop;

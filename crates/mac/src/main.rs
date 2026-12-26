@@ -2,6 +2,7 @@ mod app;
 mod canvas;
 mod command;
 mod decode;
+mod develop;
 mod files;
 mod gpu;
 mod loader;

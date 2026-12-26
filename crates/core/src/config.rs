@@ -167,6 +167,8 @@ config! {
     /// Arrow key pan distance as a part of the screen.
     key_pan: f64 = 0.15;
     hud_time: f64 = 0.900;
+    /// How long the slideshow shows one photo.
+    slideshow_time: f64 = 4.0;
     decode_threads: f64 = 3.0;
     /// Larger images (in megapixels) get a quick half size preview first.
     preview_above: f64 = 40.0;
@@ -176,6 +178,7 @@ impl Config {
     fn sanitize(&mut self) {
         self.memory_cap_gib = self.memory_cap_gib.clamp(1.0, 64.0);
         self.swipe_distance = self.swipe_distance.max(1.0);
+        self.slideshow_time = self.slideshow_time.max(0.5);
         self.zoom_step = self.zoom_step.clamp(1.01, 4.0);
         self.grid_size = self.grid_size.clamp(crate::grid::SMALLEST, crate::grid::LARGEST);
         self.min_zoom = self.min_zoom.clamp(0.001, 1.0);

@@ -1,5 +1,6 @@
 //! The Metal layer: when to draw and how long it took.
 
+use crate::develop::Developed;
 use crate::gpu::{Gpu, Refined, Scene, TARGET};
 use block2::RcBlock;
 use objc2::rc::{Retained, autoreleasepool};
@@ -12,6 +13,7 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicI32, Ordering};
+use svif_core::edit::Recipe;
 use svif_core::geom::{Rect, Size};
 use svif_core::orientation::Orientation;
 
@@ -39,7 +41,18 @@ pub struct Canvas {
 pub struct Frame<'a> {
     pub scene: Option<Scene<'a>>,
     pub refine: Option<(Rect, Orientation)>,
+    /// Changes to make first, and their previous result whose memory can be used again.
+    pub develop: Option<(Recipe, Option<Developed>)>,
     pub event: f64,
+}
+
+/// What came out of drawing a frame.
+#[derive(Default)]
+pub struct Drawn {
+    /// False when nothing was drawn.
+    pub ok: bool,
+    pub refined: Option<Refined>,
+    pub developed: Option<Developed>,
 }
 
 impl Canvas {
@@ -74,21 +87,28 @@ impl Canvas {
         self.in_flight.load(Ordering::Acquire) >= 2
     }
 
-    /// Returns false when nothing was drawn, and the refined picture if there is a new one.
-    pub fn draw(&self, f: Frame) -> (bool, Option<Refined>) {
+    pub fn draw(&self, f: Frame) -> Drawn {
         // The pool returns the drawable right away instead of at the end of the run loop turn.
         autoreleasepool(|_| {
             let Some(drawable) = self.layer.nextDrawable() else {
-                return (false, None);
+                return Drawn::default();
             };
             let Some(cb) = self.gpu.frame() else {
-                return (false, None);
+                return Drawn::default();
             };
-            let refined = match (&f.scene, f.refine) {
+            let mut scene = f.scene;
+            let developed = match (&scene, f.develop) {
+                (Some(s), Some((r, old))) => self.gpu.develop(&cb, s.picture, &r, old),
+                _ => None,
+            };
+            if let (Some(s), Some(d)) = (&mut scene, &developed) {
+                s.picture = &d.picture;
+            }
+            let refined = match (&scene, f.refine) {
                 (Some(s), Some((image, o))) => self.gpu.refine(&cb, s.picture, image, o, self.size.get()),
                 _ => None,
             };
-            let scene = f.scene.map(|mut s| {
+            let scene = scene.map(|mut s| {
                 s.refined = refined.as_ref().or(s.refined);
                 s
             });
@@ -115,7 +135,11 @@ impl Canvas {
             unsafe { drawable.addPresentedHandler(RcBlock::as_ptr(&done)) };
             cb.presentDrawable(ProtocolObject::from_ref(&*drawable));
             cb.commit();
-            (true, refined)
+            Drawn {
+                ok: true,
+                refined,
+                developed,
+            }
         })
     }
 }

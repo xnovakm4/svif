@@ -32,6 +32,8 @@ thread_local! {
     static WAITED: Cell<f64> = const { Cell::new(0.0) };
     static COST: RefCell<Vec<f64>> = RefCell::default();
     static T: Cell<f64> = const { Cell::new(0.0) };
+    /// Bytes of the picture that would go to the clipboard.
+    pub static COPIED: Cell<usize> = const { Cell::new(0) };
 }
 
 pub fn screen() -> Option<usize> {
@@ -43,7 +45,7 @@ pub fn hidden() -> bool {
     std::env::var_os("SVIF_HIDDEN").is_some()
 }
 
-fn out() -> PathBuf {
+pub fn out() -> PathBuf {
     std::env::var_os("SVIF_OUT")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
@@ -217,6 +219,7 @@ pub fn start(a: &'static App) -> bool {
         "edit" => edit(&mut s),
         "video" => video(&mut s),
         "dialogs" => dialogs(&mut s),
+        "adjust" => adjust(&mut s),
         _ => {}
     }
     s.push(Box::new(|a| {
@@ -709,6 +712,198 @@ fn edit(s: &mut Vec<Step>) {
         key(a, 53, "\u{1b}", false, false);
         check(a.probe().visible, "Esc only leaves the crop");
         0.2
+    }));
+}
+
+/// Light, colours, history, slideshow, printing. The folder gets one new file, `barvy.png`.
+fn adjust(s: &mut Vec<Step>) {
+    use crate::app::App as A;
+    use crate::command::Command::*;
+    use svif_core::look::{Control, Tone};
+    thread_local! {
+        static WAS: RefCell<Option<Shot>> = RefCell::default();
+        static AT: Cell<(usize, usize)> = Cell::default();
+    }
+    // A place in the left half of the photo, away from the panel.
+    fn spot(a: &App, i: &Shot) -> [u8; 3] {
+        let _ = a;
+        let (x, y) = AT.get();
+        i.at(x, y)
+    }
+    let light = |c: [u8; 3]| c.iter().map(|v| *v as i32).sum::<i32>();
+    s.push(Box::new(|a| {
+        let p = a.probe();
+        let (d, k, _) = p.display.expect("a display");
+        AT.set(((d.w * k * 0.42) as usize, (d.h * k * 0.45) as usize));
+        WAS.set(shoot(a, "plain"));
+        key(a, 14, "e", false, false);
+        0.4
+    }));
+    s.push(Box::new(move |a| {
+        check(
+            a.adjust_for_test().0.slide.open.get(),
+            "E opens light and colours",
+        );
+        check(!a.adjust_for_test().1, "nothing is computed without a change");
+        for v in [20.0, 60.0, 120.0] {
+            a.slider_changed(Control::Exposure as isize, v, v == 120.0);
+        }
+        a.slider_changed(Control::Saturation as isize, 40.0, true);
+        0.4
+    }));
+    s.push(Box::new(move |a| {
+        let now = shoot(a, "brighter").expect("a picture");
+        let was = WAS.with_borrow(|w| spot(a, w.as_ref().unwrap()));
+        check(
+            light(spot(a, &now)) > light(was) + 40,
+            format!("the photo is brighter: {was:?} {:?}", spot(a, &now)),
+        );
+        a.run(Undo, 0.0);
+        a.run(Undo, 0.0);
+        check(a.edit_for_test().is_empty(), "one drag is one step back");
+        a.run(Redo, 0.0);
+        check(
+            a.edit_for_test().look.get(Control::Exposure) == 120.0,
+            "and one step again",
+        );
+        a.run(Undo, 0.0);
+        0.4
+    }));
+    s.push(Box::new(move |a| {
+        let now = shoot(a, "").expect("a picture");
+        let was = WAS.with_borrow(|w| spot(a, w.as_ref().unwrap()));
+        check(spot(a, &now) == was, "the photo looks as before");
+        let r = a.adjust_for_test().0.curve_for_test();
+        let h = a.probe().frame.h;
+        let (x, y) = (
+            r.origin.x + r.size.width * 0.5,
+            h - r.origin.y - r.size.height * 0.5,
+        );
+        mouse(a, NSEventType::LeftMouseDown, x, y);
+        mouse(a, NSEventType::LeftMouseDragged, x, y - 20.0);
+        mouse(a, NSEventType::LeftMouseDragged, x, y - 30.0);
+        mouse(a, NSEventType::LeftMouseUp, x, y - 30.0);
+        0.3
+    }));
+    s.push(Box::new(|a| {
+        let c = a.edit_for_test().look.curves[0];
+        check(
+            c.points().len() == 3 && (c.points()[1].1 - 0.7).abs() < 0.03,
+            format!("dragging bends the curve: {:?}", c.points()),
+        );
+        shoot(a, "curve");
+        a.run(Undo, 0.0);
+        check(a.edit_for_test().is_empty(), "the curve is one step too");
+        a.slider_changed(crate::ui::adjust::ANGLE, 0.35, false);
+        0.3
+    }));
+    s.push(Box::new(|a| {
+        shoot(a, "lines");
+        let was = a.probe().size;
+        a.slider_changed(crate::ui::adjust::ANGLE, 0.35, true);
+        check(
+            a.edit_for_test().angle > 4.0 && a.probe().size == was,
+            format!("straightened, {} x {}", was.w, was.h),
+        );
+        key(a, 46, "m", false, false);
+        check(
+            a.edit_for_test().flip && a.edit_for_test().angle < 0.0,
+            "M turns it over",
+        );
+        a.run(ToneMono, 0.0);
+        0.4
+    }));
+    s.push(Box::new(|a| {
+        let c = spot(a, &shoot(a, "mono").expect("a picture"));
+        check(
+            c[0].abs_diff(c[1]) < 3 && c[1].abs_diff(c[2]) < 3,
+            format!("black and white: {c:?}"),
+        );
+        a.run(ToneSepia, 0.0);
+        a.run(Negative, 0.0);
+        check(
+            a.edit_for_test().look.tone == Tone::Sepia && a.edit_for_test().look.negative,
+            "sepia and negative",
+        );
+        a.run(Negative, 0.0);
+        a.run(ToneColor, 0.0);
+        a.slider_changed(Control::Sharpness as isize, 60.0, true);
+        a.slider_changed(Control::Noise as isize, 30.0, true);
+        a.slider_changed(Control::Temperature as isize, 50.0, true);
+        a.run(Auto, 0.0);
+        0.8
+    }));
+    s.push(Box::new(|a| {
+        let l = a.edit_for_test().look;
+        check(
+            l.get(Control::White) < 255.0 || l.get(Control::Black) > 0.0 || l.get(Control::Middle) != 0.0,
+            format!("automatic: {:?}", l.values),
+        );
+        key(a, 53, "\u{1b}", false, false);
+        check(
+            a.probe().visible && !a.adjust_for_test().0.slide.open.get(),
+            "Esc only closes the panel",
+        );
+        a.run(CopyImage, 0.0);
+        a.run(Print, 0.0);
+        3.0
+    }));
+    s.push(Box::new(|a| {
+        check(
+            COPIED.get() > 100_000,
+            format!("the copied image has {} kB", COPIED.get() / 1000),
+        );
+        let pdf = std::fs::metadata(out().join("print.pdf")).map_or(0, |m| m.len());
+        check(pdf > 10_000, format!("one printed page has {} kB", pdf / 1000));
+        let p = PathBuf::from(std::env::var_os("SVIF_SELFTEST").unwrap());
+        let n = A::applications(&p).len();
+        check(n > 0, format!("{n} applications can open the photo"));
+        WAS.set(shoot(a, "preview"));
+        a.save_for_test("barvy.png");
+        2.0
+    }));
+    s.push(settle(4.0));
+    s.push(Box::new(|a| {
+        check(
+            a.probe().name == "barvy.png" && a.edit_for_test().is_empty(),
+            "the copy is shown",
+        );
+        let now = shoot(a, "copy").expect("a picture");
+        // The copy has to look like the preview did. Texts in the corners differ.
+        let worst = WAS.with_borrow(|w| {
+            let w = w.as_ref().unwrap();
+            let (mut sum, mut n) = (0u64, 0u64);
+            for y in (now.h / 4..now.h * 3 / 4).step_by(3) {
+                for x in (now.w / 4..now.w * 3 / 4).step_by(3) {
+                    let (p, q) = (now.at(x, y), w.at(x, y));
+                    sum += (0..3).map(|i| p[i].abs_diff(q[i]) as u64).sum::<u64>();
+                    n += 3;
+                }
+            }
+            sum as f64 / n as f64
+        });
+        check(
+            worst < 1.5,
+            format!("it differs from the preview by {worst:.2} on average"),
+        );
+        let i = a.probe().index;
+        T.set(i as f64);
+        a.slides_for_test(0.5);
+        1.7
+    }));
+    s.push(Box::new(|a| {
+        let p = a.probe();
+        let gone = (p.index + p.len - T.get() as usize) % p.len;
+        check(
+            a.slides_run() && (p.len < 4 || (2..=4).contains(&gone)),
+            format!("the slideshow went on by {gone}"),
+        );
+        key(a, 53, "\u{1b}", false, false);
+        check(
+            a.probe().visible && !a.slides_run(),
+            "Esc only ends the slideshow",
+        );
+        0.3
     }));
 }
 

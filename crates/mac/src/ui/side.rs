@@ -13,6 +13,9 @@ use std::cell::RefCell;
 use svif_core::info::Info;
 use svif_core::lang::tr;
 
+/// Width of the panel with tools.
+const TOOLS: f64 = 89.0;
+
 pub struct Left {
     pub slide: Slide,
     pub island: Island,
@@ -23,50 +26,66 @@ pub struct Left {
 impl Left {
     pub fn new(mtm: MainThreadMarker) -> Left {
         let island = Island::new(mtm, RADIUS);
-        let b = |look, icon, cmd, tip: &str, y, s| {
-            let b = Button::new(mtm, look, icon, cmd, tip, rect((50.0 - s) / 2.0, y, s, s));
+        let b = |look, icon, cmd, tip: &str, x, y, s| {
+            let b = Button::new(mtm, look, icon, cmd, tip, rect(x, y, s, s));
             island.content.addSubview(&b);
             b
         };
-        let mut y = 7.0;
-        let groups: [Vec<(&'static str, Command, String)>; 3] = [
+        let t = tr();
+        use Command::*;
+        // Pairs next to each other, groups under each other.
+        let groups: [Vec<(&'static str, Command, String)>; 4] = [
             vec![
-                (icons::ROT_L, Command::RotateLeft, tip(tr().rotate_left, "L")),
-                (
-                    icons::ROT_R,
-                    Command::RotateRight,
-                    tip(tr().rotate_right, "Shift+L"),
-                ),
-                (icons::CROP, Command::Crop, tip(tr().crop, "C")),
-                (icons::RESIZE, Command::Resize, tip(tr().resize, "R")),
+                (icons::ROT_L, RotateLeft, tip(t.rotate_left, "L")),
+                (icons::ROT_R, RotateRight, tip(t.rotate_right, "Shift+L")),
+                (icons::FLIP_ACROSS, FlipAcross, tip(t.flip_across, "M")),
+                (icons::FLIP_DOWN, FlipDown, tip(t.flip_down, "Shift+M")),
+                (icons::CROP, Crop, tip(t.crop, "C")),
+                (icons::RESIZE, Resize, tip(t.resize, "R")),
             ],
             vec![
-                (icons::SAVE, Command::Save, tip(tr().save_copy, "S")),
-                (icons::REVERT, Command::Revert, tip(tr().revert, "Z")),
-                (icons::PLAY, Command::Play, tip(tr().play, "P")),
+                (icons::ADJUST, Adjust, tip(t.adjust, "E")),
+                (icons::AUTO, Auto, tip(t.auto, "Shift+E")),
             ],
-            vec![(icons::TRASH, Command::Trash, tip(tr().to_trash, "Delete"))],
+            vec![
+                (icons::UNDO, Undo, tip(t.undo, "Cmd+Z")),
+                (icons::REDO, Redo, tip(t.redo, "Shift+Cmd+Z")),
+                (icons::SAVE, Save, tip(t.save_copy, "S")),
+                (icons::REVERT, Revert, tip(t.revert, "Z")),
+            ],
+            vec![
+                (icons::SLIDES, Slideshow, tip(t.slideshow, "T")),
+                (icons::PLAY, Play, tip(t.play, "P")),
+                (icons::COPY, CopyImage, tip(t.copy_image, "Shift+Cmd+C")),
+                (icons::PRINT, Print, tip(t.print, "Cmd+P")),
+                (icons::OPEN_WITH, OpenWith, tip(t.open_with, "W")),
+                (icons::TRASH, Trash, tip(t.to_trash, "Delete")),
+            ],
         ];
+        let mut y = 7.0;
         for g in groups {
-            for (icon, cmd, tip) in g {
-                b(Look::Icon, icon, cmd, &tip, y, 36.0);
+            for pair in g.chunks(2) {
+                for ((icon, cmd, tip), x) in pair.iter().zip([7.0, 46.0]) {
+                    b(Look::Icon, icon, *cmd, tip, x, y, 36.0);
+                }
                 y += 39.0;
             }
             island
                 .content
-                .addSubview(&separator(mtm, rect(14.0, y + 4.0, 22.0, 1.0)));
+                .addSubview(&separator(mtm, rect(14.0, y + 4.0, TOOLS - 28.0, 1.0)));
             y += 12.0;
         }
         let pin = b(
             Look::Pin,
             icons::PIN,
-            Command::PinLeft,
-            &tip(tr().pin, "2"),
+            PinLeft,
+            &tip(t.pin, "2"),
+            (TOOLS - 28.0) / 2.0,
             y,
             28.0,
         );
         let height = y + 35.0;
-        island.resize(50.0, height);
+        island.resize(TOOLS, height);
         Left {
             slide: Slide::new(island.view.clone()),
             island,
@@ -77,7 +96,7 @@ impl Left {
 
     pub fn layout(&self, screen: NSSize) {
         let y = ((screen.height - self.height) / 2.0).round();
-        self.slide.place(NSPoint::new(GAP, y), NSPoint::new(-110.0, y));
+        self.slide.place(NSPoint::new(GAP, y), NSPoint::new(-150.0, y));
     }
 }
 

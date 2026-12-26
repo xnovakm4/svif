@@ -13,6 +13,7 @@ use objc2_foundation::*;
 use objc2_quartz_core::*;
 use std::cell::Cell;
 use svif_core::lang::tr;
+use svif_core::orientation::Orientation;
 
 define_class!(
     #[unsafe(super(NSView))]
@@ -54,7 +55,7 @@ pub struct State<'a> {
     /// Visible part when there is something to navigate.
     pub visible: Option<Rect>,
     pub thumb: Option<&'a Thumb>,
-    pub quarter: u8,
+    pub turn: Orientation,
 }
 
 const BAR: f64 = 50.0;
@@ -295,7 +296,7 @@ impl Bottom {
             return;
         };
         let ratio = s.thumb.map_or(1.5, |t| t.ratio);
-        let ratio = if s.quarter % 2 == 1 { 1.0 / ratio } else { ratio };
+        let ratio = if s.turn.swaps_axes() { 1.0 / ratio } else { ratio };
         let w = (MAP * ratio.clamp(0.4, 3.0)).round();
         self.nav.resize(w + 12.0, MAP + 12.0);
         self.nav.view.setFrameOrigin(NSPoint::new(
@@ -304,7 +305,7 @@ impl Bottom {
         ));
         self.map.setFrame(rect(6.0, 6.0, w, MAP));
         still(|| {
-            place_turned(&self.picture, rect(0.0, 0.0, w, MAP), s.quarter);
+            place_turned(&self.picture, rect(0.0, 0.0, w, MAP), s.turn);
             unsafe { self.picture.setContents(s.thumb.map(|t| t.image.as_ref())) };
             self.frame
                 .setFrame(rect(vis.x * w, vis.y * MAP, vis.w * w, vis.h * MAP));

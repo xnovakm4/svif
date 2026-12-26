@@ -1,5 +1,6 @@
 //! Metal device, pipelines, uploads and drawing of one picture into a texture.
 
+use crate::develop::Kernels;
 use objc2::AnyThread;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -42,6 +43,7 @@ pub struct Gpu {
     frames: Queue,
     uploads: Queue,
     pipelines: OnceLock<Pipelines>,
+    kernels: OnceLock<Kernels>,
 }
 
 /// Pixels ready for drawing, in Display P3 with the sRGB curve.
@@ -65,6 +67,8 @@ pub struct Picture {
     pub stored: Size,
     pub orientation: Orientation,
     pub bytes: u64,
+    /// The last channel means nothing.
+    pub opaque: bool,
 }
 
 // Metal resources may be used from any thread; the pixels are written before the picture is
@@ -118,11 +122,13 @@ impl Gpu {
             frames,
             uploads,
             pipelines: OnceLock::new(),
+            kernels: OnceLock::new(),
         });
         // The first compilation after a change takes about a quarter of a second.
         let g = gpu.clone();
         std::thread::spawn(move || {
             g.pipelines();
+            g.kernels();
         });
         Some(gpu)
     }
@@ -132,6 +138,11 @@ impl Gpu {
             self.build()
                 .expect("the embedded shader compiles, a test checks it")
         })
+    }
+
+    pub fn kernels(&self) -> &Kernels {
+        self.kernels
+            .get_or_init(|| Kernels::new(self).expect("the embedded shader compiles, a test checks it"))
     }
 
     fn build(&self) -> Result<Pipelines, String> {
@@ -187,7 +198,7 @@ impl Gpu {
     }
 
     /// Runs GPU work on the upload queue and waits for it. Worker threads only.
-    fn upload(&self, f: impl FnOnce(&Commands) -> Option<()>) -> Option<()> {
+    pub fn upload(&self, f: impl FnOnce(&Commands) -> Option<()>) -> Option<()> {
         let cb = self.uploads.commandBuffer()?;
         f(&cb)?;
         cb.commit();
@@ -448,6 +459,23 @@ fn clear_pass(target: &ProtocolObject<dyn MTLTexture>) -> Retained<MTLRenderPass
 
 fn set_view(e: &ProtocolObject<dyn MTLRenderCommandEncoder>, v: &View) {
     unsafe { e.setFragmentBytes_length_atIndex(NonNull::from(v).cast(), size_of::<View>(), 0) };
+}
+
+pub fn set_bytes<T: Copy>(e: &ProtocolObject<dyn MTLComputeCommandEncoder>, v: &T) {
+    unsafe { e.setBytes_length_atIndex(NonNull::from(v).cast(), size_of::<T>(), 0) };
+}
+
+pub fn compute(
+    device: &Device,
+    source: &str,
+    name: &str,
+) -> Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, String> {
+    let text = |e: Retained<objc2_foundation::NSError>| e.localizedDescription().to_string();
+    let lib = device
+        .newLibraryWithSource_options_error(&NSString::from_str(source), None)
+        .map_err(text)?;
+    let f = lib.newFunctionWithName(&NSString::from_str(name)).ok_or(name)?;
+    device.newComputePipelineStateWithFunction_error(&f).map_err(text)
 }
 
 fn triangle(e: &ProtocolObject<dyn MTLRenderCommandEncoder>) {

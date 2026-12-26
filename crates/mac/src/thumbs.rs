@@ -116,6 +116,11 @@ pub fn load_thumb(path: &Path, need: i32, large: &Mutex<()>) -> Option<Thumb> {
     })
 }
 
+/// Colours of the whole photo, for the automatic improvement.
+pub fn histogram(path: &Path) -> Option<[[u32; 64]; 3]> {
+    load_thumb(path, 256, &Mutex::new(())).map(|t| *t.histogram)
+}
+
 /// The first few images by name, and how many images and folders there are.
 fn look_inside(dir: &Path) -> Option<(Vec<PathBuf>, (usize, usize))> {
     use std::os::macos::fs::MetadataExt;

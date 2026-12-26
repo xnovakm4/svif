@@ -9,6 +9,7 @@ pub mod grid;
 pub mod info;
 pub mod lang;
 pub mod list;
+pub mod look;
 pub mod motion;
 pub mod orientation;
 pub mod pointer;

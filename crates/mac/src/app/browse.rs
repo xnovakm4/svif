@@ -354,6 +354,7 @@ impl App {
             m.settle_mark();
         }
         if on {
+            self.end_adjust();
             self.sync_arrangement();
             self.end_crop();
             self.ui.hud.hide(false);
@@ -423,7 +424,7 @@ impl App {
             let folders = m.folders.iter().map(|f| Item {
                 id: f.id,
                 name: f.name.clone(),
-                quarter: 0,
+                turn: Default::default(),
                 edited: false,
                 folder: true,
             });
@@ -433,7 +434,7 @@ impl App {
                     Item {
                         id: e.id,
                         name: e.name(),
-                        quarter: edit.turn,
+                        turn: edit.orient(Default::default()),
                         edited: !edit.is_empty(),
                         folder: false,
                     }

@@ -31,6 +31,14 @@ impl Orientation {
         }
     }
 
+    /// The displayed image turned over left to right.
+    pub fn flipped(self) -> Self {
+        Self {
+            mirror: !self.mirror,
+            quarter: (4 - self.quarter % 4) % 4,
+        }
+    }
+
     pub fn swaps_axes(self) -> bool {
         self.quarter % 2 == 1
     }
@@ -91,6 +99,18 @@ mod tests {
         assert_eq!(o.to_stored(0., 0.), (0., 1.));
         assert_eq!(o.apply(Size::new(3., 2.)), Size::new(2., 3.));
         assert_eq!(o.turned(3), Orientation::default());
+    }
+
+    #[test]
+    fn turning_over() {
+        for v in 1..=8 {
+            let o = Orientation::from_exif(v);
+            for (u, w) in [(0.1, 0.7), (0.9, 0.2)] {
+                let (a, b) = (o.flipped().to_stored(u, w), o.to_stored(1.0 - u, w));
+                assert!((a.0 - b.0).abs() < 1e-12 && (a.1 - b.1).abs() < 1e-12, "{v}");
+            }
+            assert_eq!(o.flipped().flipped(), o);
+        }
     }
 
     #[test]

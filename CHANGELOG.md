@@ -5,6 +5,11 @@
 - The browser shows folders before the photos, with pictures from them, and the enclosing folder first.
 - Photos can be sorted by name, date, size and type, filtered by kind, and searched by name.
 - The bar under the thumbnails shows details of the marked photo or folder.
+- Light and colors with an instant preview: exposure, contrast, highlights, shadows, temperature, tint, saturation, vibrance,
+  levels, curves, sharpness, blur, noise reduction, black and white, sepia, negative, and an automatic improvement.
+- Flipping and straightening.
+- Undo and redo for all changes.
+- Slideshow, printing, copying the image itself and opening in another application.
 - Installing, updating, file types and the list of controls are in the menu even without a photo.
 - Information about the photo has more details: exposure program, metering, flash, place, software, resolution, kind
   and folder.

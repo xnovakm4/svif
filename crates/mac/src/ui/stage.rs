@@ -485,7 +485,7 @@ impl Empty {
     }
 }
 
-fn help() -> [(&'static str, &'static str); 30] {
+fn help() -> [(&'static str, &'static str); 36] {
     [
         (tr().help_edge, tr().help_edge_what),
         ("1 2 3 4", tr().help_pin),
@@ -502,14 +502,20 @@ fn help() -> [(&'static str, &'static str); 30] {
         ("A, B, V", tr().help_sizes),
         ("K", tr().help_lock),
         ("L, Shift+L", tr().help_rotate),
+        ("M, Shift+M", tr().help_flip),
         ("C", tr().help_crop),
         ("R", tr().help_resize),
+        ("E, Shift+E", tr().help_adjust),
+        ("Cmd+Z, Shift+Cmd+Z", tr().help_undo),
         ("S", tr().help_save),
         ("Z", tr().help_revert),
+        ("T", tr().help_slideshow),
         ("P", tr().help_play),
         ("I", tr().help_info),
-        ("Delete, Cmd+Z", tr().help_trash),
-        ("Cmd+C, Cmd+Shift+R", tr().help_copy),
+        ("Delete", tr().help_trash),
+        ("Cmd+C, Shift+Cmd+R", tr().help_copy),
+        ("Shift+Cmd+C, Cmd+P", tr().help_copy_image),
+        ("W", tr().help_open_with),
         ("D", tr().help_details),
         ("Enter", tr().help_window),
         ("G", tr().help_browser),

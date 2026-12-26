@@ -46,8 +46,9 @@ impl Model {
 
 impl App {
     /// Changes the edit of the image on screen. False when there is none.
-    fn change(&'static self, event: f64, f: impl FnOnce(&mut Edit, Size)) -> bool {
-        {
+    /// Moves of one drag have the same `gesture`, which is not zero.
+    pub(super) fn change(&'static self, event: f64, gesture: u64, f: impl FnOnce(&mut Edit, Size)) -> bool {
+        let turned = {
             let mut m = self.m.borrow_mut();
             let m = &mut *m;
             let Some(c) = m.list.current() else { return false };
@@ -57,21 +58,29 @@ impl App {
             let image = s.picture.orientation.apply(s.picture.stored);
             let path = c.file.path.clone();
             let mut e = m.edits.get(&path).copied().unwrap_or_default();
+            let before = e.orient(Orientation::default());
             f(&mut e, image);
-            m.view.set_image(e.result(image));
-            m.refined = None;
-            if e.is_empty() {
-                m.edits.remove(&path);
-            } else {
-                m.edits.insert(path, e);
-            }
+            m.set_edit(path, e, gesture);
+            before != e.orient(Orientation::default())
+        };
+        self.edit_shown(event, gesture != 0);
+        if turned {
+            self.refresh_strip();
+        } else {
+            self.refresh_text();
         }
-        self.view_changed(event);
-        self.refresh_strip();
         true
     }
 
     pub(super) fn rotate(&'static self, quarters: u8, event: f64) {
+        self.turn(event, move |e, image| e.rotate(quarters, image));
+    }
+
+    pub(super) fn turn_over(&'static self, upside_down: bool) {
+        self.turn(0.0, move |e, image| e.turn_over(upside_down, image));
+    }
+
+    fn turn(&'static self, event: f64, f: impl FnOnce(&mut Edit, Size)) {
         let grid = self.m.borrow().grid;
         if grid {
             // Only the thumbnail is on screen. A crop needs the real size, so it waits.
@@ -85,12 +94,8 @@ impl App {
                 if e.is_precious() && size.is_none() {
                     false
                 } else {
-                    e.rotate(quarters, size.unwrap_or(Size::new(1.0, 1.0)));
-                    if e.is_empty() {
-                        m.edits.remove(&path);
-                    } else {
-                        m.edits.insert(path, e);
-                    }
+                    f(&mut e, size.unwrap_or(Size::new(1.0, 1.0)));
+                    m.set_edit(path, e, 0);
                     // Placed again when the photo is opened.
                     if m.shown.as_ref().is_some_and(|s| s.key.0 == id) {
                         m.shown = None;
@@ -103,7 +108,7 @@ impl App {
             }
             return self.refresh_strip();
         }
-        if !self.change(event, |e, image| e.rotate(quarters, image)) {
+        if !self.change(event, 0, f) {
             self.hud(tr().still_loading);
         }
     }
@@ -114,9 +119,11 @@ impl App {
                 let mut m = self.m.borrow_mut();
                 let m = &mut *m;
                 let Some(c) = m.list.current() else { return };
-                let removed = m.edits.remove(c.path()).is_some();
+                let (id, path) = (c.id, c.file.path.clone());
+                let removed = m.edits.contains_key(&path);
+                m.set_edit(path, Edit::default(), 0);
                 // Placed again when the photo is opened.
-                if m.shown.as_ref().is_some_and(|s| s.key.0 == c.id) {
+                if m.shown.as_ref().is_some_and(|s| s.key.0 == id) {
                     m.shown = None;
                     m.refined = None;
                 }
@@ -126,7 +133,7 @@ impl App {
                 self.refresh_strip();
                 self.hud(tr().reverted);
             }
-        } else if self.change(0.0, |e, _| *e = Edit::default()) {
+        } else if self.change(0.0, 0, |e, _| *e = Edit::default()) {
             self.hud(tr().reverted);
         } else {
             self.hud(tr().still_loading);
@@ -134,7 +141,7 @@ impl App {
     }
 
     /// Editing needs to see the photo itself.
-    fn see_photo(&'static self) -> bool {
+    pub(super) fn see_photo(&'static self) -> bool {
         if self.m.borrow().grid {
             self.show_grid(false);
         }
@@ -230,7 +237,7 @@ impl App {
                     return;
                 };
                 self.end_crop();
-                self.change(0.0, |e, image| e.cut(r, image));
+                self.change(0.0, 0, |e, image| e.cut(r, image));
                 self.hud(&format!("{} × {}", r.w, r.h));
             }
             CropCancel => self.end_crop(),
@@ -374,7 +381,7 @@ impl App {
     }
 
     pub(super) fn resize_to(&'static self, to: Size) {
-        if self.change(0.0, |e, image| e.resize(to, image)) {
+        if self.change(0.0, 0, |e, image| e.resize(to, image)) {
             self.hud(&format!("{} × {}", to.w, to.h));
         }
     }
@@ -442,8 +449,9 @@ impl App {
         }
         self.message(tr().saving, false);
         self.m.borrow_mut().saving.push(to.clone());
+        let gpu = self.canvas.gpu.clone();
         in_background(move || {
-            let r = crate::save::save(&from, &edit, &to);
+            let r = crate::save::save(&gpu, &from, &edit, &to);
             on_main(move |a| {
                 a.m.borrow_mut().saving.retain(|p| *p != to);
                 match r {
@@ -462,6 +470,7 @@ impl App {
             let taken = m.edits.get(&from) == Some(&edit);
             if taken {
                 m.edits.remove(&from);
+                m.forget_steps(&from);
             }
             // Files opened together are not watched, a new version has to be noticed here.
             let replaced = m.fixed && m.all.iter().any(|f| f.path == to);
@@ -609,7 +618,7 @@ impl App {
             (
                 ui::rect(v.x / k, v.y / k + top, v.w / k, v.h / k),
                 ui::rect((w.x - v.x) / k, (w.y - v.y) / k, w.w / k, w.h / k),
-                e.turn,
+                e.orient(Orientation::default()),
             )
         };
         let (player, layer) = unsafe {

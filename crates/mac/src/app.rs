@@ -3,13 +3,15 @@
 //! The state lives in one `RefCell`. It is never borrowed across a call into AppKit that
 //! could come back here, so every method first decides, then lets go, then acts.
 
-use crate::canvas::{Canvas, Frame, now};
+use crate::canvas::{Canvas, Drawn, Frame, now};
 use crate::command::Command;
+use crate::develop::Developed;
 use crate::files::{self, FinderOrder, Trashed};
-use crate::gpu::{Gpu, Refined, Scene};
+use crate::gpu::{Content, Gpu, Refined, Scene};
 use crate::loader::{Event, Loader, Pic};
 use crate::menu;
 use crate::thumbs::{Job, Thumbs, load_info};
+use crate::ui::adjust::Adjust;
 use crate::ui::bottom::{self, Bottom};
 use crate::ui::browser::Browser;
 use crate::ui::crop::Crop;
@@ -35,7 +37,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use svif_core::config::{Config, ScrollDevice};
 use svif_core::edges::{Edge, EdgeMap, Panels};
-use svif_core::edit::{Cropper, Edit};
+use svif_core::edit::{Cropper, Edit, Recipe};
 use svif_core::geom::{Point, Rect, Size};
 use svif_core::info::Info;
 use svif_core::info::position;
@@ -43,14 +45,18 @@ use svif_core::lang::{fill, tr};
 use svif_core::list::{
     Arrangement, FileId, FileList, FoundFile, FoundFolder, Kind, Listing, SortBy, file_name, read_folder,
 };
+use svif_core::look::Tone;
+use svif_core::orientation::Orientation;
 use svif_core::pointer::{self, Pointer};
 use svif_core::scroll::{self, ScrollEvent, Scroller};
 use svif_core::store::{Key, Tier};
 use svif_core::viewport::{Mode, Viewport};
 
+mod adjust;
 mod browse;
 mod edits;
 mod setup;
+pub mod share;
 
 /// How long to wait for the first image before the window appears without it.
 const SHOW_PATIENCE: f64 = 0.120;
@@ -177,6 +183,22 @@ struct Model {
     hud_until: Option<f64>,
     trashing: HashSet<FileId>,
     trashed: Vec<Undo>,
+    /// What can be taken back, and what was.
+    steps: Vec<adjust::Step>,
+    undone: Vec<adjust::EditStep>,
+    /// The panel with light and colours is open.
+    adjusting: bool,
+    /// The curve being edited: all channels, red, green, blue.
+    channel: usize,
+    /// Counts drags of sliders.
+    gesture: u64,
+    dragging: bool,
+    /// The image on screen with its colours and straightening.
+    developed: Option<(Key, Developed)>,
+    /// A huge image is being changed in the background.
+    developing: bool,
+    /// When the slideshow goes on.
+    slide_at: Option<f64>,
     /// Undo was asked for while the file was still on its way to the Trash.
     undo_next: bool,
     infos: HashMap<FileId, Info>,
@@ -208,6 +230,7 @@ struct Ui {
     text: PhotoText,
     video: Retained<ui::widgets::Plain>,
     crop: Crop,
+    adjust: Adjust,
     browser: Browser,
     empty: Empty,
     help: Help,
@@ -228,6 +251,10 @@ pub struct App {
     watcher: RefCell<Option<notify::RecommendedWatcher>>,
     settings: PathBuf,
     playing: RefCell<Option<edits::Playing>>,
+    /// Keeps the display on during the slideshow.
+    awake: RefCell<Option<Retained<ProtocolObject<dyn NSObjectProtocol>>>>,
+    /// Applications in the menu that is open.
+    apps: RefCell<Vec<PathBuf>>,
 }
 
 /// Folders next to the images.
@@ -313,6 +340,7 @@ impl App {
                     v
                 },
                 crop: Crop::new(mtm),
+                adjust: Adjust::new(mtm),
                 browser: Browser::new(mtm),
                 empty: Empty::new(mtm),
                 help: Help::new(mtm),
@@ -323,11 +351,12 @@ impl App {
                 timer,
             }
         };
-        let views: [&NSView; 13] = [
+        let views: [&NSView; 15] = [
             &ui.metal,
             &ui.video,
             &ui.text.view,
             &ui.crop.view,
+            &ui.adjust.lines,
             &ui.browser.view,
             ui.hud.view(),
             &ui.empty.view,
@@ -335,6 +364,7 @@ impl App {
             &ui.left.slide.view,
             &ui.right.slide.view,
             &ui.bottom.slide.view,
+            &ui.adjust.slide.view,
             &ui.crop.bar.view,
             &ui.help.view,
         ];
@@ -384,6 +414,15 @@ impl App {
             hud_until: None,
             trashing: HashSet::new(),
             trashed: vec![],
+            steps: vec![],
+            undone: vec![],
+            adjusting: false,
+            channel: 0,
+            gesture: 0,
+            dragging: false,
+            developed: None,
+            developing: false,
+            slide_at: None,
             undo_next: false,
             infos: HashMap::new(),
             reading: HashSet::new(),
@@ -410,6 +449,8 @@ impl App {
             watcher: RefCell::new(None),
             settings,
             playing: RefCell::new(None),
+            awake: RefCell::new(None),
+            apps: RefCell::new(vec![]),
         };
         a.apply_blur();
         a
@@ -894,6 +935,7 @@ impl App {
         self.ui.bottom.layout(size);
         self.ui.empty.layout(size);
         self.ui.crop.layout(size);
+        self.ui.adjust.layout(size);
         self.ui.browser.layout(size);
         self.ui.help.layout(size);
         self.ui.hud.place(size, self.ui.bottom.slide.open.get());
@@ -938,9 +980,12 @@ impl App {
         }
         self.cancel_input();
         self.end_crop();
+        self.end_adjust();
+        self.stop_slides();
         self.stop_video();
         {
             let mut m = self.m.borrow_mut();
+            m.developed = None;
             if m.windowed {
                 // Its thumbnails stay for the next time, the full screen starts clean.
                 m.panels.close_hot();
@@ -963,6 +1008,7 @@ impl App {
         self.present(Frame {
             scene: None,
             refine: None,
+            develop: None,
             event: 0.0,
         });
         self.loader.pause(HIDDEN_BYTES);
@@ -1179,24 +1225,49 @@ impl App {
     }
 
     fn draw_frame(&self, event: f64, refine: bool) {
-        let (scene_parts, refined) = {
+        let (scene_parts, refined, develop) = {
             let mut m = self.m.borrow_mut();
             let moving = m.refine_at.is_some_and(|t| t > now()) && !refine;
             let refined = m.refined.take();
+            let m = &mut *m;
+            let old = m.developed.take();
+            let (mut develop, mut kept) = (None, None);
+            let mut developing = m.developing;
             let parts = m.shown.as_ref().map(|s| {
                 let edit = m.edit(s.key.0);
+                let mut picture = s.picture.clone();
+                if let Some(r) = edit.recipe(picture.orientation) {
+                    match old {
+                        Some((k, d)) if k == s.key && d.recipe == r => {
+                            picture = d.picture.clone();
+                            kept = Some((k, d));
+                        }
+                        old if matches!(picture.content, Content::Huge { .. }) => {
+                            if !std::mem::replace(&mut developing, true) {
+                                self.develop_huge(s.key, picture.clone(), r);
+                            }
+                            // The previous version stays until this one is ready.
+                            if let Some((k, d)) = old.filter(|o| o.0 == s.key) {
+                                picture = d.picture.clone();
+                                kept = Some((k, d));
+                            }
+                        }
+                        old => develop = Some((s.key, r, old.map(|o| o.1))),
+                    }
+                }
                 let shown = m.view.draw_rect();
                 let image = s.picture.orientation.apply(s.picture.stored);
                 (
-                    s.picture.clone(),
+                    picture,
                     edit.whole(shown, image),
-                    s.picture.orientation.turned(edit.turn),
+                    edit.orient(s.picture.orientation),
                     shown,
                     m.cfg.pixel_zoom,
                     moving,
                 )
             });
-            (parts, refined)
+            (m.developed, m.developing) = (kept, developing);
+            (parts, refined, develop)
         };
         let scene = scene_parts.as_ref().map(|(p, image, o, clip, z, moving)| Scene {
             picture: p,
@@ -1208,20 +1279,49 @@ impl App {
             moving: *moving,
         });
         let wish = scene_parts.as_ref().filter(|_| refine).map(|p| (p.1, p.2));
+        let key = develop.as_ref().map(|d| d.0);
         let new = self.present(Frame {
             scene,
             refine: wish,
+            develop: develop.map(|d| (d.1, d.2)),
             event,
         });
-        self.m.borrow_mut().refined = new.or(refined);
+        let mut m = self.m.borrow_mut();
+        m.refined = new.refined.or(refined);
+        if let Some(d) = key.zip(new.developed) {
+            m.developed = Some(d);
+        }
     }
 
-    fn present(&self, f: Frame) -> Option<Refined> {
-        let (ok, refined) = self.canvas.draw(f);
-        if !ok {
+    /// Images larger than a texture take a while.
+    fn develop_huge(&self, key: Key, picture: Pic, r: Recipe) {
+        let gpu = self.canvas.gpu.clone();
+        in_background(move || {
+            let d = gpu.develop_huge(&picture, &r);
+            on_main(move |a| {
+                {
+                    let mut m = a.m.borrow_mut();
+                    m.developing = false;
+                    let Some(d) = d else { return };
+                    if m.shown.as_ref().is_none_or(|s| s.key != key) {
+                        // Another image may be waiting for its turn.
+                        drop(m);
+                        return a.draw(0.0);
+                    }
+                    m.developed = Some((key, d));
+                    m.refined = None;
+                }
+                a.view_changed(0.0);
+            });
+        });
+    }
+
+    fn present(&self, f: Frame) -> Drawn {
+        let d = self.canvas.draw(f);
+        if !d.ok {
             self.schedule();
         }
-        refined
+        d
     }
 
     // ---- Timer ------------------------------------------------------------------------------
@@ -1238,6 +1338,7 @@ impl App {
                 m.relist_at,
                 m.show_by,
                 m.hud_until,
+                m.slide_at,
             ]
             .into_iter()
             .flatten()
@@ -1256,7 +1357,7 @@ impl App {
     pub fn tick(&'static self) {
         let t = now();
         let due = |d: Option<f64>| d.is_some_and(|d| d <= t + 1e-4);
-        let (panels, act, refine, hold, relist, show, hud) = {
+        let (panels, act, refine, hold, relist, show, hud, slide) = {
             let mut m = self.m.borrow_mut();
             let m = &mut *m;
             let panels = m.panels.tick(t + 1e-4, &m.cfg);
@@ -1277,6 +1378,7 @@ impl App {
                 due(m.relist_at),
                 due(m.show_by),
                 hud,
+                due(m.slide_at),
             )
         };
         if panels {
@@ -1294,6 +1396,9 @@ impl App {
         }
         if hud {
             self.ui.hud.hide(!reduce_motion());
+        }
+        if slide {
+            self.next_slide();
         }
         if refine {
             if self.canvas.is_busy() {
@@ -1363,7 +1468,16 @@ impl App {
             return self.arm();
         }
         self.loader.focus(index, dir, holding);
-        self.hud(&position(index + 1, n));
+        {
+            // A step by hand gives the photo its whole time.
+            let mut m = self.m.borrow_mut();
+            if m.slide_at.is_some() {
+                m.slide_at = Some(now() + m.cfg.slideshow_time);
+            }
+        }
+        if !self.is_sliding() {
+            self.hud(&position(index + 1, n));
+        }
         self.show_current(event);
         NSCursor::setHiddenUntilMouseMoves(true);
         self.refresh_position(!holding);
@@ -1407,20 +1521,30 @@ impl App {
                 self.view_changed(0.0);
             }
         }
-        let (open, pinned, times) = {
-            let m = self.m.borrow();
+        let (open, pinned, times, adjusting) = {
+            let mut m = self.m.borrow_mut();
             let usable = m.visible && !m.list.is_empty() && !m.grid && m.crop.is_none();
             let still = reduce_motion() || !m.visible;
+            let adjusting = usable && m.adjusting;
+            // Both would be in the same place.
+            if adjusting && m.panels.hot() == Some(Edge::Right) {
+                m.panels.close_hot();
+            }
             (
-                Edge::ALL.map(|e| usable && m.panels.is_open(e)),
+                Edge::ALL.map(|e| usable && m.panels.is_open(e) && !(adjusting && e == Edge::Right)),
                 Edge::ALL.map(|e| m.panels.is_pinned(e)),
                 if still {
                     (0.0, 0.0)
                 } else {
                     (m.cfg.panel_in, m.cfg.panel_out)
                 },
+                adjusting,
             )
         };
+        self.ui
+            .adjust
+            .slide
+            .set_open(adjusting, if adjusting { times.0 } else { times.1 });
         for (e, s) in self.slides() {
             let on = open[e.index()];
             let opening = on && !s.open.get();
@@ -1473,6 +1597,10 @@ impl App {
     }
 
     fn over_panel(&self, p: Point) -> bool {
+        let adjust = &self.ui.adjust.slide;
+        if adjust.open.get() && adjust.frame().contains(p) {
+            return true;
+        }
         self.slides().iter().any(|(e, s)| {
             s.open.get()
                 && if *e == Edge::Bottom {
@@ -1511,14 +1639,19 @@ impl App {
     fn refresh_strip(&'static self) {
         let (items, i) = {
             let m = self.m.borrow();
-            let turn = |p: &Path| m.edits.get(p).map_or(0, |e| e.turn);
+            let turn = |p: &Path| {
+                m.edits
+                    .get(p)
+                    .map(|e| e.orient(Orientation::default()))
+                    .unwrap_or_default()
+            };
             (
                 m.list
                     .entries()
                     .iter()
                     .map(|e| Item {
                         id: e.id,
-                        quarter: turn(e.path()),
+                        turn: turn(e.path()),
                     })
                     .collect(),
                 m.list.index(),
@@ -1698,6 +1831,7 @@ impl App {
     }
 
     fn sync_bottom(&'static self) {
+        self.sync_adjust();
         if self.ui.bottom.slide.open.get() {
             self.update_bottom();
         }
@@ -1718,7 +1852,7 @@ impl App {
                 visible: (m.shown.is_some() && m.view.is_zoomed() && edit.crop.is_none())
                     .then(|| m.view.visible()),
                 thumb: thumb.as_ref(),
-                quarter: edit.turn,
+                turn: edit.orient(Orientation::default()),
             }
         };
         self.ui.bottom.set(&s);
@@ -1751,6 +1885,7 @@ impl App {
         let on = self.cfg(|c| c.panel_blur);
         for i in [
             &self.ui.crop.bar,
+            &self.ui.adjust.island,
             &self.ui.top.island,
             &self.ui.left.island,
             &self.ui.right.island,
@@ -1780,6 +1915,12 @@ impl App {
 
     pub fn run(&'static self, c: Command, event: f64) {
         use Command::*;
+        if self.is_sliding() && !matches!(c, Prev | Next | First | Last | PhotoText) {
+            self.stop_slides();
+            if c == Slideshow {
+                return;
+            }
+        }
         if self.is_cropping() {
             match c {
                 CropFree | Crop11 | Crop43 | Crop34 | Crop32 | Crop23 | Crop169 | Crop916 | CropSizes
@@ -1831,7 +1972,8 @@ impl App {
                 }
                 return;
             }
-            Undo => return self.untrash(),
+            Undo => return self.undo(),
+            Redo => return self.redo(),
             Install => return self.ask_install(),
             Update => return self.ask_update(),
             FileTypes => return self.ask_types(),
@@ -1889,6 +2031,14 @@ impl App {
             Revert => return self.revert(),
             Play => return self.play(),
             Copy => return self.copy(),
+            CopyImage => return self.copy_image(),
+            Print => return self.print(),
+            OpenWith => return self.ask_application(),
+            Slideshow => return self.start_slides(),
+            FlipAcross | FlipDown => return self.turn_over(c == FlipDown),
+            Adjust => return self.toggle_adjust(),
+            AdjustReset | Auto | ToneColor | ToneMono | ToneSepia | Negative | CurveAll | CurveRed
+            | CurveGreen | CurveBlue => return self.run_adjust(c),
             Reveal => return self.reveal(),
             RotateLeft | RotateRight => return self.rotate(if c == RotateLeft { 3 } else { 1 }, event),
             _ => {}
@@ -1998,13 +2148,15 @@ impl App {
                     let listing = m.listing;
                     m.edits.remove(&file.original);
                     m.all.retain(|f| f.path != file.original);
+                    m.forget_steps(&file.original);
                     m.trashed.push(Undo { file, index, listing });
+                    m.steps.push(adjust::Step::Trash);
                     m.list.remove(id);
                     m.settle_mark();
                 }
                 self.files_changed();
                 if undo {
-                    self.untrash();
+                    self.undo();
                 } else {
                     self.message(tr().trashed, false);
                 }
@@ -2014,16 +2166,9 @@ impl App {
     }
 
     fn untrash(&'static self) {
-        let last = {
-            let mut m = self.m.borrow_mut();
-            if !m.trashing.is_empty() {
-                m.undo_next = true;
-                return;
-            }
-            m.trashed.pop()
-        };
+        let last = { self.m.borrow_mut().trashed.pop() };
         let Some(u) = last else {
-            return self.hud(tr().nothing_to_restore);
+            return self.hud(tr().nothing_to_undo);
         };
         in_background(move || {
             let r = files::restore(&u.file);
@@ -2033,7 +2178,9 @@ impl App {
                 Err(e) => {
                     // Another attempt makes sense, but only after the older files.
                     if still_there {
-                        a.m.borrow_mut().trashed.insert(0, u);
+                        let mut m = a.m.borrow_mut();
+                        m.trashed.insert(0, u);
+                        m.steps.insert(0, adjust::Step::Trash);
                     }
                     a.message(&e, false);
                 }
@@ -2208,10 +2355,21 @@ impl App {
             ShowPictures => Some(m.kind == Kind::Pictures),
             ShowRaw => Some(m.kind == Kind::Raw),
             ShowDrawings => Some(m.kind == Kind::Drawings),
+            Adjust => Some(m.adjusting),
+            ToneColor | ToneMono | ToneSepia | Negative => {
+                let l = m.list.current().map(|c| m.edit(c.id).look).unwrap_or_default();
+                Some(match c {
+                    ToneColor => l.tone == Tone::Color,
+                    ToneMono => l.tone == Tone::Mono,
+                    ToneSepia => l.tone == Tone::Sepia,
+                    _ => l.negative,
+                })
+            }
             _ => None,
         };
         let enabled = match c {
-            Undo => mine && !(m.trashed.is_empty() && m.trashing.is_empty()),
+            Undo => mine && m.can_undo(),
+            Redo => mine && m.can_redo(),
             Open | WheelBrowses | WheelZooms | DeviceAuto | DeviceMouse | DeviceTrackpad | Memory2
             | Memory4 | Memory8 | Blur | PhotoText | SettingsFile => true,
             SortName | SortDate | SortSize | SortType | SortReverse | ShowAll | ShowPictures | ShowRaw
@@ -2221,7 +2379,9 @@ impl App {
             Next | Prev | First | Last => m.visible && mine && !(m.list.is_empty() && m.folders.is_empty()),
             Copy | Reveal => m.visible && mine && m.target().is_some(),
             Trash | Crop | Resize | RotateLeft | RotateRight | Play | Save | Revert | Full | Fit | Fill
-            | Lock | PinTop | PinLeft | PinRight | PinBottom
+            | Lock | PinTop | PinLeft | PinRight | PinBottom | FlipAcross | FlipDown | Adjust
+            | AdjustReset | Auto | ToneColor | ToneMono | ToneSepia | Negative | CopyImage | Print
+            | OpenWith | Slideshow
                 if m.marked().is_some() =>
             {
                 false
@@ -2349,6 +2509,10 @@ impl App {
                     "s" => once(Save),
                     "z" => once(Revert),
                     "p" => once(Play),
+                    "m" => once(if shift { FlipDown } else { FlipAcross }),
+                    "e" => once(if shift { Auto } else { Adjust }),
+                    "w" => once(OpenWith),
+                    "t" => once(Slideshow),
                     "g" => once(Grid),
                     "i" => once(PinRight),
                     "f" => once(Leave),
@@ -2377,6 +2541,12 @@ impl App {
         }
         if self.is_playing() {
             return self.stop_video();
+        }
+        if self.stop_slides() {
+            return;
+        }
+        if self.is_adjusting() {
+            return self.end_adjust();
         }
         let closed = {
             let mut m = self.m.borrow_mut();
@@ -2466,6 +2636,9 @@ impl App {
         self.pointer_at(e.timestamp(), p, true);
         if !self.ui.help.view.isHidden() {
             return self.ui.help.view.setHidden(true);
+        }
+        if self.stop_slides() {
+            return;
         }
         if self.is_cropping() {
             return self.crop_down(p);
@@ -2812,6 +2985,30 @@ define_class!(
             with(|a| a.slider_moved(v));
         }
 
+        #[unsafe(method(svifAdjust:))]
+        fn adjust(&self, sender: &NSSlider) {
+            // The last call of a drag comes with the release of the button. Keys and VoiceOver
+            // make steps of their own.
+            let e = NSApplication::sharedApplication(self.mtm()).currentEvent();
+            let moving = e.is_some_and(|e| {
+                matches!(e.r#type(), NSEventType::LeftMouseDown | NSEventType::LeftMouseDragged)
+            });
+            let (tag, v) = (sender.tag(), sender.doubleValue());
+            with(|a| a.slider_changed(tag, v, !moving));
+        }
+
+        #[unsafe(method(svifAdjustReset:))]
+        fn adjust_reset(&self, sender: &NSButton) {
+            let tag = sender.tag();
+            with(|a| a.slider_reset(tag));
+        }
+
+        #[unsafe(method(svifOpenWith:))]
+        fn open_with(&self, sender: &NSMenuItem) {
+            let tag = sender.tag();
+            with(|a| a.open_with(tag));
+        }
+
         #[unsafe(method(svifGridSize:))]
         fn grid_size(&self, sender: &NSSlider) {
             let v = sender.doubleValue();
@@ -2848,7 +3045,9 @@ define_class!(
 
         #[unsafe(method(validateMenuItem:))]
         fn validate(&self, i: &NSMenuItem) -> bool {
-            if i.action() == Some(sel!(svifLanguage:)) {
+            if i.action() == Some(sel!(svifOpenWith:)) {
+                true
+            } else if i.action() == Some(sel!(svifLanguage:)) {
                 menu::mark_language(i);
                 true
             } else {

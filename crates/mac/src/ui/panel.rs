@@ -11,6 +11,7 @@ use objc2_foundation::*;
 use objc2_quartz_core::*;
 use std::cell::Cell;
 use std::ptr::NonNull;
+use svif_core::orientation::Orientation;
 
 define_class!(
     /// Swallows clicks on the island but lets them through between islands.
@@ -238,16 +239,18 @@ impl Slide {
     }
 }
 
-/// Picture in a layer, turned by quarter turns. `frame` is where the turned picture goes.
-pub fn place_turned(l: &CALayer, frame: NSRect, quarter: u8) {
+/// Picture in a layer, turned and possibly mirrored. `frame` is where the turned picture goes.
+pub fn place_turned(l: &CALayer, frame: NSRect, turn: Orientation) {
     let (w, h) = (frame.size.width, frame.size.height);
-    let (bw, bh) = if quarter % 2 == 1 { (h, w) } else { (w, h) };
+    let (bw, bh) = if turn.swaps_axes() { (h, w) } else { (w, h) };
     l.setBounds(rect(0.0, 0.0, bw, bh));
     l.setPosition(NSPoint::new(frame.origin.x + w / 2.0, frame.origin.y + h / 2.0));
-    let (s, c) = [(0.0, 1.0), (1.0, 0.0), (0.0, -1.0), (-1.0, 0.0)][quarter as usize % 4];
+    let (s, c) = [(0.0, 1.0), (1.0, 0.0), (0.0, -1.0), (-1.0, 0.0)][turn.quarter as usize % 4];
+    // The mirror image is made before turning.
+    let m = if turn.mirror { -1.0 } else { 1.0 };
     l.setAffineTransform(CGAffineTransform {
-        a: c,
-        b: s,
+        a: c * m,
+        b: s * m,
         c: -s,
         d: c,
         tx: 0.0,

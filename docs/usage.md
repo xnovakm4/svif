@@ -68,14 +68,44 @@ listed in orange over the photo.
 | Key | Action |
 |---|---|
 | L, Shift+L | rotate left, right |
+| M, Shift+M | flip horizontally, vertically |
 | C | crop |
 | R | resize |
+| E | light and colors |
+| Shift+E | improve automatically |
+| Cmd+Z, Shift+Cmd+Z | undo, redo |
 | S | save a copy, `photo_edit.jpg` is offered |
 | Z | discard changes |
 
 While cropping, keys 1 to 8 choose the ratio (1 is free) and 9 opens a menu of common sizes, such as
 1920 × 1080 pixels. X turns the rectangle, arrows
 move it (with Shift faster), Enter crops and Esc cancels.
+
+### Light and colors
+
+E opens a panel with exposure, contrast, highlights and shadows, temperature, tint, saturation and vibrance, levels, a curve
+for all channels or for one of them, sharpness (to the left it blurs), noise reduction and straightening. Below the
+colors are black and white, sepia and negative. The photo changes while you drag.
+
+A click on a number puts its slider back. In the curve a click adds a point and a double click removes it. While you
+straighten, lines help to find the horizon, and the photo is cut so that no corner stays empty. Look at sharpness and noise at
+100% (A), they are hardly visible in a reduced photo.
+
+You can browse with the panel open, every photo keeps its own changes until you quit. Undo goes back through all of them,
+including files moved to the Trash, and returns to the photo it belongs to. After you save a copy, its steps are gone.
+
+## Slideshow, printing and other applications
+
+| Key | Action |
+|---|---|
+| T | slideshow in full screen, Esc or a click ends it |
+| Cmd+C | copy the file, for pasting in Finder |
+| Shift+Cmd+C | copy the image itself, with changes |
+| Cmd+P | print with changes, on one page |
+| W | open in another application |
+
+`slideshow_time` in the settings file sets the seconds for one photo. Another application always gets the original
+file, so save a copy first when you want it to see your changes.
 
 Copies can be saved as JPEG, PNG, HEIC and TIFF. The date, camera and place are kept.
 
