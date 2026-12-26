@@ -201,6 +201,8 @@ Svif goes to the network only for its own updates:
 The request says nothing about you, your photos or your version of Svif. As with any web page, GitHub sees the IP address of
 your network. What Svif remembers about its updates is in `~/Library/Application Support/Svif/updates.txt`.
 
-The last folder is in `folder.txt` in the same place, unless you choose another start. Changes that you have not saved, with their steps, are in `~/Library/Application Support/Svif/edits`. These files contain
+The last folder is in `folder.txt` in the same place, unless you choose another start.
+
+Changes that you have not saved, with their steps, are in `~/Library/Application Support/Svif/edits`. These files contain
 the paths of the photos and the texts you wrote into them, and stay on your Mac. Delete the folder while Svif is not running
 to forget all of them.

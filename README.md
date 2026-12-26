@@ -1,6 +1,6 @@
 <p align="center"><img src="assets/icon.svg" width="112" alt="Svif icon"></p>
 <h1 align="center">Svif</h1>
-<p align="center">A fast, keyboard friendly image viewer for macOS, written in Rust.</p>
+<p align="center">A fast image viewer, browser and light photo editor for macOS, written in Rust.</p>
 <p align="center">
   <a href="https://github.com/xnovakm4/svif/actions/workflows/ci.yml"><img src="https://github.com/xnovakm4/svif/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/xnovakm4/svif/releases/latest"><img src="https://img.shields.io/github/v/release/xnovakm4/svif" alt="Latest release"></a>
@@ -13,20 +13,49 @@ Svif opens a photo over the whole screen at once, without the macOS full screen 
 prepares the neighbouring ones, so the next image is there when you press the key. Everything
 else stays out of the way until you move the cursor to an edge.
 
+It is made for going through folders of photos: look, compare, delete, crop, fix the light, remove a spot, add an arrow, and
+save a copy. Editing leaves the original as it was unless you choose to save over it, and your changes can be taken back,
+even after a restart.
+
 ## Features
 
-- **Instant browsing.** Images are decoded ahead and drawn with Metal. The wheel, arrows or Space go on.
-- **Panels at the edges.** Thumbnails, editing, photo information with a histogram, zoom. Pin those you like.
-- **Browser.** Enter switches to a window with a folder tree, folders with previews and
-  thumbnails of any size. Sort, filter and search there.
-- **Editing.** Rotate, flip, straighten, crop (free, by ratio or to a common size in pixels) and resize. Light and colors
-  with an instant preview: exposure, levels, curves, sharpness, noise and more. The result is saved as a copy.
-- **History.** Changes and all their steps are remembered, also after a restart. A click goes back to any of them.
-- **Retouching and drawing.** Healing and clone brushes, red eyes, pen, arrows, shapes, text, and space around the photo.
-- **Sharing.** Slideshow, printing, copying the image and opening in another application.
-- **Videos in photos.** Plays Live Photos with the video next to them and motion photos with the video inside.
-- **Many formats.** JPEG, HEIC, PNG, WebP, AVIF, TIFF, RAW, PSD, SVG, PDF and more, see the [list](docs/usage.md#formats).
-- **English and Czech.** Another language is [one text file](docs/translating.md).
+**Viewing**
+
+- Neighbouring images are decoded ahead and drawn with Metal
+- Wheel, arrows, Space or a swipe to browse, zoom to the cursor, one click for 100%
+- Zoom and position can be kept for the next images, to compare details
+- Panels at the edges of the screen: thumbnails, editing, information, zoom. Any of them can be pinned
+- Details over the photo, and a panel with a histogram, camera, exposure, lens and place
+- Slideshow
+- Videos in photos with sound: Live Photos, Google and Samsung motion photos
+
+**Browsing folders**
+
+- Window with a folder tree, folders with previews and thumbnails with adjustable size
+- Sorting by name, date, size or type, filter by kind, search by name
+- Starts in the last folder, in Pictures or in a folder you choose
+- Dots mark photos with unsaved changes, and one command saves copies of all of them
+- Moving photos to the Trash, with a confirmation first and undo while Svif is running
+
+**Editing**
+
+- Crop freely, by ratio or to a common size in pixels, resize, rotate, flip, straighten
+- Exposure, contrast, highlights, shadows, temperature, tint, saturation, vibrance, levels and curves
+- Sharpness, blur, noise reduction, black and white, sepia, negative and automatic improvement
+- Healing brush, clone brush and red-eye removal
+- Pen, lines, arrows, shapes and text that stay movable until a copy is saved
+- Space around the photo in a chosen color
+- History of the last 500 steps of every photo, click any of them to go back to it. Unsaved changes are remembered after quitting
+- Copies as JPEG, PNG, HEIC or TIFF, with the date, camera and place kept
+
+**Working with the rest of the Mac**
+
+- JPEG, HEIC, PNG, WebP, AVIF, JPEG XL, TIFF, GIF, PSD, RAW of most cameras, SVG, PDF and more, see
+  [all formats](docs/usage.md#formats)
+- Printing, copying the file or the image itself, opening in another application
+- Installs and updates itself, only when you agree
+- No account and no tracking. The network is used [only for updates](docs/usage.md#privacy)
+- English and Czech, another language is [one text file](docs/translating.md)
 
 | Browser | Crop |
 |---|---|
