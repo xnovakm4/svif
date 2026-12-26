@@ -70,6 +70,7 @@ fn settings(parent: &NSMenu, mtm: MainThreadMarker) {
     plain(&s, tr().blur, Blur);
     plain(&s, tr().update_auto, AutoUpdate);
     plain(&s, tr().remember_edits, RememberEdits);
+    plain(&s, tr().keep_thumbs, KeepThumbs);
     rule(&s, mtm);
     let start = sub(&s, mtm, tr().start_in);
     plain(&start, tr().start_last, StartLast);

@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Thumbnails are kept on the disk, in `~/Library/Caches/Svif/thumbnails`. A folder you have seen before shows at once, also
+  after a restart, and smaller sizes are made from larger ones without reading the photo again. A photo is known by its
+  name, size, time and the start of its content, so its thumbnails stay good after it was moved. Thumbnails not used for 90 days are removed, and
+  the oldest ones when they take more than 2 GiB (`thumbnail_cache_gib`). Settings > Keep Thumbnails on the Disk turns it
+  off and removes them.
+
 ## 0.6.3
 
 - Photos of the same size and time keep their own changes after they exchange their names.

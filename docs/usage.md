@@ -53,6 +53,11 @@ it or press P to play the video with its sound. At the end, or after another cli
 Enter switches between the full screen and a window, G switches the window between thumbnails and one
 photo. The slider, + and −, Cmd + wheel or a pinch change the size of thumbnails.
 
+Thumbnails are kept in `~/Library/Caches/Svif/thumbnails`, so a folder you have seen before shows at once, also after a
+restart. They are small copies of your photos, readable only by you, and they stay there also for photos on a disk that
+is not connected. Those not used for 90 days are removed, and the oldest ones when they take more than 2 GiB
+(`thumbnail_cache_gib` in the settings file). Settings → **Keep Thumbnails on the Disk** turns this off and removes them.
+
 Folders come first and show a few pictures from them. The very first one, with an arrow, is the enclosing
 folder. Svif does not look into Desktop, Documents, Downloads and other disks before you open them, because macOS
 would ask about them.

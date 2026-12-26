@@ -32,6 +32,7 @@ even after a restart.
 **Browsing folders**
 
 - Window with a folder tree, folders with previews and thumbnails with adjustable size
+- Thumbnails are kept on the disk, a folder seen before shows at once
 - Sorting by name, date, size or type, filter by kind, search by name
 - Starts in the last folder, in Pictures or in a folder you choose
 - Dots mark photos with unsaved changes, and one command saves copies of all of them

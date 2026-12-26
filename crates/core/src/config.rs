@@ -227,6 +227,11 @@ config! {
     /// Keep changes that were not saved, with all their steps, for the next start. When off,
     /// Svif asks about them before it quits.
     remember_edits: bool = true;
+    /// Keep thumbnails on the disk, so that a folder seen before shows at once. When off, they
+    /// are made again after every start.
+    thumbnail_cache: bool = true;
+    /// The most space the kept thumbnails may take, in GiB. The oldest ones go first.
+    thumbnail_cache_gib: f64 = 2.0;
     /// What a start without a photo opens: last, pictures, folder or nothing.
     start_in: StartIn = StartIn::Last;
     /// The folder for `start_in = folder`.
@@ -279,6 +284,7 @@ config! {
 impl Config {
     fn sanitize(&mut self) {
         self.memory_cap_gib = self.memory_cap_gib.clamp(1.0, 64.0);
+        self.thumbnail_cache_gib = self.thumbnail_cache_gib.clamp(0.05, 64.0);
         self.swipe_distance = self.swipe_distance.max(1.0);
         self.slideshow_time = self.slideshow_time.max(0.5);
         self.zoom_step = self.zoom_step.clamp(1.01, 4.0);

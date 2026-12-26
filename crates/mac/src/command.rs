@@ -113,6 +113,7 @@ commands!(
     Update,
     AutoUpdate,
     RememberEdits,
+    KeepThumbs,
     StartLast,
     StartPictures,
     StartFolder,

@@ -99,6 +99,7 @@ device_trackpad = Vždy jako trackpad
 memory = Paměť {n} GB
 blur = Rozostření pod panely
 update_auto = Hledat aktualizace automaticky
+keep_thumbs = Ukládat náhledy na disk
 settings_file = Ukázat soubor s nastavením
 settings_failed = Nastavení nejde uložit
 language_menu = Jazyk

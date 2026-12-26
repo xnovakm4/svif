@@ -1,6 +1,7 @@
 //! Thumbnails and file information. Everything is decoded on background threads.
 
 use crate::decode::{Format, Source, get, get_dict, get_f64};
+use crate::thumbcache::{self, Cache, Key};
 use objc2::rc::autoreleasepool;
 use objc2_core_foundation::*;
 use objc2_core_graphics::*;
@@ -14,7 +15,7 @@ use svif_core::info::Info;
 use svif_core::list::{FileId, file_name, is_image};
 
 /// The least that is decoded. Smaller ones would not be faster.
-const SIDE: i32 = 256;
+pub const SIDE: i32 = 256;
 /// Thumbnails that are not on screen are kept up to this many bytes.
 const KEEP: usize = 200 << 20;
 /// For the strip even the smallest pictures saved by cameras are enough.
@@ -32,6 +33,8 @@ pub struct Thumb {
     pub side: i32,
     /// Images and folders inside, only for a folder that could be read.
     pub contents: Option<(usize, usize)>,
+    /// Nothing shows through it.
+    pub opaque: bool,
 }
 
 #[derive(Clone)]
@@ -102,7 +105,9 @@ pub fn load_thumb(path: &Path, need: i32, large: &Mutex<()>) -> Option<Thumb> {
         CGBitmapContextCreateImage(Some(&c))?
     };
     let mut histogram = [[0u32; 64]; 3];
+    let mut opaque = true;
     for p in px.as_chunks::<4>().0 {
+        opaque &= p[3] == 255;
         for (c, bins) in histogram.iter_mut().enumerate() {
             bins[(p[c] >> 2) as usize] += 1;
         }
@@ -113,7 +118,50 @@ pub fn load_thumb(path: &Path, need: i32, large: &Mutex<()>) -> Option<Thumb> {
         histogram: Arc::new(histogram),
         side: need,
         contents: None,
+        opaque,
     })
+}
+
+/// A thumbnail that still has to be written to the disk, after it was shown.
+pub struct Keep(Arc<Cache>, Key, Thumb);
+
+impl Keep {
+    pub fn keep(self) {
+        if self.0.write(&self.1, &self.2) {
+            // Not on a thread that makes thumbnails.
+            let cache = self.0;
+            let run = move || cache.clean();
+            let _ = std::thread::Builder::new()
+                .name("thumbnail cache".into())
+                .spawn(run);
+        }
+    }
+}
+
+/// From the disk when it was made before, otherwise from the photo. The sizes are those of
+/// `thumbcache::TIERS`.
+pub fn cached_thumb(
+    cache: Option<&Arc<Cache>>,
+    path: &Path,
+    need: i32,
+    large: &Mutex<()>,
+) -> Option<(Thumb, Option<Keep>)> {
+    let side = thumbcache::tier(need);
+    let known = cache.and_then(|c| Some((c, Key::of(path)?)));
+    if let Some((c, key)) = &known {
+        if let Some(t) = c.read(key, side) {
+            return Some((t, None));
+        }
+        if let Some(t) = c.read_larger(key, side) {
+            let keep = Keep((*c).clone(), *key, t.clone());
+            return Some((t, Some(keep)));
+        }
+    }
+    let t = load_thumb(path, side, large)?;
+    // Written by somebody while it was read, the thumbnail may be of either version.
+    let keep = known.filter(|(_, key)| Key::of(path) == Some(*key));
+    let keep = keep.map(|(c, key)| Keep(c.clone(), key, t.clone()));
+    Some((t, keep))
 }
 
 /// Colours of the whole photo, for the automatic improvement.
@@ -151,19 +199,34 @@ fn look_inside(dir: &Path) -> Option<(Vec<PathBuf>, (usize, usize))> {
 /// Shown until the pictures from a folder are ready.
 pub fn plain_folder() -> Option<CFRetained<CGImage>> {
     thread_local! { static IMAGE: Option<CFRetained<CGImage>> =
-    folder_thumb(Path::new(""), false, false, 512, &Mutex::new(())).map(|t| t.image) }
+    folder_thumb(None, Path::new(""), false, false, 512, &Mutex::new(())).map(|t| t.image) }
     IMAGE.with(|i| i.clone())
 }
 
 /// A folder with up to four pictures from it.
-fn folder_thumb(path: &Path, peek: bool, up: bool, need: i32, large: &Mutex<()>) -> Option<Thumb> {
+fn folder_thumb(
+    cache: Option<&Arc<Cache>>,
+    path: &Path,
+    peek: bool,
+    up: bool,
+    need: i32,
+    large: &Mutex<()>,
+) -> Option<Thumb> {
     let inside = if peek { look_inside(path) } else { None };
     let side = need.max(SIDE) as f64;
     let (w, h) = (side, (side * 0.8).round());
     let pictures: Vec<Thumb> = inside
         .iter()
         .flat_map(|i| &i.0)
-        .filter_map(|p| autoreleasepool(|_| load_thumb(p, need / 2, large)))
+        .filter_map(|p| {
+            autoreleasepool(|_| {
+                let (t, keep) = cached_thumb(cache, p, need / 2, large)?;
+                if let Some(k) = keep {
+                    k.keep();
+                }
+                Some(t)
+            })
+        })
         .take(4)
         .collect();
     let r = |x: f64, y: f64, w: f64, h: f64| CGRect::new(CGPoint::new(x, y), CGSize::new(w, h));
@@ -244,6 +307,7 @@ fn folder_thumb(path: &Path, peek: bool, up: bool, need: i32, large: &Mutex<()>)
         histogram: Arc::new([[0; 64]; 3]),
         side: need,
         contents: inside.map(|i| i.1),
+        opaque: false,
     })
 }
 
@@ -265,6 +329,8 @@ pub struct Thumbs {
     large: Mutex<()>,
     /// The same for pictures on folders, so that a slow one does not hold up the photos.
     large_inside: Mutex<()>,
+    /// None when thumbnails are not kept on the disk.
+    cache: Mutex<Option<Arc<Cache>>>,
 }
 
 impl Thumbs {
@@ -274,6 +340,7 @@ impl Thumbs {
             wake: Condvar::new(),
             large: Mutex::new(()),
             large_inside: Mutex::new(()),
+            cache: Mutex::new(None),
         });
         let ready = Arc::new(ready);
         for _ in 0..4 {
@@ -309,9 +376,14 @@ impl Thumbs {
                     s = self.wake.wait(s).unwrap_or_else(|e| e.into_inner());
                 }
             };
-            let thumb = autoreleasepool(|_| match &job {
-                Job::Image(p) => load_thumb(p, need, &self.large),
-                Job::Folder { path, peek, up } => folder_thumb(path, *peek, *up, need, &self.large_inside),
+            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let cache = cache.as_ref();
+            let (thumb, keep) = autoreleasepool(|_| match &job {
+                Job::Image(p) => cached_thumb(cache, p, need, &self.large).unzip(),
+                Job::Folder { path, peek, up } => {
+                    let t = folder_thumb(cache, path, *peek, *up, need, &self.large_inside);
+                    (t, None)
+                }
             });
             let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
             s.running.remove(&id);
@@ -323,6 +395,28 @@ impl Thumbs {
             drop(s);
             self.wake.notify_all();
             ready(id);
+            // The user does not wait for this.
+            if let Some(k) = keep.flatten() {
+                autoreleasepool(|_| k.keep());
+            }
+        }
+    }
+
+    /// Where thumbnails are kept between starts and how many bytes they may take. None keeps
+    /// them only in the memory.
+    pub fn set_cache(&self, cache: Option<(PathBuf, u64)>) {
+        let cache = cache.map(|(dir, limit)| Cache::new(dir, limit));
+        let mut now = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(old) = std::mem::replace(&mut *now, cache) {
+            old.close();
+        }
+    }
+
+    /// Removes what is old or too much. Slow, never on the main thread.
+    pub fn clean_cache(&self) {
+        let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(c) = cache {
+            c.clean();
         }
     }
 

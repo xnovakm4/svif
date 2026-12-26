@@ -359,6 +359,22 @@ fn read_all(dir: &Path, file: Option<&Path>) -> std::io::Result<(Listing, Around
     Ok((l, Around::read(dir)))
 }
 
+/// Where thumbnails are kept between starts. Next to the settings when those are elsewhere,
+/// so that a test never touches the real ones.
+fn thumbnails_path(settings: &Path) -> PathBuf {
+    match std::env::var_os("SVIF_CONFIG") {
+        Some(_) => settings.with_extension("thumbnails"),
+        None => std::env::home_dir()
+            .unwrap_or_default()
+            .join("Library/Caches/Svif/thumbnails"),
+    }
+}
+
+fn thumbnail_cache(settings: &Path, cfg: &Config) -> Option<(PathBuf, u64)> {
+    let limit = (cfg.thumbnail_cache_gib * (1u64 << 30) as f64) as u64;
+    cfg.thumbnail_cache.then(|| (thumbnails_path(settings), limit))
+}
+
 fn settings_path() -> PathBuf {
     match std::env::var_os("SVIF_CONFIG") {
         Some(p) => p.into(),
@@ -384,6 +400,7 @@ impl App {
                 });
             }
         });
+        thumbs.set_cache(thumbnail_cache(&settings, &cfg));
 
         let canvas = Canvas::new(gpu);
         let (window, stage) = stage::window(mtm);
@@ -2386,6 +2403,17 @@ impl App {
             Memory2 => return self.configure(|c| c.memory_cap_gib = 2.0),
             Memory4 => return self.configure(|c| c.memory_cap_gib = 4.0),
             Memory8 => return self.configure(|c| c.memory_cap_gib = 8.0),
+            KeepThumbs => {
+                let on = !self.cfg(|c| c.thumbnail_cache);
+                self.configure(move |c| c.thumbnail_cache = on);
+                let (cfg, dir) = (self.cfg(|c| c.clone()), thumbnails_path(&self.settings));
+                self.thumbs.set_cache(thumbnail_cache(&self.settings, &cfg));
+                // The setting stays as it was when the file cannot be read.
+                if !cfg.thumbnail_cache {
+                    in_background(move || crate::thumbcache::remove_all(&dir));
+                }
+                return;
+            }
             Blur => {
                 let on = !self.cfg(|c| c.panel_blur);
                 return self.configure(move |c| c.panel_blur = on);
@@ -2846,6 +2874,7 @@ impl App {
             Blur => Some(m.cfg.panel_blur),
             AutoUpdate => Some(m.cfg.update_check),
             RememberEdits => Some(m.cfg.remember_edits),
+            KeepThumbs => Some(m.cfg.thumbnail_cache),
             StartLast => Some(m.cfg.start_in == StartIn::Last),
             StartPictures => Some(m.cfg.start_in == StartIn::Pictures),
             StartFolder => Some(m.cfg.start_in == StartIn::Folder),
@@ -2881,8 +2910,8 @@ impl App {
             Undo => mine && m.can_undo(),
             Redo => mine && m.can_redo(),
             Open | WheelBrowses | WheelZooms | DeviceAuto | DeviceMouse | DeviceTrackpad | Memory2
-            | Memory4 | Memory8 | Blur | AutoUpdate | RememberEdits | StartLast | StartPictures
-            | StartFolder | StartNothing | PhotoText | SettingsFile => true,
+            | Memory4 | Memory8 | Blur | AutoUpdate | RememberEdits | KeepThumbs | StartLast
+            | StartPictures | StartFolder | StartNothing | PhotoText | SettingsFile => true,
             SortName | SortDate | SortSize | SortType | SortReverse | ShowAll | ShowPictures | ShowRaw
             | ShowDrawings => true,
             Window | Grid | Install | Update | FileTypes | Help | Find => m.visible && mine,
@@ -3563,6 +3592,15 @@ define_class!(
             // The photo comes first.
             after(1.5, |a| a.watch_updates());
             after(5.0, |a| a.clean_memory());
+            after(8.0, |a| {
+                let t = a.thumbs.clone();
+                // Turned off in the file, or something was written while it was turned off.
+                let off = (!a.cfg(|c| c.thumbnail_cache)).then(|| thumbnails_path(&a.settings));
+                in_background(move || match off {
+                    Some(dir) => crate::thumbcache::remove_all(&dir),
+                    None => t.clean_cache(),
+                });
+            });
         }
 
         #[unsafe(method(applicationDidResignActive:))]

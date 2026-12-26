@@ -101,6 +101,7 @@ device_trackpad = Always a Trackpad
 memory = Memory {n} GB
 blur = Blur behind the Panels
 update_auto = Look for Updates Automatically
+keep_thumbs = Keep Thumbnails on the Disk
 settings_file = Show the Settings File
 settings_failed = The settings cannot be saved
 language_menu = Language

@@ -14,6 +14,7 @@ mod save;
 #[cfg(feature = "selftest")]
 mod selftest;
 
+mod thumbcache;
 mod thumbs;
 mod ui;
 mod vector;
