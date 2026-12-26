@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.1
 
 - The dot of a changed photo shows in the thumbnails right after a change of light and colors.
 
