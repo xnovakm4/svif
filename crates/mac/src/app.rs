@@ -1813,7 +1813,7 @@ impl App {
 
     fn sync_panels(&'static self) {
         if !self.ui.top.slide.open.get() {
-            self.ui.top.fit(false);
+            self.ui.top.fit(None);
         }
         // The thumbnails take or give back their place above the image.
         if self.m.borrow().windowed && self.m.borrow().visible {
@@ -2016,9 +2016,8 @@ impl App {
         let hot = self.m.borrow().panels.hot() == Some(Edge::Top);
         let at = self.m.borrow().cursor;
         let slide = &self.ui.top.slide;
-        self.ui
-            .top
-            .fit(hot || slide.open.get() && slide.frame().contains(at));
+        let over = hot || slide.open.get() && slide.frame().contains(at);
+        self.ui.top.fit(over.then_some(at.x));
         self.place_adjust();
         self.place_over_photo();
     }

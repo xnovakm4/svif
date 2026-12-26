@@ -18,6 +18,8 @@
 - The browser stays where you scrolled it while another program writes to the folder.
 - Clicking a folder of a sleeping network disk does not block the window. Several folders opened at once show the first one.
 - A slow pinch changes the size of thumbnails. A click on a photo is not taken over by folders found a moment later.
+- The panel with thumbnails gets as narrow as the photos need also while the mouse is over it, and stays under the
+  mouse.
 - Smaller fixes: an older reading of a folder cannot replace a newer one, a photo saved in the background does not reset
   the zoom of another one, a copy named like a photo in the Trash does not get its history, undoing the Trash after
   opening other photos, a click in the curve that adds no point.

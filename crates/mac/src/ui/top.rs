@@ -23,6 +23,8 @@ const THUMB: f64 = 64.0;
 const LIFT: f64 = 6.0;
 /// Width of the panel with only a few photos.
 const LEAST: f64 = 1080.0;
+/// What stays of the panel beside the cursor when it gets narrower.
+const HOLD: f64 = 60.0;
 
 pub struct Item {
     pub id: FileId,
@@ -362,19 +364,21 @@ impl Top {
 
     pub fn layout(&self, screen: NSSize, safe_top: f64) {
         self.room.set((screen, safe_top));
-        self.fit(false);
+        self.fit(None);
         self.strip
             .set_current(self.strip.ivars().current.get(), true, false);
     }
 
-    /// As wide as the thumbnails need, when there is place for them. With `only_wider` nothing
-    /// moves away from under the cursor.
-    pub fn fit(&self, only_wider: bool) {
+    /// As wide as the thumbnails need, when there is place for them. `hold` is where the cursor
+    /// is when it is over the panel: the panel gets narrower only as far as it stays under it.
+    pub fn fit(&self, hold: Option<f64>) {
         let (screen, safe_top) = self.room.get();
         let most = screen.width - 2.0 * GAP;
         let need = self.strip.ivars().strip.borrow().content() + 32.0;
         let now = self.island.content.frame().size.width;
-        let least = if only_wider { LEAST.max(now) } else { LEAST };
+        // The panel is in the middle.
+        let under = hold.map_or(0.0, |x| 2.0 * ((x - screen.width / 2.0).abs() + HOLD));
+        let least = LEAST.max(under.min(now));
         let w = need.max(least).min(most).round();
         if w == now && self.strip.frame().size.width == w - 32.0 {
             let x = ((screen.width - w) / 2.0).round();
