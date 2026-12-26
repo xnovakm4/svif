@@ -586,8 +586,17 @@ impl App {
         if replaced {
             self.files_changed();
         }
-        if !busy {
+        // The user may be at another photo by now, and that one stays as it is.
+        let here = self
+            .m
+            .borrow()
+            .list
+            .current()
+            .is_some_and(|c| c.file.path == from);
+        if !busy && here {
             self.replace_shown();
+        } else if !busy {
+            self.refresh_strip();
         }
         self.message(&fill(tr().saved_as, &[("name", &file_name(&to))]), false);
         // Whoever went on changing the photo stays at it.

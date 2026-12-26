@@ -203,7 +203,7 @@ impl App {
         if !same {
             let from = self.m.borrow().folder.clone();
             self.focus_photos();
-            self.open_here(vec![dir.clone()]);
+            self.open_here(vec![dir.clone()], true);
             let mut m = self.m.borrow_mut();
             m.came_from = from.filter(|f| f.parent() == Some(&dir));
         }
@@ -513,7 +513,7 @@ impl App {
             let m = self.m.borrow();
             (m.tile(), m.marked().is_none())
         };
-        self.ui.browser.grid.set_current(i);
+        self.ui.browser.grid.set_current(i, !self.calm.get());
         self.grid_moved();
         // Not for every photo while an arrow is held.
         after(DETAILS, move |a| {
@@ -537,6 +537,8 @@ impl App {
             return self.grid_position();
         }
         let was = self.m.borrow_mut().mark.take();
+        // Chosen by the user, folders found later do not take the mark.
+        self.m.borrow_mut().mark_pending = false;
         let moved = self.m.borrow_mut().list.select(i - folders);
         if moved || was.is_some() {
             self.moved(0.0);
@@ -592,12 +594,22 @@ impl App {
     }
 
     pub fn scale_grid(&'static self, factor: f64) {
-        self.set_grid_size(self.cfg(|c| c.grid_size) * factor);
+        // Small steps of a slow pinch add up.
+        let exact = {
+            let m = self.m.borrow();
+            Some(m.grid_exact).filter(|e| e.round() == m.cfg.grid_size)
+        };
+        self.set_grid_size(exact.unwrap_or(self.cfg(|c| c.grid_size)) * factor);
     }
 
     pub fn set_grid_size(&'static self, side: f64) {
-        let side = side.clamp(SMALLEST, LARGEST).round();
-        self.m.borrow_mut().cfg.grid_size = side;
+        let exact = side.clamp(SMALLEST, LARGEST);
+        let side = exact.round();
+        {
+            let mut m = self.m.borrow_mut();
+            m.grid_exact = exact;
+            m.cfg.grid_size = side;
+        }
         self.ui.browser.set_side(side);
         self.grid_moved();
         // Written once the slider rests.

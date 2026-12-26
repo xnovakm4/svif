@@ -209,11 +209,12 @@ impl GridView {
         self.layout_tiles();
     }
 
-    pub fn set_current(&self, i: usize) {
+    /// `reveal` scrolls to it.
+    pub fn set_current(&self, i: usize, reveal: bool) {
         let v = self.ivars();
         v.current.set(i);
         let g = v.grid.get();
-        if i < g.count {
+        if reveal && i < g.count {
             let (top, height) = self.window_part();
             let to = g.reveal(i, top, height);
             if to != top {

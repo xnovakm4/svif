@@ -385,6 +385,10 @@ pub fn save_as(p: &Press, w: &Work, to: &Path, replace: Option<Stamp>) -> Result
             let _ = std::fs::remove_file(&part);
             return Err(tr().target_changed.into());
         }
+        // Whoever could not read the old file cannot read the new one.
+        if let Ok(m) = std::fs::metadata(to) {
+            let _ = std::fs::set_permissions(&part, m.permissions());
+        }
         return finish(&part, std::fs::rename(&part, to)).map(|()| to.to_path_buf());
     }
     let name = file_name(to).replacen("_edit.", ".", 1);
@@ -440,10 +444,11 @@ fn write(p: &Press, w: &Work, to: &Path) -> Result<PathBuf, String> {
         .map(|e| e.to_string_lossy().into_owned())
         .unwrap_or_default();
     let kind = format(&ext).ok_or(tr().save_format)?;
-    let name = to.file_name().ok_or(tr().wrong_name)?.to_string_lossy();
+    to.file_name().ok_or(tr().wrong_name)?;
     static COUNT: AtomicU64 = AtomicU64::new(0);
     let n = COUNT.fetch_add(1, Ordering::Relaxed);
-    let part = to.with_file_name(format!(".{name}.svif-{}-{n}", std::process::id()));
+    // Short, a long name of the copy has to fit too.
+    let part = to.with_file_name(format!(".svif-{}-{n}", std::process::id()));
     let r = alone(p, w, |s| {
         let shown = s.orientation.apply(s.size);
         let deep = matches!(kind, "public.png" | "public.tiff");

@@ -189,6 +189,12 @@ struct Model {
     relist_first: f64,
     /// Something changed while the first listing was running.
     relist_pending: bool,
+    /// Counts readings of the folder, an older one may end later.
+    relists: u64,
+    /// The latest reading that was used.
+    relisted: u64,
+    /// The size of thumbnails before rounding.
+    grid_exact: f64,
 
     display: Option<Display>,
     visible: bool,
@@ -205,6 +211,7 @@ struct Model {
     known: HashSet<PathBuf>,
     /// Changes of files that another program wrote meanwhile.
     outdated: HashMap<PathBuf, Past>,
+    closer: history::Closer,
     /// Photos whose changes are not on the disk yet, and when they will be written.
     unwritten: HashSet<PathBuf>,
     write_at: Option<f64>,
@@ -294,6 +301,8 @@ pub struct App {
     loader: Arc<Loader>,
     thumbs: Arc<Thumbs>,
     dirty: Cell<bool>,
+    /// The browser stays where the user scrolled it.
+    calm: Cell<bool>,
     idle_frames: Cell<u32>,
     event: Cell<f64>,
     watcher: RefCell<Option<notify::RecommendedWatcher>>,
@@ -480,6 +489,9 @@ impl App {
             relist_at: None,
             relist_first: 0.0,
             relist_pending: false,
+            relists: 0,
+            relisted: 0,
+            grid_exact: cfg.grid_size,
             display: None,
             visible: false,
             show_by: None,
@@ -491,6 +503,7 @@ impl App {
             history: HashMap::new(),
             known: HashSet::new(),
             outdated: HashMap::new(),
+            closer: history::Closer::default(),
             unwritten: HashSet::new(),
             write_at: None,
             in_flight: HashMap::new(),
@@ -534,6 +547,7 @@ impl App {
             loader,
             thumbs,
             dirty: Cell::new(false),
+            calm: Cell::new(false),
             idle_frames: Cell::new(0),
             event: Cell::new(0.0),
             watcher: RefCell::new(None),
@@ -562,7 +576,7 @@ impl App {
         // Nothing of it may be hidden by a filter chosen earlier.
         self.m.borrow_mut().kind = Kind::All;
         let photo = paths.first().is_some_and(|p| !p.is_dir());
-        self.open_here(paths);
+        self.open_here(paths, false);
         if photo && self.m.borrow().grid {
             if self.m.borrow().visible {
                 self.toggle_window();
@@ -574,14 +588,20 @@ impl App {
         }
     }
 
-    fn open_here(&'static self, paths: Vec<PathBuf>) {
+    /// `folder` when it is known to be one, the disk is then asked only in the background.
+    fn open_here(&'static self, paths: Vec<PathBuf>, folder: bool) {
         let Some(first) = paths.first() else { return };
+        // Several folders have no photos to show together.
+        if paths.len() > 1 && !folder && paths.iter().all(|p| p.is_dir()) {
+            return self.open_here(vec![first.clone()], false);
+        }
         // A text being typed still belongs to the photo on screen.
         self.end_studio();
         self.attach_display();
         let generation = {
             let mut m = self.m.borrow_mut();
             m.listing += 1;
+            m.closer.leave();
             m.listed = false;
             m.relist_at = None;
             m.relist_pending = false;
@@ -615,8 +635,14 @@ impl App {
         }
         self.loader.resume();
         {
-            let first = files::normalize(first);
-            let (dir, file) = if first.is_dir() {
+            let first = if folder {
+                first.clone()
+            } else {
+                files::normalize(first)
+            };
+            let (dir, file) = if folder {
+                (first, None)
+            } else if first.is_dir() {
                 let parent = first.parent().filter(|_| paths.len() > 1);
                 let dir = match parent {
                     // Only photos count when more is opened together.
@@ -646,7 +672,7 @@ impl App {
             if paths.len() > 1 {
                 self.read_chosen(generation, paths);
             } else {
-                self.read_listing(generation, dir, file);
+                self.read_listing(generation, dir, file, folder);
             }
         }
         self.sync_arrangement();
@@ -696,9 +722,29 @@ impl App {
         });
     }
 
-    fn read_listing(&self, generation: u64, dir: PathBuf, file: Option<PathBuf>) {
+    /// `resolve` when the folder may be a link to another one.
+    fn read_listing(&self, generation: u64, dir: PathBuf, file: Option<PathBuf>, resolve: bool) {
         let memory = self.memory();
         in_background(move || {
+            let real = std::fs::canonicalize(&dir).ok().filter(|r| resolve && *r != dir);
+            let dir = match real {
+                Some(real) => {
+                    let to = real.clone();
+                    on_main(move |a| {
+                        let mut m = a.m.borrow_mut();
+                        if m.listing == generation {
+                            m.around = Around::new(&to, file_name);
+                            // Chosen in place of the last folder, under its other name.
+                            if m.substitute.is_some() && m.substitute == m.folder {
+                                m.substitute = Some(to.clone());
+                            }
+                            m.folder = Some(to);
+                        }
+                    });
+                    real
+                }
+                None => dir,
+            };
             // Watching starts first, otherwise a change during the listing would be missed.
             let w = watch_folder(&dir);
             let l = read_folder(&dir, &FinderOrder, file.as_deref());
@@ -824,12 +870,24 @@ impl App {
         // Missing when the folder was not accessible at first.
         let unwatched = self.watcher.borrow().is_none();
         let memory = self.memory();
+        let turn = {
+            let mut m = self.m.borrow_mut();
+            m.relists += 1;
+            m.relists
+        };
         in_background(move || {
             let w = if unwatched { watch_folder(&dir) } else { None };
             let l = read_all(&dir, None);
             let remembered = remember(memory, l.as_ref().ok().map(|l| &l.0.files[..]));
             on_main(move |a| {
-                if a.m.borrow().listing == generation {
+                // A later reading knows more, whichever ends first.
+                let latest = {
+                    let mut m = a.m.borrow_mut();
+                    let latest = m.relisted < turn;
+                    m.relisted = m.relisted.max(turn);
+                    latest
+                };
+                if a.m.borrow().listing == generation && latest {
                     if l.is_ok() && w.is_some() {
                         *a.watcher.borrow_mut() = w;
                     }
@@ -850,6 +908,8 @@ impl App {
             let mut m = self.m.borrow_mut();
             m.keep_unusual(&mut l.files);
             if m.all == l.files && m.around == around {
+                // An original on another disk may have been removed since the last look.
+                m.closer.look_for_arrivals();
                 drop(m);
                 return self.check_files();
             }
@@ -858,7 +918,11 @@ impl App {
             m.arrange();
             m.adopt_remembered(remembered);
         }
+        // The browser does not scroll back to the marked photo because of a change elsewhere.
+        let same = self.edit_here().map(|e| e.0) == before.as_ref().map(|b| b.0);
+        self.calm.set(same);
         self.files_changed();
+        self.calm.set(false);
         self.place_if_changed(before);
     }
 
@@ -893,6 +957,8 @@ impl App {
         self.refresh_strip();
         self.show_current(0.0);
         self.request_thumbs();
+        self.m.borrow_mut().closer.look_for_arrivals();
+        self.look_closer();
     }
 
     // ---- Window -------------------------------------------------------------------------
@@ -2499,6 +2565,7 @@ impl App {
             return;
         }
         let seen = memory::stamp(&file);
+        let listing = self.m.borrow().listing;
         in_background(move || {
             // Not another photo that has come under the same name since then.
             let now = memory::stamp_of(&file.path);
@@ -2514,11 +2581,12 @@ impl App {
                 });
                 Err(tr().file_changed.into())
             };
-            on_main(move |a| a.trash_done(id, r));
+            on_main(move |a| a.trash_done(id, listing, r));
         });
     }
 
-    fn trash_done(&'static self, id: FileId, r: Result<Trashed, String>) {
+    /// `listing` is the one the photo was thrown away from, the user may be elsewhere now.
+    fn trash_done(&'static self, id: FileId, listing: u64, r: Result<Trashed, String>) {
         let undo = {
             let mut m = self.m.borrow_mut();
             m.trashing.remove(&id);
@@ -2528,11 +2596,14 @@ impl App {
             Ok(file) => {
                 {
                     let mut m = self.m.borrow_mut();
-                    let index = m.all.iter().position(|f| f.path == file.original).unwrap_or(0);
-                    let listing = m.listing;
+                    let here = m.listing == listing;
+                    let all = m.all.iter().filter(|_| here);
+                    let index = all.into_iter().position(|f| f.path == file.original).unwrap_or(0);
                     // The changes come back with the file.
                     let past = m.take_history(&file.original);
-                    m.all.retain(|f| f.path != file.original);
+                    if here {
+                        m.all.retain(|f| f.path != file.original);
+                    }
                     m.trashed.push(Undo {
                         file,
                         index,
@@ -2540,8 +2611,10 @@ impl App {
                         past,
                     });
                     m.steps.push(history::Step::Trash);
-                    m.list.remove(id);
-                    m.settle_mark();
+                    if here {
+                        m.list.remove(id);
+                        m.settle_mark();
+                    }
                 }
                 self.files_changed();
                 if undo {
@@ -2606,12 +2679,39 @@ impl App {
     fn show_file(&'static self, path: PathBuf) {
         let (generation, memory) = (self.m.borrow().listing, self.memory());
         let dir = path.parent().unwrap_or(Path::new("/")).to_path_buf();
+        let turn = {
+            let mut m = self.m.borrow_mut();
+            m.relists += 1;
+            m.relists
+        };
         in_background(move || {
             let l = read_all(&dir, Some(&path));
             let remembered = remember(memory, l.as_ref().ok().map(|l| &l.0.files[..]));
             on_main(move |a| {
                 if a.m.borrow().listing != generation {
                     return;
+                }
+                // A later reading has the file too, and knows more.
+                let late = {
+                    let mut m = a.m.borrow_mut();
+                    let late = m.relisted > turn;
+                    m.relisted = m.relisted.max(turn);
+                    late
+                };
+                if late {
+                    let found = {
+                        let mut m = a.m.borrow_mut();
+                        let found = m.all.iter().any(|f| f.path == path);
+                        if found {
+                            m.go_to(&path);
+                        }
+                        found
+                    };
+                    return if found {
+                        a.files_changed()
+                    } else {
+                        a.show_file(path)
+                    };
                 }
                 if let Ok((l, around)) = l {
                     {

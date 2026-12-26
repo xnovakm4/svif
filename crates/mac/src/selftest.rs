@@ -1611,6 +1611,13 @@ fn pictures(s: &mut Vec<Step>) {
     s.push(tiles("browser"));
 }
 
+/// The photo is the same for the eye, the file is not.
+fn add_byte(f: &std::path::Path) {
+    use std::io::Write;
+    let mut f = std::fs::File::options().append(true).open(f).unwrap();
+    f.write_all(b" ").unwrap();
+}
+
 /// Changes with their steps survive a restart. The folder is written to, it needs three photos.
 fn memory(s: &mut Vec<Step>, file: PathBuf) {
     use crate::command::Command::*;
@@ -1708,6 +1715,17 @@ fn memory(s: &mut Vec<Step>, file: PathBuf) {
         0.0
     }));
     s.push(restart(renamed.clone()));
+    s.push(until(
+        "only the time of the photo is new, it keeps its steps",
+        10.0,
+        |a| a.history_for_test().1 == 3 && a.edit_for_test().turn == 1 && a.message_for_test().is_none(),
+    ));
+    let f = renamed.clone();
+    s.push(Box::new(move |_| {
+        add_byte(&f);
+        1.6
+    }));
+    s.push(restart(renamed.clone()));
     s.push(settle(4.0));
     s.push(Box::new(|a| {
         let told = a.message_for_test();
@@ -1742,9 +1760,8 @@ fn memory(s: &mut Vec<Step>, file: PathBuf) {
     }));
     let f = renamed.clone();
     s.push(Box::new(move |_| {
-        // The same bytes. A change of the time alone is not reported by the system.
-        let bytes = std::fs::read(&f).unwrap();
-        std::fs::write(&f, bytes).unwrap();
+        // A change of the time alone is not reported by the system.
+        add_byte(&f);
         0.1
     }));
     s.push(until("a file changed while Svif runs is noticed", 10.0, |a| {
@@ -1844,10 +1861,10 @@ fn memory(s: &mut Vec<Step>, file: PathBuf) {
     s.push(settle(4.0));
     // Nobody watches them, so the change is found out only when a copy is to be made.
     let late = again.with_file_name("late.png");
+    let last = again.clone();
     let to = late.clone();
     s.push(Box::new(move |a| {
-        let bytes = std::fs::read(&again).unwrap();
-        std::fs::write(&again, bytes).unwrap();
+        add_byte(&again);
         check(!a.edit_for_test().is_empty(), "the change is not known yet");
         a.save_for_test("late.png");
         0.1
@@ -1872,6 +1889,48 @@ fn memory(s: &mut Vec<Step>, file: PathBuf) {
         }
         WAITED.set(0.0);
         check(done && a.probe().len >= 2, "and save them");
+        a.run(FlipDown, 0.0);
+        check(!a.edit_for_test().is_empty(), "changed for the last time");
+        // Written, read and written again.
+        4.0
+    }));
+    // The same bytes, written again while Svif runs.
+    let f = last.clone();
+    s.push(restart(last.clone()));
+    s.push(settle(4.0));
+    s.push(Box::new(move |a| {
+        check(!a.edit_for_test().is_empty(), "the changes are there");
+        let bytes = std::fs::read(&f).unwrap();
+        std::fs::write(&f, bytes).unwrap();
+        2.5
+    }));
+    s.push(until(
+        "a file with the same content keeps its changes",
+        10.0,
+        |a| !a.edit_for_test().is_empty() && a.message_for_test().is_none(),
+    ));
+    // Moved as to another disk: a new file, and the old one is gone.
+    let moved = last.with_file_name("elsewhere").join("moved.jpg");
+    let to = moved.clone();
+    s.push(Box::new(move |_| {
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        let time = std::fs::metadata(&last).unwrap().modified().unwrap();
+        std::fs::copy(&last, &to).unwrap();
+        let f = std::fs::File::options().write(true).open(&to).unwrap();
+        f.set_modified(time).unwrap();
+        std::fs::remove_file(&last).unwrap();
+        0.1
+    }));
+    s.push(restart(moved.clone()));
+    s.push(until("a photo from another disk is recognized", 10.0, |a| {
+        a.probe().name == "moved.jpg" && !a.edit_for_test().is_empty()
+    }));
+    s.push(Box::new(|_| 2.0));
+    s.push(restart(moved));
+    s.push(settle(4.0));
+    s.push(Box::new(|a| {
+        check(!a.edit_for_test().is_empty(), "and it is remembered there");
+        shoot(a, "moved");
         0.3
     }));
 }

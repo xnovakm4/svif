@@ -3,7 +3,8 @@
 use super::*;
 use crate::memory::{self, Fit, Remembered};
 use crate::save::{Press, Work};
-use svif_core::history::{Past, Pushed, Stamp};
+use std::collections::VecDeque;
+use svif_core::history::{ContentHash, Past, Pushed, Stamp};
 use svif_core::lang::tr;
 use svif_core::retouch::Stroke;
 
@@ -23,6 +24,54 @@ pub enum Step {
     Edit(PathBuf),
 }
 
+/// Reading whole files to know them by their content. One after another, nobody waits for it.
+#[derive(Default)]
+pub struct Closer {
+    /// Photos whose changes may belong to another version, or to another photo.
+    unsure: VecDeque<PathBuf>,
+    /// Changed photos that have no hash yet.
+    unread: HashSet<PathBuf>,
+    /// Files of this folder may have come from elsewhere.
+    arrivals: bool,
+    busy: bool,
+    /// Found for a photo that was just being cropped or painted.
+    waiting: Vec<Remembered>,
+    /// These versions were read already, to compare them or not, and it did not help.
+    tried: HashMap<(PathBuf, bool), Stamp>,
+    /// The user went to another folder.
+    left: Arc<AtomicBool>,
+}
+
+enum Closely {
+    /// With the older stamp when it is to be compared.
+    Photo(PathBuf, Stamp, Option<Stamp>),
+    Folder(Vec<FoundFile>, Arc<AtomicBool>),
+}
+
+/// What was found out about a photo with this stamp.
+struct Read {
+    path: PathBuf,
+    stamp: Stamp,
+    hash: Option<ContentHash>,
+    disk: Option<u128>,
+    /// The stamp of an older file that is nowhere now.
+    replaced: Option<Stamp>,
+    compare: bool,
+}
+
+impl Closer {
+    pub fn leave(&mut self) {
+        self.left.store(true, Ordering::Relaxed);
+        self.left = Arc::default();
+        self.arrivals = false;
+        self.waiting.clear();
+    }
+
+    pub fn look_for_arrivals(&mut self) {
+        self.arrivals = true;
+    }
+}
+
 impl Model {
     /// All changes of photos go through here, so that they can be taken back.
     pub(super) fn set_edit(&mut self, path: PathBuf, after: Edit, gesture: u64) {
@@ -39,8 +88,9 @@ impl Model {
             .or_insert_with(|| Past::new(stamp));
         // What the user sees now is what the change was made for.
         if file.is_some() && (stamp.inode != 0 || !past.stamp.same_content(&stamp)) {
-            past.stamp = stamp;
+            past.set_stamp(stamp);
         }
+        let unread = past.hash.is_none();
         let pushed = past.push(after, gesture);
         match pushed {
             Pushed::Nothing => {
@@ -67,6 +117,9 @@ impl Model {
             past.follow(p);
         }
         self.undone.clear();
+        if unread {
+            self.closer.unread.insert(path.clone());
+        }
         self.adopt_present(path);
     }
 
@@ -254,9 +307,7 @@ impl Model {
     /// Another program wrote these files. The changes wait until the user decides. True when
     /// there were some.
     fn set_outdated_aside(&mut self) -> bool {
-        // Not what is just being cropped, painted or changed by a slider.
-        let busy = !self.is_free() || self.dragging;
-        let busy = self.list.current().filter(|_| busy).map(|c| c.path());
+        let busy = self.held();
         // Photos of the same size and time may have exchanged their names.
         // A disk may give out its numbers again, so the number alone does not tell.
         let known = self.all.iter().map(|f| (&f.path, memory::stamp(f)));
@@ -302,7 +353,12 @@ impl Model {
         let mut found = vec![];
         for Remembered { path, mut past, fit } in all {
             match fit {
-                Fit::Moved(old) => {
+                Fit::Moved(_) | Fit::Arrived(Some(_), ..) => {
+                    let (old, arrived) = match fit {
+                        Fit::Moved(old) => (old, None),
+                        Fit::Arrived(Some(old), s, disk) => (old, Some((s, disk))),
+                        _ => continue,
+                    };
                     let waits = self.outdated.contains_key(&old);
                     // Forgotten since the record was read.
                     if self.known.contains(&old) && !self.history.contains_key(&old) && !waits {
@@ -319,11 +375,21 @@ impl Model {
                     } else if aside {
                         past = self.outdated.remove(&old).unwrap_or(past);
                     }
+                    if let Some((s, disk)) = arrived {
+                        past.stamp = s;
+                        past.disk = disk;
+                    }
                     self.must_write(old);
                     self.must_write(path.clone());
                 }
                 Fit::Displaced if self.known.contains(&path) && !self.history.contains_key(&path) => continue,
                 Fit::Displaced => self.must_write(path.clone()),
+                Fit::Arrived(None, s, disk) => {
+                    past.disk = disk;
+                    past.waited = Some(past.stamp);
+                    past.stamp = s;
+                    self.must_write(path.clone());
+                }
                 _ if self.known.contains(&path) || self.history.contains_key(&path) => continue,
                 Fit::Changed => {
                     self.outdated.insert(path, past);
@@ -341,6 +407,7 @@ impl Model {
             if let Some(newer) = self.history.get_mut(&path)
                 && newer.stamp.may_be(&past.stamp)
             {
+                newer.waited = newer.waited.or(past.waited);
                 newer.follow(past);
                 continue;
             }
@@ -356,6 +423,136 @@ impl Model {
             self.history.insert(path, past);
         }
         self.set_outdated_aside();
+    }
+
+    /// Whether the content has to tell if the changes belong to this file.
+    fn is_unsure(&self, f: &FoundFile) -> bool {
+        let now = memory::stamp(f);
+        let unsure = match (self.history.get(&f.path), self.outdated.get(&f.path)) {
+            (Some(p), _) => p.hash.is_some() && p.stamp.same_content(&now) && !p.stamp.may_be(&now),
+            // Changes made for just this version are here because they do not fit it.
+            (None, Some(p)) => p.hash.is_some() && p.stamp.size == now.size && !p.stamp.may_be(&now),
+            (None, None) => false,
+        };
+        unsure && self.closer.tried.get(&(f.path.clone(), true)) != Some(&now)
+    }
+
+    /// The photo that is just being cropped, painted or changed by a slider.
+    fn held(&self) -> Option<&Path> {
+        let busy = !self.is_free() || self.dragging;
+        self.list.current().filter(|_| busy).map(|c| c.path())
+    }
+
+    fn find_unsure(&mut self) {
+        let here = self.here().map(Path::to_path_buf);
+        let held = self.held();
+        let unsure = self.all.iter().filter(|f| self.is_unsure(f));
+        let unsure = unsure.filter(|f| held != Some(&f.path));
+        let mut unsure: VecDeque<PathBuf> = unsure.map(|f| f.path.clone()).collect();
+        // The one on screen first.
+        if let Some(i) = unsure.iter().position(|p| Some(p) == here.as_ref()) {
+            unsure.swap(0, i);
+        }
+        self.closer.unsure = unsure;
+    }
+
+    /// `remember` is whether the changes are kept on the disk.
+    fn next_closely(&mut self, remember: bool) -> Option<Closely> {
+        while let Some(path) = self.closer.unsure.pop_front() {
+            let file = self.all.iter().find(|f| f.path == path);
+            if let Some(f) = file.filter(|f| self.is_unsure(f)) {
+                let past = self.history.get(&path).or_else(|| self.outdated.get(&path));
+                let now = memory::stamp(f);
+                return past.map(|p| Closely::Photo(path, now, Some(p.stamp)));
+            }
+        }
+        if !remember {
+            return None;
+        }
+        // Records of older versions have no hash. They get it when the photo is seen again.
+        let here = self.here().map(Path::to_path_buf);
+        let unread = here.into_iter().chain(std::mem::take(&mut self.closer.unread));
+        let mut unread: Vec<PathBuf> = unread.collect();
+        let mut next = None;
+        while let Some(path) = unread.pop() {
+            let past = self
+                .history
+                .get(&path)
+                .filter(|p| p.hash.is_none() && !p.is_blank());
+            let Some(stamp) = past.map(|p| p.stamp) else {
+                continue;
+            };
+            // Another version may already be there.
+            let listed = self.all.iter().find(|f| f.path == path).map(memory::stamp);
+            let sure = listed.is_none_or(|l| l == stamp) && stamp.modified != 0;
+            if sure && self.closer.tried.get(&(path.clone(), false)) != Some(&stamp) {
+                next = Some(Closely::Photo(path, stamp, None));
+                break;
+            }
+        }
+        self.closer.unread.extend(unread);
+        if next.is_none() && self.listed && std::mem::take(&mut self.closer.arrivals) {
+            next = Some(Closely::Folder(self.all.clone(), self.closer.left.clone()));
+        }
+        next
+    }
+
+    /// The file with this stamp was read. True when the photo has other changes now.
+    fn read_closely(&mut self, r: &Read) -> bool {
+        let (path, stamp, compare) = (r.path.as_path(), r.stamp, r.compare);
+        let tried = |m: &mut Model| {
+            m.closer.tried.insert((path.to_path_buf(), compare), stamp);
+        };
+        let Some(hash) = r.hash else {
+            tried(self);
+            return false;
+        };
+        if !compare {
+            if let Some(p) = self.history.get_mut(path).filter(|p| p.stamp == stamp) {
+                p.hash = Some(hash);
+                p.disk = r.disk;
+                self.must_write(path.to_path_buf());
+            }
+            return false;
+        }
+        let listed = self.all.iter().find(|f| f.path == path);
+        if !listed.is_some_and(|f| memory::stamp(f) == stamp && self.is_unsure(f)) {
+            return false;
+        }
+        // Not under the hands of the user. It is compared again after that.
+        if self.held() == Some(path) {
+            return false;
+        }
+        let aside = !self.history.contains_key(path);
+        let past = self.history.get_mut(path).or_else(|| self.outdated.get_mut(path));
+        let Some(p) = past else { return false };
+        match (p.hash == Some(hash), aside) {
+            (true, _) => {
+                // Only the time or the number is new.
+                if r.replaced == Some(p.stamp) {
+                    p.waited = r.replaced;
+                }
+                p.stamp = stamp;
+                p.disk = r.disk;
+                if aside {
+                    let p = self.outdated.remove(path);
+                    self.return_history(path.to_path_buf(), p);
+                } else {
+                    self.must_write(path.to_path_buf());
+                }
+                aside
+            }
+            (false, true) => {
+                tried(self);
+                false
+            }
+            // Another photo that looks the same.
+            (false, false) => {
+                tried(self);
+                self.set_aside(path);
+                true
+            }
+        }
     }
 
     /// The memory was off and photos may have been changed without it.
@@ -378,7 +575,12 @@ impl Model {
         self.history
             .get(path)
             .or_else(|| self.outdated.get(path))
-            .or_else(|| trashed().and_then(|u| u.past.as_ref()))
+            // Not for a new file that got the name of one in the Trash.
+            .or_else(|| {
+                trashed()
+                    .filter(|_| !self.known.contains(path))
+                    .and_then(|u| u.past.as_ref())
+            })
     }
 
     /// Changes that quitting would lose when they are not remembered.
@@ -583,6 +785,8 @@ impl App {
                     a.write_again(jobs);
                     a.arm();
                 }
+                // Only now, the changes are safe and reading may take long.
+                a.look_closer();
             });
         });
     }
@@ -740,6 +944,37 @@ impl App {
         m.return_history(paths[0].clone(), Some(twin(9, 1)));
         m.all[1].size = 6;
         let good = good && !m.set_outdated_aside() && m.edits.contains_key(&paths[0]);
+        // Written again with the same content, and with changes that do not fit the picture. They
+        // come back once, not again and again.
+        let hash = Some(ContentHash([7; 32]));
+        let mut p = twin(9, 1);
+        p.hash = hash;
+        m.return_history(paths[0].clone(), Some(p));
+        m.all[0].size = 5;
+        m.all[0].inode = 9;
+        m.all[0].modified = Some(std::time::UNIX_EPOCH + std::time::Duration::from_nanos(6));
+        let read = |m: &mut Model, hash| {
+            let f = m.all[0].clone();
+            m.is_unsure(&f)
+                && m.read_closely(&Read {
+                    path: f.path.clone(),
+                    stamp: memory::stamp(&f),
+                    hash,
+                    disk: None,
+                    replaced: None,
+                    compare: true,
+                })
+        };
+        let good = good && m.set_outdated_aside() && read(m, hash) && m.edits.contains_key(&paths[0]);
+        m.set_aside(&paths[0]);
+        let good = good && !read(m, hash) && m.outdated.contains_key(&paths[0]);
+        // Another content is compared only once and stays aside.
+        m.all[0].inode = 10;
+        m.all[0].modified = Some(std::time::UNIX_EPOCH + std::time::Duration::from_nanos(7));
+        let unsure = |m: &Model| m.is_unsure(&m.all[0]);
+        let good = good && unsure(m) && !read(m, Some(ContentHash([8; 32]))) && !unsure(m);
+        let good = good && m.outdated.contains_key(&paths[0]);
+        m.closer.tried.clear();
         m.all = files;
         for p in paths.iter().chain([&moved]) {
             m.outdated.remove(p);
@@ -754,6 +989,105 @@ impl App {
         if aside {
             self.place_again();
         }
+        self.look_closer();
+    }
+
+    /// Finds out from the content of files what their names, times and numbers do not tell.
+    pub(super) fn look_closer(&'static self) {
+        let free = {
+            let m = &mut *self.m.borrow_mut();
+            let held = m.held().map(Path::to_path_buf);
+            let all = std::mem::take(&mut m.closer.waiting);
+            let (wait, free): (Vec<_>, Vec<_>) =
+                all.into_iter().partition(|r| Some(&r.path) == held.as_ref());
+            m.closer.waiting = wait;
+            free
+        };
+        for r in free {
+            self.has_arrived(r);
+        }
+        let remember = self.memory();
+        let next = {
+            let m = &mut *self.m.borrow_mut();
+            if m.closer.busy {
+                return;
+            }
+            m.find_unsure();
+            let next = m.next_closely(remember.is_some());
+            m.closer.busy = next.is_some();
+            next
+        };
+        let Some(next) = next else { return };
+        let work = move || match (next, remember) {
+            (Closely::Photo(path, stamp, older), _) => {
+                let read = Read {
+                    hash: memory::content_hash(&path, stamp),
+                    disk: memory::disk(&path),
+                    replaced: older.filter(|o| memory::is_replaced(&path, *o)),
+                    compare: older.is_some(),
+                    path,
+                    stamp,
+                };
+                on_main(move |a| a.looked_closely(read));
+            }
+            (Closely::Folder(files, left), dir) => {
+                let go_on = || !left.load(Ordering::Relaxed);
+                let mut found = |r| on_main(move |a| a.has_arrived(r));
+                if let Some(d) = dir {
+                    memory::arrived(&d, &files, &go_on, &mut found);
+                }
+                on_main(|a| {
+                    a.m.borrow_mut().closer.busy = false;
+                    a.look_closer();
+                });
+            }
+        };
+        // Browsing comes first.
+        let quiet = GlobalQueueIdentifier::QualityOfService(DispatchQoS::Utility);
+        DispatchQueue::global_queue(quiet).exec_async(work);
+    }
+
+    fn looked_closely(&'static self, r: Read) {
+        let before = self.edit_here();
+        let (changed, here) = {
+            let mut m = self.m.borrow_mut();
+            m.closer.busy = false;
+            let changed = m.read_closely(&r);
+            (changed, m.here() == Some(&r.path))
+        };
+        if changed {
+            self.refresh_strip();
+            self.place_if_changed(before);
+        }
+        if r.compare && here {
+            self.tell_outdated();
+        }
+        self.arm();
+        self.look_closer();
+    }
+
+    fn has_arrived(&'static self, r: Remembered) {
+        let before = self.edit_here();
+        {
+            let mut m = self.m.borrow_mut();
+            // Not under the hands of the user.
+            if m.held() == Some(&r.path) {
+                return m.closer.waiting.push(r);
+            }
+            // Written by somebody since it was read.
+            let Fit::Arrived(_, stamp, _) = &r.fit else { return };
+            if !m
+                .all
+                .iter()
+                .any(|f| f.path == r.path && memory::stamp(f) == *stamp)
+            {
+                return m.closer.look_for_arrivals();
+            }
+            m.adopt_remembered(vec![r]);
+        }
+        self.refresh_strip();
+        self.place_if_changed(before);
+        self.arm();
     }
 
     // ---- The file was changed by another program ------------------------------------------------
@@ -803,11 +1137,14 @@ impl App {
     }
 
     pub(super) fn tell_outdated(&'static self) {
+        // It may turn out that the photo is still the same.
+        self.look_closer();
         let tell = {
             let m = self.m.borrow();
             // Steps that ended with the original do not need a question.
             let aside = m.here().and_then(|p| m.outdated.get(p));
-            let here = aside.is_some_and(|p| !p.now().is_empty());
+            let unsure = |p: &Path| m.all.iter().any(|f| f.path == p && m.is_unsure(f));
+            let here = aside.is_some_and(|p| !p.now().is_empty()) && !m.here().is_some_and(unsure);
             here && m.visible && !m.grid && !m.holding && m.slide_at.is_none() && m.is_free()
         };
         let told = self.ui.hud.offers(Command::UseEdits);
@@ -839,7 +1176,7 @@ impl App {
             match m.outdated.remove(&path) {
                 None => return,
                 Some(mut p) if p.now().suits(image) => {
-                    p.stamp = stamp;
+                    p.set_stamp(stamp);
                     m.return_history(path, Some(p));
                     m.refined = None;
                     true
@@ -877,6 +1214,8 @@ impl App {
         m.outdated.clear();
         m.steps.clear();
         m.undone.clear();
+        m.closer.leave();
+        m.closer.tried.clear();
         m.shown = None;
         m.refined = None;
     }

@@ -16,6 +16,10 @@ const SIDE: f64 = 8192.0;
 const AREA: f64 = 32e6;
 /// Bigger files are not drawings, but data.
 const MAX_FILE: u64 = 100 << 20;
+/// The longest text that names standing for other texts may grow to.
+const MAX_EXPANDED: usize = 64 << 20;
+/// The largest photo inside of a drawing, in pixels.
+const MAX_INSIDE: u64 = 64_000_000;
 const MAX_DEPTH: u16 = 256;
 const MAX_LAYERS: usize = 64;
 const GZIP: [u8; 2] = [0x1f, 0x8b];
@@ -65,6 +69,89 @@ fn is_too_deep(doc: &usvg::roxmltree::Document) -> bool {
     false
 }
 
+/// A short name may stand for a long text, and that for many others. The parser limits only how
+/// many times in one place, not the length.
+fn expands_too_much(text: &str) -> bool {
+    const DECLARED: &str = "<!ENTITY";
+    let places = |c: char| text.match_indices(c).map(|m| m.0).collect::<Vec<usize>>();
+    let own = |i: &usize| {
+        let r = &text[i + 1..];
+        !r.starts_with('#')
+            && !["amp;", "lt;", "gt;", "quot;", "apos;"]
+                .iter()
+                .any(|k| r.starts_with(k))
+    };
+    let uses: Vec<usize> = places('&').into_iter().filter(own).collect();
+    let quotes = [places('"'), places('\'')];
+    // The first one at this place or after it. The places are in order, so a long file made of
+    // nothing but declarations is still read quickly.
+    let next = |all: &[usize], from: usize| all.get(all.partition_point(|p| *p < from)).copied();
+    let (mut longest, mut nested, mut declared) = (0, false, false);
+    for (i, _) in text.match_indices(DECLARED) {
+        declared = true;
+        // The text is in the first quotes.
+        let from = i + DECLARED.len();
+        let open = quotes
+            .iter()
+            .filter_map(|q| Some((next(q, from)?, q)))
+            .min_by_key(|o| o.0);
+        let Some((open, kind)) = open else { continue };
+        let close = next(kind, open + 1).unwrap_or(text.len());
+        longest = longest.max(close - open - 1);
+        nested |= next(&uses, open).is_some_and(|u| u < close);
+    }
+    // One use may bring 255 others with it, when names stand for other names.
+    let each = if nested { 256 } else { 1 };
+    declared && uses.len().saturating_mul(each).saturating_mul(longest.max(1)) > MAX_EXPANDED
+}
+
+/// How many pixels a photo inside of a drawing has. None when it does not tell.
+fn pixels_inside(d: &[u8]) -> Option<u64> {
+    let at = |i: usize, n: usize| d.get(i..i + n);
+    let big = |i: usize, n: usize| at(i, n).map(|b| b.iter().fold(0u64, |v, b| v << 8 | *b as u64));
+    let little = |i: usize, n: usize| at(i, n).map(|b| b.iter().rev().fold(0u64, |v, b| v << 8 | *b as u64));
+    if d.starts_with(b"\x89PNG") {
+        return Some(big(16, 4)? * big(20, 4)?);
+    }
+    if d.starts_with(b"GIF8") {
+        return Some(little(6, 2)? * little(8, 2)?);
+    }
+    if d.starts_with(b"RIFF") && at(8, 4) == Some(b"WEBP") {
+        return match at(12, 4)? {
+            b"VP8X" => Some((little(24, 3)? + 1) * (little(27, 3)? + 1)),
+            b"VP8L" => {
+                let v = little(21, 4)?;
+                Some(((v & 0x3fff) + 1) * ((v >> 14 & 0x3fff) + 1))
+            }
+            b"VP8 " => Some((little(26, 2)? & 0x3fff) * (little(28, 2)? & 0x3fff)),
+            _ => None,
+        };
+    }
+    if d.starts_with(&[0xff, 0xd8]) {
+        // Parts follow one another until the one with the size.
+        let mut i = 2;
+        loop {
+            if *d.get(i)? != 0xff {
+                return None;
+            }
+            match *d.get(i + 1)? {
+                0xff => i += 1,
+                0x01 | 0xd0..=0xd8 => i += 2,
+                0xc4 | 0xc8 | 0xcc => i += 2 + big(i + 2, 2)? as usize,
+                0xc0..=0xcf => return Some(big(i + 5, 2)? * big(i + 7, 2)?),
+                0xd9 | 0xda => return None,
+                _ => i += 2 + big(i + 2, 2)? as usize,
+            }
+        }
+    }
+    None
+}
+
+/// A small file may hold a photo of any size, and it is all unpacked to be drawn.
+fn is_too_large_inside(data: &[u8]) -> bool {
+    pixels_inside(data).is_none_or(|p| p > MAX_INSIDE)
+}
+
 /// The deepest pile of groups that are drawn separately before they are put together.
 fn layers(g: &usvg::Group) -> usize {
     let mut own = usize::from(g.should_isolate());
@@ -108,6 +195,9 @@ impl Vector {
                 data = out;
             }
             let text = std::str::from_utf8(&data).ok()?;
+            if expands_too_much(text) {
+                return None;
+            }
             let options = usvg::roxmltree::ParsingOptions {
                 allow_dtd: true,
                 nodes_limit: 1_000_000,
@@ -127,7 +217,9 @@ impl Vector {
             let pixels = usvg::ImageHrefResolver::default_data_resolver();
             r.image_href.resolve_data = Box::new(move |mime, data, o, r| {
                 let known: [&[u8]; 4] = [b"\x89PNG", &[0xff, 0xd8], b"GIF8", b"RIFF"];
-                let ok = !mime.contains("svg") && known.iter().any(|k| data.starts_with(k));
+                let ok = !mime.contains("svg")
+                    && known.iter().any(|k| data.starts_with(k))
+                    && !is_too_large_inside(&data);
                 if ok { pixels(mime, data, o, r) } else { None }
             });
             let tree = usvg::Tree::from_xmltree(&doc, &usvg::Options::default(), &r).ok()?;
@@ -297,6 +389,57 @@ mod tests {
         std::fs::write(dir.join("f.svg"), nest(group, "</g>", 10)).unwrap();
         let v = Vector::open(&dir.join("f.svg")).unwrap();
         assert!(v.layers >= 10 && v.size.w * v.size.h < AREA * 0.5);
+        // Names that stand for long texts. Those of drawing programs are short and fine.
+        let named = |text: &str| {
+            let b = "x".repeat(100_000);
+            format!(
+                "<!DOCTYPE svg [<!ENTITY b '{b}'><!ENTITY a \"{}\"><!ENTITY ns 'http://www.w3.org/2000/svg'>]><svg xmlns='&ns;' width='9' height='9'><desc>{text}</desc></svg>",
+                "&b;".repeat(255)
+            )
+        };
+        std::fs::write(dir.join("h.svg"), named(&"&a;".repeat(20))).unwrap();
+        assert!(Vector::open(&dir.join("h.svg")).is_none());
+        let plain = "<!DOCTYPE svg [<!ENTITY ns 'http://www.w3.org/2000/svg'>]><svg xmlns='&ns;' width='9' height='9'><rect width='9' height='9'/><desc>&amp;&#65;&lt;</desc></svg>";
+        std::fs::write(dir.join("i.svg"), plain).unwrap();
+        assert!(Vector::open(&dir.join("i.svg")).is_some());
+        // A photo inside that says it is huge.
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend([0, 0, 0x9c, 0x40, 0, 0, 0x9c, 0x40, 8, 2, 0, 0, 0]);
+        assert!(is_too_large_inside(&png) && is_too_large_inside(&png[..20]));
+        png[18] = 0;
+        assert_eq!(pixels_inside(&png), Some(64 * 40000));
+        assert_eq!(pixels_inside(b"GIF89a\x10\0\x20\0"), Some(16 * 32));
+        let jpeg = [
+            0xff, 0xd8, 0xff, 0xe0, 0, 4, 1, 2, 0xff, 0xff, 0xc4, 0, 3, 9, 0xff, 0xc2, 0, 11, 8, 0x40, 0,
+            0x40, 0,
+        ];
+        assert_eq!(pixels_inside(&jpeg), Some(16384 * 16384));
+        assert!(is_too_large_inside(&jpeg) && is_too_large_inside(&jpeg[..16]));
+        let mut webp = b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0\0\0\0\0".to_vec();
+        webp.extend([0xff, 0x3f, 0, 0xff, 0x3f, 0]);
+        assert_eq!(pixels_inside(&webp), Some(16384 * 16384));
+        let lossless = b"RIFF\0\0\0\0WEBPVP8L\x0a\0\0\0\x2f\x0f\xc0\x07\0";
+        assert_eq!(pixels_inside(lossless), Some(16 * 32));
+        let lossy = b"RIFF\0\0\0\0WEBPVP8 \x0a\0\0\0\0\0\0\x9d\x01\x2a\x10\0\x20\0";
+        assert_eq!(pixels_inside(lossy), Some(16 * 32));
+        assert!(is_too_large_inside(b"RIFF") && is_too_large_inside(b"nothing"));
+        // Many names for styles, as drawing programs write them, and each used many times.
+        let style = "fill-rule:nonzero;clip-rule:nonzero;fill:#FFFFFF;stroke:#000000;stroke-miterlimit:4;";
+        let styled = format!(
+            "<!DOCTYPE svg [<!ENTITY st0 \"{style}\">]><svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'>{}</svg>",
+            "<rect width='9' height='9' style='&st0;'/>".repeat(5000)
+        );
+        assert!(!expands_too_much(&styled));
+        std::fs::write(dir.join("j.svg"), styled).unwrap();
+        assert!(Vector::open(&dir.join("j.svg")).is_some());
+        // Nothing but declarations, also without an end. It must not take long.
+        let t = std::time::Instant::now();
+        assert!(!expands_too_much(&"<!ENTITY".repeat(1 << 20)));
+        assert!(!expands_too_much(&("<!ENTITY".repeat(1 << 20) + "'")));
+        assert!(expands_too_much(
+            &("<!ENTITY ".repeat(1 << 20) + "'&a;" + &"&a;".repeat(10_000))
+        ));
+        assert!(t.elapsed() < std::time::Duration::from_secs(20));
         let gz = std::fs::File::create(dir.join("g.svgz")).unwrap();
         let mut gz = flate2::write::GzEncoder::new(gz, flate2::Compression::fast());
         std::io::Write::write_all(&mut gz, &vec![b' '; MAX_FILE as usize + 10]).unwrap();

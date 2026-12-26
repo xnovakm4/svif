@@ -5,12 +5,22 @@
 - Photos of the same size and time keep their own changes after they exchange their names.
 - A copy, print or clipboard picture is made only from the version of the photo that you saw. When another program has
   changed it meanwhile, your changes stay and you decide.
+- A changed photo is recognized by its content too: after it was moved to another disk, after it came back from a backup, or
+  when only its time is new. Whole files are read in the background, and only when the name, size and time are not enough.
 - Photos renamed since you changed them are recognized also when you open several of them at once.
 - Quitting during Save All does not drop the remaining copies without asking.
 - Copying and printing always use the photo they were started with, also when it is still being retouched.
 - Moving to the Trash checks that the file is still the one you were asked about.
 - Updates have to be signed with the certificate of Svif.
 - Opening many photos at once does not wait for a slow disk, and saving and printing share the memory with browsing.
+- A drawing (SVG) made to use up all the memory is refused: names standing for long texts, and huge photos inside.
+- A file that you agree to replace keeps its permissions. Photos with very long names can be saved.
+- The browser stays where you scrolled it while another program writes to the folder.
+- Clicking a folder of a sleeping network disk does not block the window. Several folders opened at once show the first one.
+- A slow pinch changes the size of thumbnails. A click on a photo is not taken over by folders found a moment later.
+- Smaller fixes: an older reading of a folder cannot replace a newer one, a photo saved in the background does not reset
+  the zoom of another one, a copy named like a photo in the Trash does not get its history, undoing the Trash after
+  opening other photos, a click in the curve that adds no point.
 
 ## 0.6.2
 

@@ -62,7 +62,7 @@ impl App {
             return self.refresh_grid();
         };
         let other = wanted.as_ref() != Some(&dir);
-        self.open_here(vec![dir]);
+        self.open_here(vec![dir], true);
         {
             let mut m = self.m.borrow_mut();
             m.substitute = m.folder.clone().filter(|_| other);

@@ -73,8 +73,12 @@ define_class!(
                 }
                 return;
             }
-            s.held.set(near.or_else(|| c.add(x, y)));
-            self.report(c, false);
+            let held = near.or_else(|| c.add(x, y));
+            s.held.set(held);
+            // Nothing to drag, and nothing would tell that it ended.
+            if held.is_some() {
+                self.report(c, false);
+            }
         }
 
         #[unsafe(method(mouseDragged:))]

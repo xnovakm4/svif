@@ -39,6 +39,34 @@ impl Stamp {
     }
 }
 
+/// SHA-256 of everything in a file. It tells the same photo on another disk or after it came back
+/// from a backup, where its number is new.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ContentHash(pub [u8; 32]);
+
+impl ContentHash {
+    fn show(&self) -> String {
+        self.0.iter().fold(String::new(), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        })
+    }
+
+    fn parse(s: &str) -> Option<ContentHash> {
+        let digits: Vec<u8> = s
+            .chars()
+            .map(|c| Some(c.to_digit(16)? as u8))
+            .collect::<Option<_>>()?;
+        let mut out = [0; 32];
+        (digits.len() == 64).then(|| {
+            for (o, d) in out.iter_mut().zip(digits.chunks(2)) {
+                *o = d[0] * 16 + d[1];
+            }
+            ContentHash(out)
+        })
+    }
+}
+
 /// The oldest steps of a photo are forgotten.
 const STEPS: usize = 500;
 
@@ -46,6 +74,12 @@ const STEPS: usize = 500;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Past {
     pub stamp: Stamp,
+    /// What was in the file with this stamp. None until somebody had time to read it all.
+    pub hash: Option<ContentHash>,
+    /// The disk with the file, known together with the hash. Names of cards are often the same.
+    pub disk: Option<u128>,
+    /// The record waited under a second name made from this stamp. Not written.
+    pub waited: Option<Stamp>,
     /// The first one is what the oldest remembered step started from. Never empty.
     states: Vec<Edit>,
     /// The present state. Those behind it were taken back.
@@ -69,9 +103,21 @@ impl Past {
     pub fn new(stamp: Stamp) -> Past {
         Past {
             stamp,
+            hash: None,
+            disk: None,
+            waited: None,
             states: vec![Edit::default()],
             at: 0,
             gesture: 0,
+        }
+    }
+
+    /// The steps belong to this version of the file from now on.
+    pub fn set_stamp(&mut self, stamp: Stamp) {
+        if self.stamp != stamp {
+            self.stamp = stamp;
+            self.hash = None;
+            self.disk = None;
         }
     }
 
@@ -167,17 +213,24 @@ impl Past {
 pub struct Head {
     pub path: Vec<u8>,
     pub stamp: Stamp,
+    pub hash: Option<ContentHash>,
+    pub disk: Option<u128>,
     /// Whether the present state changes anything.
     pub edited: bool,
 }
 
-/// A long number for the name of the file, so that a photo is found without a list.
-pub fn file_name(path: &[u8]) -> String {
+/// A long number made of a name.
+pub fn number(name: &[u8]) -> u128 {
     let mut h: u128 = 0x6c62272e07bb014262b821756295c58d;
-    for b in path {
+    for b in name {
         h = (h ^ *b as u128).wrapping_mul(0x0000000001000000000000000000013b);
     }
-    format!("{h:032x}.txt")
+    h
+}
+
+/// The name of the record of a photo, so that it is found without a list.
+pub fn file_name(path: &[u8]) -> String {
+    format!("{:032x}.txt", number(path))
 }
 
 fn sum(s: &str) -> u64 {
@@ -480,11 +533,17 @@ impl Past {
     /// `path` is the photo it belongs to, in bytes, because it does not have to be a valid text.
     pub fn to_text(&self, path: &[u8]) -> String {
         let mut s = format!(
-            "{HEAD}\npath {}\nfile {} {} {}\nstate {}\n",
+            "{HEAD}\npath {}\nfile {} {} {}{}\nstate {}\n",
             word(path),
             self.stamp.size,
             self.stamp.modified,
             self.stamp.inode,
+            // Older versions do not look for it.
+            self.hash.map_or(String::new(), |h| format!(
+                " {}{}",
+                h.show(),
+                self.disk.map_or(String::new(), |d| format!(" {d:032x}"))
+            )),
             if self.now().is_empty() { "empty" } else { "edited" },
         );
         let mut strokes = Pool {
@@ -531,6 +590,9 @@ impl Past {
         }
         let past = Past {
             stamp: head.stamp,
+            hash: head.hash,
+            disk: head.disk,
+            waited: None,
             states,
             at,
             gesture: 0,
@@ -547,18 +609,23 @@ impl Head {
             return None;
         }
         let path = unword(l.next()?.strip_prefix("path ")?)?;
-        let mut n = l
-            .next()?
-            .strip_prefix("file ")?
-            .split(' ')
-            .map(|v| v.parse().ok());
+        let mut words = l.next()?.strip_prefix("file ")?.split(' ');
+        let mut n = || words.next()?.parse().ok();
         let stamp = Stamp {
-            size: n.next()??,
-            modified: n.next()??,
-            inode: n.next()??,
+            size: n()?,
+            modified: n()?,
+            inode: n()?,
         };
+        let hash = words.next().and_then(ContentHash::parse);
+        let disk = words.next().and_then(|w| u128::from_str_radix(w, 16).ok());
         let edited = l.next()?.strip_prefix("state ")? == "edited";
-        Some(Head { path, stamp, edited })
+        Some(Head {
+            path,
+            stamp,
+            hash,
+            disk,
+            edited,
+        })
     }
 }
 
@@ -722,9 +789,38 @@ mod tests {
                 modified: 1_800_000_000_123_456_789,
                 inode: 77,
             },
+            hash: None,
+            disk: None,
+            waited: None,
             at: states.len() - 1,
             states,
         }
+    }
+
+    #[test]
+    fn the_hash_is_optional() {
+        let mut p = record(many());
+        let old = p.to_text(PATH.as_bytes());
+        assert_eq!(Past::parse(&old).unwrap().1.hash, None);
+        p.hash = Some(ContentHash(std::array::from_fn(|i| i as u8 * 7)));
+        let alone = Past::parse(&p.to_text(PATH.as_bytes())).unwrap().1;
+        assert_eq!((alone.hash, alone.disk), (p.hash, None));
+        p.disk = Some(0xab);
+        let new = p.to_text(PATH.as_bytes());
+        assert_eq!(Past::parse(&new).unwrap(), (PATH.as_bytes().to_vec(), p.clone()));
+        assert_eq!(Head::parse(&new).unwrap().hash, p.hash);
+        // The rest of the line is the same, that is what older versions read.
+        let line = |s: &str| s.lines().nth(2).unwrap().to_string();
+        assert!(line(&new).starts_with(&format!("{} ", line(&old))));
+        for bad in ["", "12", "xy", &"é".repeat(32), &"0".repeat(65)] {
+            assert_eq!(ContentHash::parse(bad), None);
+        }
+        // Another version of the file has another content.
+        let stamp = p.stamp;
+        p.set_stamp(stamp);
+        assert!(p.hash.is_some());
+        p.set_stamp(Stamp { inode: 1, ..stamp });
+        assert!(p.hash.is_none());
     }
 
     fn many() -> Vec<Edit> {

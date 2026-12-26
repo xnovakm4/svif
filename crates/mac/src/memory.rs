@@ -9,7 +9,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use svif_core::history::{Head, Past, Stamp, file_name};
+use svif_core::history::{ContentHash, Head, Past, Stamp, file_name};
 use svif_core::list::FoundFile;
 
 /// The steps of photos that are back as they were are kept for this long.
@@ -27,6 +27,9 @@ pub enum Fit {
     Moved(PathBuf),
     /// The same, but another photo has the old name and its own record now.
     Displaced,
+    /// The same content on another disk or with a new number. Has the old path when no other
+    /// photo has it now, and what is known about the new file.
+    Arrived(Option<PathBuf>, Stamp, Option<u128>),
     /// Another program wrote the file since then.
     Changed,
 }
@@ -136,6 +139,9 @@ pub fn write(dir: &Path, jobs: &[Job], serial: u64) -> bool {
             seen.insert(file, Seen { serial, made });
             if let Some(p) = past.as_ref().filter(|p| p.stamp.inode != 0) {
                 let _ = std::fs::remove_file(dir.join(second_name(p.stamp)));
+            }
+            if let Some(s) = past.as_ref().and_then(|p| p.waited) {
+                let _ = std::fs::remove_file(dir.join(second_name(s)));
             }
         }
         ok &= done;
@@ -305,6 +311,282 @@ fn has_moved(old: &Path, inode: u64, new: &Path) -> bool {
         // Only upper and lower case are different, both names lead to one file. Not so with
         // two hard links.
         Ok(_) => std::fs::canonicalize(old).is_ok_and(|a| std::fs::canonicalize(new).is_ok_and(|b| a == b)),
+    }
+}
+
+/// Looks for photos that came from another disk or from a backup, by what is in them. Reads whole
+/// files, so only those that may be the right ones. Nobody gets the changes when it is not clear
+/// who should. Worker threads only.
+pub fn arrived(dir: &Path, files: &[FoundFile], go_on: &dyn Fn() -> bool, found: &mut dyn FnMut(Remembered)) {
+    let records = records(dir);
+    let mut by_size: HashMap<u64, Vec<&FoundFile>> = HashMap::new();
+    for f in files.iter().filter(|f| f.size > 0) {
+        by_size.entry(f.size).or_default().push(f);
+    }
+    // A file with its own record is not looking for another one.
+    let near = |h: &Head| -> Vec<&FoundFile> {
+        let all = by_size.get(&h.stamp.size).into_iter().flatten().copied();
+        all.filter(|f| looks_like(h, f) && !records.contains_key(&name(&f.path)))
+            .collect()
+    };
+    let mut heads = heads(dir, &records);
+    // What waits under a second name may be left over from the same photo with an older number.
+    let own = |(n, h): &(String, Head)| {
+        let own = name(Path::new(OsStr::from_bytes(&h.path)));
+        (n == &own).then_some((own, h.hash))
+    };
+    let firsts: HashSet<_> = heads.iter().filter_map(own).collect();
+    heads.retain(|(n, h)| {
+        let own = name(Path::new(OsStr::from_bytes(&h.path)));
+        *n == own || !firsts.contains(&(own, h.hash))
+    });
+    let mut owners: HashMap<ContentHash, usize> = HashMap::new();
+    for hash in heads.iter().filter_map(|h| h.1.hash) {
+        *owners.entry(hash).or_default() += 1;
+    }
+    let mut lost = vec![];
+    for (n, h) in heads {
+        let (Some(hash), mut files) = (h.hash, near(&h)) else {
+            continue;
+        };
+        let own = name(Path::new(OsStr::from_bytes(&h.path)));
+        let first = n == own;
+        // The photo at that place may be the same one, saved anew by another program.
+        if !first && records.contains_key(&own) {
+            continue;
+        }
+        if files.is_empty() || owners[&hash] != 1 || !go_on() {
+            continue;
+        }
+        let gone = is_gone(&h, first);
+        if let Gone::From(disk) = gone {
+            files.retain(|f| std::fs::metadata(&f.path).is_ok_and(|m| m.dev() != disk));
+        }
+        if gone != Gone::No {
+            lost.push((n, h, hash, first, files));
+        }
+    }
+    for (n, h, hash, first, files) in lost {
+        let Some(made) = records[&n] else { continue };
+        if !files.iter().any(|f| came_after(&f.path, made)) {
+            continue;
+        }
+        let mut same = vec![];
+        let mut sure = true;
+        for f in files {
+            if !go_on() {
+                return;
+            }
+            match content_hash(&f.path, stamp(f)) {
+                Some(c) if c == hash => same.push(f),
+                Some(_) => {}
+                None => sure = false,
+            }
+        }
+        let [f] = same[..] else { continue };
+        if !sure || !came_after(&f.path, made) {
+            continue;
+        }
+        if let Some((old, past)) =
+            read(&dir.join(&n)).filter(|r| r.1.hash == Some(hash) && r.1.stamp == h.stamp)
+        {
+            found(Remembered {
+                path: f.path.clone(),
+                past,
+                fit: Fit::Arrived(first.then_some(old), stamp(f), disk(&f.path)),
+            });
+        }
+    }
+}
+
+/// Copying keeps at least one of these, and nobody wants to read all photos of the same size. Some
+/// disks count time in two seconds.
+fn looks_like(h: &Head, f: &FoundFile) -> bool {
+    let (a, b) = (h.stamp.modified, nanoseconds(f.modified));
+    let old = Path::new(OsStr::from_bytes(&h.path)).file_name();
+    a != 0 && b != 0 && a.abs_diff(b) <= 2_000_000_000
+        || old
+            .zip(f.path.file_name())
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+}
+
+/// The photo of this record is neither at its place nor elsewhere on its disk, not even in the
+/// Trash. A disk that is not connected does not tell. `first` when the record has the name of
+/// its place, another photo may be there otherwise.
+fn is_gone(h: &Head, first: bool) -> Gone {
+    let old = Path::new(OsStr::from_bytes(&h.path));
+    let near = old
+        .ancestors()
+        .skip(1)
+        .find_map(|a| Some((a, std::fs::metadata(a).ok()?)));
+    let Some((place, near)) = near else {
+        return Gone::No;
+    };
+    // The disk is not connected. Another card may have its name.
+    let other = h.disk.is_some() && disk(place) != h.disk;
+    if other || old.starts_with("/Volumes") && h.disk.is_none() {
+        return Gone::No;
+    }
+    if first && !missing(std::fs::symlink_metadata(old)) {
+        return Gone::No;
+    }
+    match number_is_missing(&near, h.stamp.inode) {
+        Some(true) => Gone::Yes,
+        None if first => Gone::From(near.dev()),
+        _ => Gone::No,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Gone {
+    Yes,
+    /// It may be in the Trash or renamed on this disk, which cannot tell. Files on other disks
+    /// may still be it.
+    From(u64),
+    No,
+}
+
+fn missing(r: std::io::Result<std::fs::Metadata>) -> bool {
+    r.is_err_and(|e| e.kind() == ErrorKind::NotFound)
+}
+
+/// Whether nothing has this number on the disk with `near`. None when the disk cannot be asked.
+fn number_is_missing(near: &std::fs::Metadata, inode: u64) -> Option<bool> {
+    let by_number = |inode: u64| std::fs::metadata(format!("/.vol/{}/{inode}", near.dev()));
+    by_number(near.ino()).ok()?;
+    Some(inode != 0 && missing(by_number(inode)))
+}
+
+/// The file that had this place and number is nowhere on the disk. When the disk cannot tell, it
+/// probably gives out new numbers. Worker threads only.
+pub fn is_replaced(p: &Path, old: Stamp) -> bool {
+    std::fs::metadata(p)
+        .is_ok_and(|m| m.ino() != old.inode && number_is_missing(&m, old.inode) != Some(false))
+}
+
+/// The number that a disk has for its whole life. Worker threads only.
+pub fn disk(p: &Path) -> Option<u128> {
+    let s = file_system(p)?;
+    if s.f_flags & libc::MNT_LOCAL as u32 == 0 {
+        // Folders in the network have no number, only an address.
+        let from = unsafe { std::ffi::CStr::from_ptr(s.f_mntfromname.as_ptr()) };
+        return Some(svif_core::history::number(from.to_bytes()));
+    }
+    let mut ask: libc::attrlist = unsafe { std::mem::zeroed() };
+    ask.bitmapcount = libc::ATTR_BIT_MAP_COUNT;
+    ask.volattr = libc::ATTR_VOL_INFO | libc::ATTR_VOL_UUID;
+    // The length of the answer comes first.
+    let mut answer = [0u8; 20];
+    let r = unsafe {
+        libc::getattrlist(
+            s.f_mntonname.as_ptr(),
+            (&raw mut ask).cast(),
+            answer.as_mut_ptr().cast(),
+            answer.len(),
+            0,
+        )
+    };
+    let id = u128::from_be_bytes(answer[4..].try_into().ok()?);
+    (r == 0 && u32::from_ne_bytes(answer[..4].try_into().ok()?) == 20 && id != 0).then_some(id)
+}
+
+fn file_system(p: &Path) -> Option<libc::statfs> {
+    let c = std::ffi::CString::new(p.as_os_str().as_bytes()).ok()?;
+    let mut s: libc::statfs = unsafe { std::mem::zeroed() };
+    (unsafe { libc::statfs(c.as_ptr(), &mut s) } == 0).then_some(s)
+}
+
+/// The file got to its place after that time. A copy that was always there is another photo.
+fn came_after(p: &Path, t: SystemTime) -> bool {
+    let Ok(m) = std::fs::metadata(p) else { return false };
+    let changed = UNIX_EPOCH + Duration::new(m.ctime().max(0) as u64, m.ctime_nsec() as u32);
+    changed > t || m.created().is_ok_and(|c| c > t) || !keeps_changes(p)
+}
+
+/// Whether the disk knows when a file got there. The simple ones of cards and sticks do not.
+fn keeps_changes(p: &Path) -> bool {
+    let Some(s) = file_system(p) else { return true };
+    let kind = unsafe { std::ffi::CStr::from_ptr(s.f_fstypename.as_ptr()) };
+    !matches!(kind.to_bytes(), b"exfat" | b"msdos")
+}
+
+/// Everything in the file, when it still has this stamp. Reads it whole, worker threads only.
+pub fn content_hash(p: &Path, s: Stamp) -> Option<ContentHash> {
+    static KNOWN: Mutex<Option<HashMap<PathBuf, (Stamp, ContentHash)>>> = Mutex::new(None);
+    if let Some((_, h)) = locked(&KNOWN)
+        .as_ref()
+        .and_then(|k| k.get(p))
+        .filter(|k| k.0 == s)
+    {
+        // Nobody may have written it since then.
+        return stamp_of(p).filter(|n| *n == s).map(|_| *h);
+    }
+    let mut f = std::fs::File::open(p).ok()?;
+    let as_wanted = |f: &std::fs::File| {
+        let m = f.metadata().ok()?;
+        // Not here yet, the system would download it.
+        let away = std::os::darwin::fs::MetadataExt::st_flags(&m) & SF_DATALESS != 0;
+        let now = stamp(&FoundFile::new(p.to_path_buf(), Some(&m)));
+        (m.is_file() && !away && now.may_be(&s)).then_some(())
+    };
+    as_wanted(&f)?;
+    let mut sha = Sha256::new();
+    let mut buffer = vec![0; 1 << 20];
+    loop {
+        match f.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => sha.add(&buffer[..n]),
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+    as_wanted(&f)?;
+    let h = sha.finish();
+    let mut known = locked(&KNOWN);
+    let known = known.get_or_insert_default();
+    if known.len() >= 4096 {
+        known.clear();
+    }
+    known.insert(p.to_path_buf(), (s, h));
+    Some(h)
+}
+
+const SF_DATALESS: u32 = 0x4000_0000;
+
+/// SHA-256 of the system, it uses the processor well. The layout is from CommonDigest.h.
+#[repr(C)]
+struct Sha256 {
+    count: [u32; 2],
+    hash: [u32; 8],
+    wait: [u32; 16],
+}
+
+unsafe extern "C" {
+    fn CC_SHA256_Init(c: *mut Sha256) -> i32;
+    fn CC_SHA256_Update(c: *mut Sha256, data: *const std::ffi::c_void, len: u32) -> i32;
+    fn CC_SHA256_Final(out: *mut u8, c: *mut Sha256) -> i32;
+}
+
+impl Sha256 {
+    fn new() -> Sha256 {
+        let mut s = Sha256 {
+            count: [0; 2],
+            hash: [0; 8],
+            wait: [0; 16],
+        };
+        unsafe { CC_SHA256_Init(&mut s) };
+        s
+    }
+
+    /// Less than 4 GB at once.
+    fn add(&mut self, b: &[u8]) {
+        unsafe { CC_SHA256_Update(self, b.as_ptr().cast(), b.len() as u32) };
+    }
+
+    fn finish(mut self) -> ContentHash {
+        let mut out = [0; 32];
+        unsafe { CC_SHA256_Final(out.as_mut_ptr(), &mut self) };
+        ContentHash(out)
     }
 }
 
@@ -522,6 +804,164 @@ mod tests {
         // after a return from a backup.
         let l = load(&dir, &[found(&a.path)]);
         assert_eq!((l.len(), &l[0].fit), (1, &Fit::Same));
+    }
+
+    #[test]
+    fn hashes_are_those_of_sha_256() {
+        let place = Place::new("hash");
+        let hex = |h: ContentHash| h.0.map(|b| format!("{b:02x}")).concat();
+        let a = place.photo("a.jpg", "abc");
+        let h = content_hash(&a.path, stamp(&a)).unwrap();
+        assert_eq!(
+            hex(h),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(content_hash(&a.path, stamp(&a)), Some(h));
+        let other = place.photo("a.jpg", "abcd");
+        assert_eq!(content_hash(&a.path, stamp(&a)), None);
+        assert_ne!(content_hash(&a.path, stamp(&other)), Some(h));
+        // More than one piece.
+        let long = place.photo("long.jpg", &"a".repeat(3 << 20));
+        let mut whole = Sha256::new();
+        whole.add("a".repeat(3 << 20).as_bytes());
+        assert_eq!(content_hash(&long.path, stamp(&long)), Some(whole.finish()));
+    }
+
+    fn find(dir: &Path, files: &[FoundFile]) -> Vec<Remembered> {
+        let mut out = vec![];
+        arrived(dir, files, &|| true, &mut |r| out.push(r));
+        out
+    }
+
+    #[test]
+    fn a_photo_with_a_new_number_is_known_by_its_content() {
+        let place = Place::new("arrived");
+        let dir = place.dir();
+        let a = place.photo("a.jpg", "first");
+        let hashed = |f: &FoundFile| {
+            let mut p = past(f);
+            p.hash = content_hash(&f.path, p.stamp);
+            assert!(p.hash.is_some());
+            p
+        };
+        // Copying keeps the time, as the Finder does.
+        let copy = |from: &FoundFile, to: &Path| {
+            std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+            std::fs::copy(&from.path, to).unwrap();
+            let o = std::fs::File::options().write(true).open(to).unwrap();
+            o.set_modified(from.modified.unwrap()).unwrap();
+            found(to)
+        };
+        let early = copy(&a, &place.0.join("early/x.jpg"));
+        std::thread::sleep(Duration::from_millis(20));
+        let p = hashed(&a);
+        assert!(write(&dir, &[(a.path.clone(), Some(p.clone()))], 1));
+        std::thread::sleep(Duration::from_millis(20));
+        let b = copy(&a, &place.0.join("new/b.jpg"));
+        assert!(a.inode != b.inode && load(&dir, std::slice::from_ref(&b)).is_empty());
+        // The first one is still there, or somewhere else on its disk.
+        assert!(find(&dir, std::slice::from_ref(&b)).is_empty());
+        let away = place.0.join("away.jpg");
+        std::fs::rename(&a.path, &away).unwrap();
+        assert!(find(&dir, std::slice::from_ref(&b)).is_empty());
+        std::fs::remove_file(&away).unwrap();
+        // This one was there before the changes.
+        assert!(find(&dir, std::slice::from_ref(&early)).is_empty());
+        // Another photo of the same size and time.
+        let other = place.photo("other.jpg", "FIRST");
+        let o = std::fs::File::options().write(true).open(&other.path).unwrap();
+        o.set_modified(a.modified.unwrap()).unwrap();
+        let l = find(&dir, &[found(&other.path), b.clone()]);
+        assert_eq!((l.len(), &l[0].path, &l[0].past), (1, &b.path, &p));
+        assert_eq!(
+            l[0].fit,
+            Fit::Arrived(Some(a.path.clone()), stamp(&b), disk(&b.path))
+        );
+        assert!(disk(&b.path).is_some());
+        // Two that are the same, nobody knows which one is meant.
+        let c = copy(&b, &place.0.join("new/c.jpg"));
+        assert!(find(&dir, &[b.clone(), c.clone()]).is_empty());
+        std::fs::remove_file(&c.path).unwrap();
+        // Without the time only a file of the same name is read.
+        let late = SystemTime::now() + Duration::from_secs(100);
+        for (n, count) in [("c.jpg", 0), ("A.JPG", 1)] {
+            let f = copy(&b, &place.0.join("late").join(n));
+            let o = std::fs::File::options().write(true).open(&f.path).unwrap();
+            o.set_modified(late).unwrap();
+            assert_eq!(find(&dir, &[found(&f.path)]).len(), count, "{n}");
+        }
+        // Nothing is looked for when the user is elsewhere.
+        arrived(&dir, std::slice::from_ref(&b), &|| false, &mut |_| panic!());
+        // A disk that is not connected.
+        let far = Path::new("/Volumes/svif-no-such-disk/a.jpg").to_path_buf();
+        assert!(write(
+            &dir,
+            &[(a.path.clone(), None), (far.clone(), Some(p.clone()))],
+            2
+        ));
+        assert!(find(&dir, std::slice::from_ref(&b)).is_empty());
+        assert!(write(&dir, &[(far, None), (a.path.clone(), Some(p.clone()))], 3));
+
+        // Another card may have the same name. The system disk is there as a link, other disks are
+        // left alone.
+        let all = std::fs::read_dir("/Volumes").unwrap().flatten().map(|e| e.path());
+        let mut system = all.filter(|p| std::fs::read_link(p).is_ok_and(|l| l == Path::new("/")));
+        if let Some(root) = system.next() {
+            let gone = root.join("svif-no-such-folder/a.jpg");
+            for (d, count) in [(None, 0), (Some(1), 0), (disk(&root), 1)] {
+                let mut p = p.clone();
+                p.disk = d;
+                // Nothing has this number.
+                p.stamp.inode = u64::MAX >> 2;
+                let jobs = [(a.path.clone(), None), (gone.clone(), Some(p))];
+                assert!(write(&dir, &jobs, 3));
+                let new = copy(&b, &place.0.join("card/b.jpg"));
+                assert_eq!(find(&dir, &[new]).len(), count, "{d:?}");
+            }
+            assert!(write(&dir, &[(gone, None), (a.path.clone(), Some(p.clone()))], 3));
+        }
+
+        // The photo came back with a new number and was changed before it was compared. What is
+        // left under the second name does not give the changes to a copy.
+        let back = copy(&b, &a.path);
+        assert!(back.inode != a.inode && is_replaced(&back.path, stamp(&a)));
+        assert!(!is_replaced(&back.path, stamp(&b)) && !is_replaced(&back.path, stamp(&back)));
+        assert!(write(&dir, &[(a.path.clone(), Some(hashed(&back)))], 3));
+        assert_eq!(records(&dir).len(), 2);
+        let new = copy(&b, &place.0.join("new/e.jpg"));
+        assert!(find(&dir, std::slice::from_ref(&new)).is_empty());
+        // And does not stand in the way when the photo really moves.
+        std::fs::remove_file(&back.path).unwrap();
+        assert_eq!(find(&dir, &[new]).len(), 1);
+        // It is not left at all when the numbers were compared.
+        let mut q = hashed(&b);
+        q.waited = Some(p.stamp);
+        assert!(write(&dir, &[(a.path.clone(), Some(q))], 3));
+        assert!(write(&dir, &[(a.path.clone(), Some(p.clone()))], 3));
+        for n in records(&dir).keys().filter(|n| n.starts_with("moved-")) {
+            std::fs::remove_file(dir.join(n)).unwrap();
+        }
+
+        // Another photo took the name and has its own record.
+        let new = place.photo("a.jpg", "something new");
+        assert!(write(&dir, &[(new.path.clone(), Some(past(&new)))], 4));
+        assert_eq!(records(&dir).len(), 2);
+        let b = copy(&b, &place.0.join("new/d.jpg"));
+        assert!(find(&dir, std::slice::from_ref(&b)).is_empty());
+        // Until that photo has no changes any more.
+        assert!(write(&dir, &[(new.path.clone(), None)], 5));
+        let l = find(&dir, std::slice::from_ref(&b));
+        assert_eq!(
+            (l.len(), &l[0].fit),
+            (1, &Fit::Arrived(None, stamp(&b), disk(&b.path)))
+        );
+        // Written with its new place, the record does not wait any more.
+        let mut p = p.clone();
+        p.waited = Some(p.stamp);
+        p.stamp = stamp(&b);
+        assert!(write(&dir, &[(b.path.clone(), Some(p))], 6));
+        assert_eq!(records(&dir).len(), 1);
+        assert_eq!(load(&dir, &[b])[0].fit, Fit::Same);
     }
 
     #[test]

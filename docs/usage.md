@@ -142,8 +142,10 @@ the Trash, and returns to the photo it belongs to. Then it goes on with the earl
 
 After you save a copy or discard the changes, the photo is as it was, but its steps stay in the history for 90 days.
 
-Changes belong to a file. Svif knows it after it was renamed or moved on the same disk, but a copy of the file starts without
-them. When another program changes the photo, your changes are not used until you agree. When you
+Changes belong to a file. Svif knows it after it was renamed or moved, but a copy of the file starts without them. A photo
+that came from another disk or from a backup is recognized by its content, which takes a moment longer. For that it needs to
+have its earlier name or time, the original has to be gone (also from the Trash), and there must not be two such copies in
+the folder. When another program changes the photo, your changes are not used until you agree. When you
 change the photo anew instead, the earlier steps stay in its history. Changes are lost with
 `~/Library/Application Support/Svif/edits`, and other computers and programs do not see them, so save a copy of what
 matters.
