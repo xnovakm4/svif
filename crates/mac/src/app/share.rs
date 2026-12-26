@@ -89,6 +89,7 @@ impl App {
             self.toggle_window();
         }
         self.end_adjust();
+        self.stop_video();
         self.cancel_input();
         {
             let mut m = self.m.borrow_mut();

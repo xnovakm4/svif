@@ -47,6 +47,11 @@ define_class!(
                 r
             }
         }
+        #[unsafe(method(miniaturize:))]
+        fn minimize(&self, sender: Option<&AnyObject>) {
+            app::with(|a| a.out_of_sight());
+            unsafe { msg_send![super(self), miniaturize: sender] }
+        }
         /// The red button. The window itself is kept for the next image.
         #[unsafe(method(windowShouldClose:))]
         fn should_close(&self, _sender: &AnyObject) -> bool {
@@ -230,7 +235,6 @@ pub fn window(mtm: MainThreadMarker) -> (Retained<Window>, Retained<Stage>) {
         v.registerForDraggedTypes(&NSArray::from_slice(&[NSPasteboardTypeFileURL]));
     }
     watch_mouse(&v);
-    w.setAcceptsMouseMovedEvents(true);
     w.setContentView(Some(&v));
     w.makeFirstResponder(Some(&v));
     (w, v)
@@ -278,7 +282,6 @@ pub fn set_framed(w: &Window, stage: &Stage, framed: bool) {
     });
     // The system forgets it with the change of the style.
     w.makeFirstResponder(Some(stage));
-    w.setAcceptsMouseMovedEvents(true);
     watch_mouse(stage);
 }
 

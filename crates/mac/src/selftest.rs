@@ -1100,6 +1100,37 @@ fn video(s: &mut Vec<Step>) {
         check(!a.video_runs() && !a.motion_for_test().1, "and P stops it");
         0.4
     }));
+    // In a window the button stays in its corner and gives way to the panel on the right.
+    s.push(Box::new(|a| {
+        key(a, 36, "\r", false, false);
+        key(a, 5, "g", false, false);
+        a.resize_for_test(1000.0, 640.0);
+        0.8
+    }));
+    s.push(Box::new(|a| {
+        let (seen, _, r) = a.motion_for_test();
+        check(
+            seen && r.origin.x == 948.0,
+            format!("the button in a window is at {r:?}"),
+        );
+        key(a, 20, "3", false, false);
+        0.8
+    }));
+    s.push(Box::new(|a| {
+        let (p, (_, _, r)) = (a.probe(), a.motion_for_test());
+        let i = p.panel[2];
+        let apart = r.origin.x + r.size.width <= i.x || r.origin.y >= i.bottom() || r.origin.y + 40.0 <= i.y;
+        check(
+            p.open[2] && apart,
+            format!("the panel {i:?} does not cover it, {r:?}"),
+        );
+        shoot(a, "window");
+        key(a, 20, "3", false, false);
+        key(a, 5, "g", false, false);
+        key(a, 36, "\r", false, false);
+        0.8
+    }));
+    s.push(settle(2.0));
 }
 
 fn browse(s: &mut Vec<Step>) {

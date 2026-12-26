@@ -18,8 +18,14 @@ if [[ -z ${notes//[[:space:]]/} ]]; then
   print -u2 "Describe version $version in CHANGELOG.md first."
   exit 1
 fi
-# Also builds the application. Nothing waits for GitHub.
+# Everything happens on this computer, nothing waits for GitHub.
+head=$(git rev-parse HEAD)
 scripts/check.sh
+scripts/bundle.sh
+if [[ -n $(git status --porcelain) || $(git rev-parse HEAD) != $head ]]; then
+  print -u2 "The files changed during the checks. Run it again."
+  exit 1
+fi
 rm -f dist/Svif.zip
 ditto -c -k --keepParent dist/Svif.app dist/Svif.zip
-gh release create "v$version" dist/Svif.zip --target "$(git rev-parse HEAD)" --title "Svif $version" --notes "$notes"
+gh release create "v$version" dist/Svif.zip --target "$head" --title "Svif $version" --notes "$notes"

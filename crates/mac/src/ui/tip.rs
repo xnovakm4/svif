@@ -6,8 +6,8 @@
 use super::panel::Island;
 use super::widgets::*;
 use super::*;
+use objc2::MainThreadMarker;
 use objc2::rc::Retained;
-use objc2::{MainThreadMarker, Message};
 use objc2_app_kit::*;
 use objc2_foundation::*;
 use std::cell::{Cell, RefCell};
@@ -166,7 +166,7 @@ pub fn without_help(v: &NSView, found: &mut Vec<String>, seen: &mut usize) {
         return;
     }
     for s in v.subviews().iter() {
-        without_help(&s.retain(), found, seen);
+        without_help(&s, found, seen);
     }
 }
 

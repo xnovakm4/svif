@@ -9,7 +9,13 @@ code=
 while read -r _ commit _ _; do
   [[ $commit == $none ]] && continue
   code=yes
-  if [[ $commit != $(git rev-parse HEAD) ]]; then
+  # What was once in a commit stays public, even when a later one removes it.
+  if git log -p --format=%B "$commit" --not --remotes | grep -F "$HOME/" | grep -v '^-'; then
+    print -u2 "The commits contain the paths above, the repository is public."
+    exit 1
+  fi
+  # A tag leads to a commit.
+  if [[ $(git rev-parse "$commit^{commit}") != $(git rev-parse HEAD) ]]; then
     print -u2 "Only the checked out commit can be checked. Switch to what you are pushing."
     exit 1
   fi
@@ -20,4 +26,9 @@ if [[ -n $(git status --porcelain) ]]; then
   print -u2 "Commit or put away your changes first, the check looks at the files as they are."
   exit 1
 fi
+head=$(git rev-parse HEAD)
 scripts/check.sh < /dev/null
+if [[ -n $(git status --porcelain) || $(git rev-parse HEAD) != $head ]]; then
+  print -u2 "The files changed during the checks. Push again."
+  exit 1
+fi

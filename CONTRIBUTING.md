@@ -28,7 +28,7 @@ Please run `scripts/check.sh` before a pull request. To have it run by itself be
 git config core.hooksPath .githooks
 ```
 
- [docs/architecture.md](docs/architecture.md) explains
+[docs/architecture.md](docs/architecture.md) explains
 where things are.
 
 ### Test of the whole application

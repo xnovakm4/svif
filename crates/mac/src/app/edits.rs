@@ -28,6 +28,8 @@ pub struct Playing {
 
 /// How the photo and its video change into each other.
 const BLEND: f64 = 0.22;
+/// How long a video may take to open, for example from a disk that sleeps or from the network.
+const PATIENCE: f64 = 60.0;
 
 impl Model {
     pub(super) fn edit(&self, id: FileId) -> Edit {
@@ -606,7 +608,11 @@ impl App {
     fn play_file(&'static self, id: FileId, file: PathBuf, copy: bool) {
         let wanted = {
             let m = self.m.borrow();
-            m.visible && !m.grid && m.crop.is_none() && m.shown.as_ref().is_some_and(|s| s.key.0 == id)
+            m.visible
+                && !m.grid
+                && m.crop.is_none()
+                && m.slide_at.is_none()
+                && m.shown.as_ref().is_some_and(|s| s.key.0 == id)
         };
         let url = files::url(&file).filter(|_| wanted && !self.is_playing());
         let Some(url) = url else {
@@ -672,23 +678,24 @@ impl App {
             ending: false,
         });
         self.sync_motion();
-        self.start_video(serial, now() + 4.0);
+        self.start_video(serial, now() + PATIENCE, None);
     }
 
     /// Runs the video once its first picture is ready, so that the sound does not come first.
-    fn start_video(&'static self, serial: u64, limit: f64) {
+    /// `opened` is when the file was ready, its picture has to come soon after.
+    fn start_video(&'static self, serial: u64, limit: f64, opened: Option<f64>) {
         let state = self
             .playing
             .borrow()
             .as_ref()
             .filter(|p| p.serial == serial && !p.ending)
             .map(|p| unsafe {
-                let failed = p
-                    .player
-                    .currentItem()
-                    .is_none_or(|i| i.status() == AVPlayerItemStatus::Failed);
+                let status = p.player.currentItem().map(|i| i.status());
+                let ready = status == Some(AVPlayerItemStatus::ReadyToPlay);
+                let failed = status.is_none_or(|s| s == AVPlayerItemStatus::Failed);
                 (
-                    failed || now() > limit,
+                    failed || now() > limit || opened.is_some_and(|t| now() > t + 4.0),
+                    ready,
                     p.layer.isReadyForDisplay(),
                     p.player.clone(),
                     p.layer.clone(),
@@ -700,11 +707,19 @@ impl App {
                 self.stop_video();
                 self.message(tr().video_failed, false);
             }
-            Some((_, true, player, layer)) => {
+            Some((_, _, true, player, layer)) => {
                 unsafe { player.play() };
                 blend(&layer, 1.0);
             }
-            _ => after(0.02, move |a| a.start_video(serial, limit)),
+            Some((_, ready, ..)) => {
+                let opened = opened.or(ready.then(now));
+                let wait = if ready || limit - now() > PATIENCE - 1.0 {
+                    0.02
+                } else {
+                    0.1
+                };
+                after(wait, move |a| a.start_video(serial, limit, opened))
+            }
         }
     }
 

@@ -347,17 +347,26 @@ impl Top {
 
     pub fn layout(&self, screen: NSSize, safe_top: f64) {
         self.room.set((screen, safe_top));
-        self.fit();
+        self.fit(false);
         self.strip
             .set_current(self.strip.ivars().current.get(), true, false);
     }
 
-    /// As wide as the thumbnails need, when there is place for them.
-    pub fn fit(&self) {
+    /// As wide as the thumbnails need, when there is place for them. With `only_wider` nothing
+    /// moves away from under the cursor.
+    pub fn fit(&self, only_wider: bool) {
         let (screen, safe_top) = self.room.get();
         let most = screen.width - 2.0 * GAP;
         let need = self.strip.ivars().strip.borrow().content() + 32.0;
-        let w = need.max(LEAST).min(most).round();
+        let now = self.island.content.frame().size.width;
+        let least = if only_wider { LEAST.max(now) } else { LEAST };
+        let w = need.max(least).min(most).round();
+        if w == now && self.strip.frame().size.width == w - 32.0 {
+            let x = ((screen.width - w) / 2.0).round();
+            return self
+                .slide
+                .place(NSPoint::new(x, safe_top + GAP), NSPoint::new(x, -HEIGHT - 60.0));
+        }
         self.island.resize(w, HEIGHT);
         self.pin.setFrameOrigin(NSPoint::new(w - 14.0 - 28.0, 10.0));
         self.strip.setFrame(rect(16.0, 38.0, w - 32.0, 86.0));

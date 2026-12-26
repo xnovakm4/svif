@@ -263,9 +263,9 @@ pub struct App {
     apps: RefCell<Vec<PathBuf>>,
     /// Requests to copy the image, only the last one counts.
     copies: Cell<u32>,
-    /// When the mouse last moved over the window, by the events.
-    mouse_at: Cell<f64>,
-    /// Until when the application looks for the cursor by itself, and the next time.
+    /// The last change of the window, and how many movements of the mouse came since then.
+    moves: Cell<(f64, u32)>,
+    /// Since when the application looks for the cursor by itself, and the next time.
     look: Cell<Option<(f64, f64)>>,
 }
 
@@ -468,7 +468,7 @@ impl App {
             awake: RefCell::new(None),
             apps: RefCell::new(vec![]),
             copies: Cell::new(0),
-            mouse_at: Cell::new(0.0),
+            moves: Cell::new((0.0, 0)),
             look: Cell::new(None),
         };
         a.apply_blur();
@@ -960,6 +960,7 @@ impl App {
         self.ui.browser.layout(size);
         self.ui.help.layout(size);
         self.ui.hud.place(size, self.ui.bottom.slide.open.get());
+        self.place_over_photo();
     }
 
     fn show_window(&'static self) {
@@ -1117,6 +1118,7 @@ impl App {
         let best = self.loader.best(id);
         let broken = best.is_none() && self.loader.is_broken(id);
         let key = best.as_ref().map(|b| b.0);
+        let mut other = true;
         let changed = {
             let mut m = self.m.borrow_mut();
             let m = &mut *m;
@@ -1139,6 +1141,7 @@ impl App {
                     }
                     m.refined = None;
                     m.shown = Some(Shown { key, picture });
+                    other = new;
                     true
                 }
                 // The previous image stays until this one is ready, unless it never will be.
@@ -1148,7 +1151,12 @@ impl App {
         };
         if changed {
             self.loader.set_shown(key);
-            self.view_changed(event);
+            if other {
+                self.view_changed(event);
+            } else {
+                // Only a better version, a video over it goes on.
+                self.picture_changed(event);
+            }
         }
         if broken {
             let big = self.loader.is_too_big(id);
@@ -1190,6 +1198,11 @@ impl App {
     /// The image or its placement changed because of one event: draw now.
     fn view_changed(&'static self, event: f64) {
         self.stop_video();
+        self.picture_changed(event);
+    }
+
+    /// The same image in the same place, only its pixels are different.
+    fn picture_changed(&'static self, event: f64) {
         self.draw_crop();
         self.draw(event);
         self.touch();
@@ -1336,7 +1349,7 @@ impl App {
                     m.developed = Some((key, d));
                     m.refined = None;
                 }
-                a.view_changed(0.0);
+                a.picture_changed(0.0);
             });
         });
     }
@@ -1542,6 +1555,9 @@ impl App {
     }
 
     fn sync_panels(&'static self) {
+        if !self.ui.top.slide.open.get() {
+            self.ui.top.fit(false);
+        }
         // The thumbnails take or give back their place above the image.
         if self.m.borrow().windowed && self.m.borrow().visible {
             let before = self.m.borrow().display.clone();
@@ -1713,7 +1729,12 @@ impl App {
 
     /// The widths of thumbnails are known only after they are read.
     fn fit_strip(&'static self) {
-        self.ui.top.fit();
+        let hot = self.m.borrow().panels.hot() == Some(Edge::Top);
+        let at = self.m.borrow().cursor;
+        let slide = &self.ui.top.slide;
+        self.ui
+            .top
+            .fit(hot || slide.open.get() && slide.frame().contains(at));
         self.place_adjust();
         self.place_over_photo();
     }
@@ -1907,11 +1928,15 @@ impl App {
             .place(under(0.0, 14.0 + self.ui.text.view.frame().size.width));
         let mut x = size.width - ui::GAP - motion::SIDE;
         let y = under(x, size.width) + ui::GAP;
-        let adjust = &self.ui.adjust.slide;
-        if adjust.open.get() && adjust.frame().y < y + motion::SIDE {
-            x = adjust.frame().x - ui::GAP - motion::SIDE;
+        for s in [&self.ui.adjust.slide, &self.ui.right.slide] {
+            let f = s.frame();
+            if s.open.get() && f.y < y + motion::SIDE && f.bottom() > y {
+                x = x.min(f.x - ui::GAP - motion::SIDE);
+            }
         }
         self.ui.motion.view.setFrameOrigin(NSPoint::new(x, y));
+        let seen = !self.ui.motion.view.isHidden();
+        self.m.borrow_mut().panels.keep_out = seen.then(|| Rect::new(x, y, motion::SIDE, motion::SIDE));
     }
 
     /// The button is there whenever the photo has a video.
@@ -1922,10 +1947,10 @@ impl App {
             let info = m.list.current().and_then(|c| m.infos.get(&c.id));
             free && info.is_some_and(|i| i.motion.is_some())
         };
-        self.place_over_photo();
         let b = &self.ui.motion;
         b.set_playing(self.is_playing(), on && !b.view.isHidden() && !reduce_motion());
         b.view.setHidden(!on);
+        self.place_over_photo();
     }
 
     fn sync_bottom(&'static self) {
@@ -2692,39 +2717,65 @@ impl App {
 
     /// After a change of the window the system may not report the mouse for a while, and panels
     /// would not open. Until its events come, the cursor is looked for.
-    fn look_for_mouse(&self) {
-        self.mouse_at.set(0.0);
-        self.look.set(Some((now() + 60.0, now())));
+    fn look_for_mouse(&'static self) {
+        self.moves.set((now(), 0));
+        self.look.set(Some((now(), now())));
+        // Where the cursor rests now, so that the first change is known to be a movement.
+        if let Some(p) = self.cursor_place(false).filter(|_| !self.m.borrow().windowed) {
+            self.pointer_at(now(), p, NSEvent::pressedMouseButtons() != 0);
+        }
+        self.arm();
+    }
+
+    /// Nobody sees the window any more.
+    pub fn out_of_sight(&'static self) {
+        self.stop_slides();
+        self.stop_video();
     }
 
     fn look(&'static self) {
         let t = now();
-        let Some((end, _)) = self.look.get() else { return };
+        let Some((start, _)) = self.look.get() else { return };
         let full = {
             let m = self.m.borrow();
             m.visible && !m.windowed
         };
-        if t > end || !full || self.mouse_at.get() > 0.0 {
+        // One event may be a late one from the time before.
+        let reported = self.moves.get().1 >= 3;
+        if t > start + 20.0 || !full || reported || !self.has_keyboard() {
             return self.look.set(None);
         }
-        let at = self.cursor_place();
+        let at = self.cursor_place(true);
         let moved = at.is_some_and(|p| p != self.m.borrow().cursor);
-        self.look.set(Some((end, t + if moved { 0.016 } else { 0.05 })));
+        let wait = match t - start {
+            _ if moved => 0.016,
+            s if s < 3.0 => 0.05,
+            _ => 0.25,
+        };
+        self.look.set(Some((start, t + wait)));
         if let Some(p) = at.filter(|_| moved) {
             self.pointer_at(t, p, NSEvent::pressedMouseButtons() != 0);
             self.hover_tip(p);
         }
     }
 
-    /// The cursor over our window, when nothing else has the keyboard.
-    fn cursor_place(&self) -> Option<Point> {
+    fn has_keyboard(&self) -> bool {
+        #[cfg(feature = "selftest")]
+        if crate::selftest::hidden() {
+            return true;
+        }
+        self.ui.window.isKeyWindow()
+    }
+
+    /// The cursor over our window, with `key` only when nothing else has the keyboard.
+    fn cursor_place(&self, key: bool) -> Option<Point> {
         #[cfg(feature = "selftest")]
         if crate::selftest::hidden() {
             return crate::selftest::CURSOR.get();
         }
         let w = &self.ui.window;
         let at = NSEvent::mouseLocation();
-        if !w.isKeyWindow() || !ui::from_ns(w.frame()).contains(ui::point(at)) {
+        if key && !self.has_keyboard() || !ui::from_ns(w.frame()).contains(ui::point(at)) {
             return None;
         }
         let p = w.convertPointFromScreen(at);
@@ -2745,7 +2796,10 @@ impl App {
     }
 
     pub fn mouse_moved(&'static self, e: &NSEvent) {
-        self.mouse_at.set(now());
+        let (since, n) = self.moves.get();
+        if e.r#type() == NSEventType::MouseMoved && e.timestamp() > since {
+            self.moves.set((since, n.saturating_add(1)));
+        }
         self.hover_tip(self.at(e));
         self.pointer_at(e.timestamp(), self.at(e), NSEvent::pressedMouseButtons() != 0);
         self.ui
@@ -3097,7 +3151,14 @@ define_class!(
         fn active(&self, _n: &NSNotification) {
             // Opening a file activates first and hands the file over a moment later.
             with(|a| a.apply_blur());
-            after(0.1, |a| if a.m.borrow().visible { a.relist() } else { a.come_back() });
+            after(0.1, |a| {
+                if a.m.borrow().visible {
+                    a.look_for_mouse();
+                    a.relist()
+                } else {
+                    a.come_back()
+                }
+            });
         }
 
         #[unsafe(method(applicationDidResignActive:))]
@@ -3107,7 +3168,7 @@ define_class!(
 
         #[unsafe(method(applicationDidHide:))]
         fn hidden(&self, _n: &NSNotification) {
-            with(|a| a.stop_slides());
+            with(|a| a.out_of_sight());
         }
 
         #[unsafe(method(applicationDidChangeScreenParameters:))]

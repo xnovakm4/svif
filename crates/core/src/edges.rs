@@ -138,6 +138,8 @@ pub struct Panels {
     guard_until: f64,
     last: Option<(f64, Point)>,
     down: bool,
+    /// Something to click near an edge, panels must not open over it.
+    pub keep_out: Option<Rect>,
 }
 
 impl Panels {
@@ -194,6 +196,7 @@ impl Panels {
         let hit = self.map.hit(p, cfg);
         self.candidate = match hit {
             _ if still => None,
+            _ if self.keep_out.is_some_and(|r| r.contains(p)) => None,
             Some((edge, _)) if self.is_open(edge) => None,
             Some((edge, shared)) => match self.candidate {
                 Some(c)
@@ -469,6 +472,20 @@ mod tests {
         assert!(!p.tick(2.34, &cfg), "guard");
         // The cursor rests at the edge, nothing else comes from it.
         assert!(p.tick(2.35, &cfg));
+    }
+
+    #[test]
+    fn button_near_an_edge() {
+        let (mut p, cfg) = panels(0);
+        p.keep_out = Some(Rect::new(3388., 400., 40., 40.));
+        for (y, open) in [(420., false), (500., true)] {
+            for i in 0..5 {
+                let at = Point::new(3410. + i as f64, y);
+                p.mouse_moved(1.0 + y + i as f64 * 0.02, at, false, None, &cfg);
+            }
+            p.tick(2.0 + y, &cfg);
+            assert_eq!(p.is_open(Edge::Right), open);
+        }
     }
 
     #[test]

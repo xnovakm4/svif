@@ -18,5 +18,8 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 step "Tests"
 cargo test --locked --workspace
 step "Application"
-scripts/bundle.sh
+# Not into dist: Finder would offer a second Svif next to the installed one.
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+SVIF_DIST=$tmp scripts/bundle.sh
 print -P "%BAll checks passed.%b"

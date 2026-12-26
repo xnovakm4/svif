@@ -1,5 +1,5 @@
 #!/bin/zsh
-# Builds dist/Svif.app. Nothing outside of this project is touched.
+# Builds dist/Svif.app, or Svif.app in the folder from $SVIF_DIST. Nothing outside of this project is touched.
 #
 # Signing: a certificate named "Svif Local Signing" (or $SVIF_SIGN_IDENTITY) from the Keychain
 # when there is one, otherwise an ad-hoc signature with a requirement that stays the same.
@@ -16,7 +16,7 @@ if grep -qaF "$HOME" target/release/svif; then
   exit 1
 fi
 
-app=dist/Svif.app
+app=${SVIF_DIST:-$PWD/dist}/Svif.app
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp target/release/svif "$app/Contents/MacOS/svif"
@@ -54,4 +54,4 @@ else
   codesign --force --sign - --identifier "$id" -r="designated => identifier \"$id\"" "$app"
 fi
 codesign --verify --strict "$app"
-print "Done: $PWD/$app"
+print "Done: $app"
