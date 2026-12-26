@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6.2
+
+- Svif is signed with a certificate of its own, the same for all following versions. macOS may ask for access to folders
+  once more after this update, and should not ask again after the next ones.
+
 ## 0.6.1
 
 - The dot of a changed photo shows in the thumbnails right after a change of light and colors.
