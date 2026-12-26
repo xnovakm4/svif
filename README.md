@@ -57,9 +57,11 @@ even after a restart.
 - No account and no tracking. The network is used [only for updates](docs/usage.md#privacy)
 - English and Czech, another language is [one text file](docs/translating.md)
 
-| Browser | Crop |
+| Browser with changed photos marked | Light and colors, history of steps |
 |---|---|
-| ![Folder tree and thumbnails](docs/images/browser.jpg) | ![Cropping to 4:3](docs/images/crop.jpg) |
+| ![Folder tree and thumbnails, four photos have an orange dot](docs/images/browser.jpg) | ![Panel with sliders and a curve, list of steps on the left](docs/images/light.jpg) |
+| **Crop** | **Drawing** |
+| ![Cropping to 4:3](docs/images/crop.jpg) | ![An arrow, a circle and a text over the photo](docs/images/drawing.jpg) |
 
 ## Install
 
