@@ -164,5 +164,13 @@ description. Svif reads the file when it starts, a new language also applies aft
 
 ## Privacy
 
-Svif goes to the network only when you choose **Check for Updates…**. It asks GitHub for the latest release and
-sends nothing about you or your photos.
+Svif goes to the network only for its own updates:
+
+- An installed Svif asks GitHub for the latest release, at most once a day and shortly after you open or return to it.
+  When there is a new one, a short message offers it, and again after a week. Settings → **Look for Updates
+  Automatically** turns this off.
+- **Check for Updates…** asks right away.
+- The new version is downloaded only after you choose **Update**.
+
+The request says nothing about you, your photos or your version of Svif. As with any web page, GitHub sees the IP address of
+your network. What Svif remembers about its updates is in `~/Library/Application Support/Svif/updates.txt`.

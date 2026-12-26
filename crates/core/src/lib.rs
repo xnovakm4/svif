@@ -18,4 +18,5 @@ pub mod retouch;
 pub mod scroll;
 pub mod store;
 pub mod strip;
+pub mod update;
 pub mod viewport;

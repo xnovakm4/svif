@@ -68,6 +68,7 @@ fn settings(parent: &NSMenu, mtm: MainThreadMarker) {
     plain(&s, &fill(tr().memory, &[("n", &8)]), Memory8);
     rule(&s, mtm);
     plain(&s, tr().blur, Blur);
+    plain(&s, tr().update_auto, AutoUpdate);
     rule(&s, mtm);
     languages(&s, mtm);
     rule(&s, mtm);
@@ -282,8 +283,20 @@ pub fn main_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
     bar
 }
 
+/// The name of the command, or the new version when one is known.
+pub fn update_name(new: Option<&str>) -> String {
+    match new {
+        Some(v) => more(&fill(tr().update_to, &[("version", &v)])),
+        None => more(tr().update),
+    }
+}
+
 pub fn context_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
     let m = NSMenu::new(mtm);
+    if let Some(v) = crate::app::with(|a| a.new_version()).flatten() {
+        plain(&m, &update_name(Some(&v)), Update);
+        rule(&m, mtm);
+    }
     plain(&m, tr().show_in_window, Window);
     plain(&m, tr().browser, Grid);
     plain(&m, tr().details, PhotoText);

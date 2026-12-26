@@ -41,7 +41,10 @@ You need a Mac with Apple silicon and macOS 14 or newer. So far Svif has been te
 3. In the Svif menu choose **Install…** (the menu is visible in the window, press Enter).
 
 The same menu has **Check for Updates…** and **Open Files with Svif…**, where you choose the types
-to open with a double click. Svif never changes these settings and never goes to the network by itself.
+to open with a double click. Svif never changes these settings by itself.
+
+Once a day an installed Svif asks GitHub whether there is a new version. It only offers it, nothing is downloaded or
+installed until you agree. Turn it off in Settings → **Look for Updates Automatically**.
 
 ## The most useful keys
 

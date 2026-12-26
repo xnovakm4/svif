@@ -343,7 +343,7 @@ impl PhotoText {
 pub struct Hud {
     island: Island,
     label: Retained<NSTextField>,
-    allow: Retained<Button>,
+    button: Retained<Button>,
     visible: Cell<bool>,
     screen: Cell<NSSize>,
     raised: Cell<bool>,
@@ -355,21 +355,20 @@ impl Hud {
         island.view.pass_clicks();
         island.view.setAlphaValue(0.0);
         let label = label(mtm, &digits(15.0, Weight::Medium), &ink());
-        let allow = Button::new(
+        let button = Button::new(
             mtm,
             Look::Accent,
             "",
             Command::Allow,
             tr().allow_what,
-            rect(0.0, 0.0, text_width(tr().allow, Look::Accent).max(84.0), 30.0),
+            rect(0.0, 0.0, 84.0, 30.0),
         );
-        allow.set_text(tr().allow);
         island.content.addSubview(&label);
-        island.content.addSubview(&allow);
+        island.content.addSubview(&button);
         Hud {
             island,
             label,
-            allow,
+            button,
             visible: Cell::new(false),
             screen: Default::default(),
             raised: Cell::new(false),
@@ -383,21 +382,34 @@ impl Hud {
         self.island.set_blur(on);
     }
 
-    pub fn show(&self, text: &str, button: bool) {
+    /// `button` is what the user can do about it.
+    pub fn show(&self, text: &str, button: Option<Command>) {
         set_text(&self.label, text);
-        self.allow.setHidden(!button);
+        self.button.setHidden(button.is_none());
+        if let Some(c) = button {
+            let (name, what) = match c {
+                Command::Update => (more(tr().update_show), tr().update),
+                _ => (tr().allow.to_string(), tr().allow_what),
+            };
+            self.button.setTag(c.tag());
+            self.button.set_text(&name);
+            self.button.set_help(what);
+            self.button
+                .setFrameSize(NSSize::new(text_width(&name, Look::Accent).max(84.0), 30.0));
+        }
+        let button = button.is_some();
         self.label.sizeToFit();
         let s = self.label.frame().size;
         let h = if button { 46.0 } else { 37.0 };
         let extra = if button {
-            self.allow.frame().size.width + 8.0
+            self.button.frame().size.width + 8.0
         } else {
             0.0
         };
         self.island.resize((s.width + 24.0 + extra).ceil(), h);
         self.label
             .setFrameOrigin(NSPoint::new(12.0, ((h - s.height) / 2.0).round()));
-        self.allow.setFrameOrigin(NSPoint::new(s.width + 24.0, 8.0));
+        self.button.setFrameOrigin(NSPoint::new(s.width + 24.0, 8.0));
         self.place(self.screen.get(), self.raised.get());
         self.visible.set(true);
         self.island.view.setAlphaValue(1.0);
@@ -430,6 +442,16 @@ impl Hud {
         } else {
             self.island.view.setAlphaValue(0.0);
         }
+    }
+
+    /// The text and where the button is on the screen.
+    #[cfg(feature = "selftest")]
+    pub fn for_test(&self) -> Option<(String, NSRect)> {
+        let b = &self.button;
+        (self.visible.get() && !b.isHidden()).then(|| {
+            let r = b.convertRect_toView(b.bounds(), None);
+            (self.label.stringValue().to_string(), r)
+        })
     }
 
     /// `raised`: the lower panel is visible, so the message goes above it.

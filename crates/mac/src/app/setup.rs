@@ -4,6 +4,7 @@ use super::*;
 use crate::ui::widgets::ns;
 use objc2_uniform_type_identifiers::UTType;
 use svif_core::lang::{fill, tr};
+use svif_core::update::{Updates, Version, version};
 
 const ID: &str = "cz.svif.viewer";
 const REPOSITORY: &str = "https://github.com/xnovakm4/svif";
@@ -41,6 +42,12 @@ fn place() -> PathBuf {
     std::env::home_dir()
         .unwrap_or_default()
         .join("Applications/Svif.app")
+}
+
+/// The path for the user, with ~ for the home folder.
+fn short(p: &Path) -> String {
+    let s = NSString::from_str(&p.to_string_lossy());
+    s.stringByAbbreviatingWithTildeInPath().to_string()
 }
 
 fn is_installed(p: &Path) -> bool {
@@ -112,19 +119,103 @@ fn run(program: &str, args: &[&std::ffi::OsStr]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
 
-/// "v1.2.3" or "1.2.3".
-fn version(s: &str) -> Option<[u32; 3]> {
-    let mut p = s
-        .strip_prefix('v')
-        .unwrap_or(s)
-        .split('.')
-        .map(|x| x.parse().ok());
-    let v = [p.next()??, p.next()??, p.next()??];
-    p.next().is_none().then_some(v)
+fn running() -> Version {
+    version(env!("CARGO_PKG_VERSION")).unwrap_or_default()
+}
+
+/// The version of a bundle on the disk. The system remembers the one from the start, so the
+/// file is read.
+fn version_of(app: &Path) -> Option<Version> {
+    let os = std::ffi::OsStr::new;
+    let shown = run(
+        "/usr/bin/plutil",
+        &[
+            os("-extract"),
+            os("CFBundleShortVersionString"),
+            os("raw"),
+            app.join("Contents/Info.plist").as_os_str(),
+        ],
+    )?;
+    version(&shown)
+}
+
+/// The installed version, which is newer than the running one after an update without a switch.
+fn present() -> Version {
+    let installed = bundle().filter(|p| is_installed(p)).and_then(|p| version_of(&p));
+    installed.unwrap_or_default().max(running())
+}
+
+fn seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn remembered(file: &Path) -> Updates {
+    Updates::parse(&std::fs::read_to_string(file).unwrap_or_default())
+}
+
+/// Changes what is remembered. More Svifs may run, so it is always read again. Worker threads
+/// only.
+fn remember(file: &Path, f: impl FnOnce(&mut Updates)) -> Updates {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut u = remembered(file);
+    f(&mut u);
+    let new = file.with_extension(format!("{}.tmp", std::process::id()));
+    let done = file.parent().is_none_or(|d| std::fs::create_dir_all(d).is_ok())
+        && std::fs::write(&new, u.to_text()).is_ok()
+        && std::fs::rename(&new, file).is_ok();
+    if !done {
+        let _ = std::fs::remove_file(&new);
+    }
+    u
+}
+
+/// Looks for a new version when it is time. Returns the one that is newer than `have`, and
+/// whether to speak about it. When nothing can be remembered, nothing is asked, because that
+/// would happen again with every start.
+fn look(
+    file: &Path,
+    have: Version,
+    now: u64,
+    latest: impl FnOnce() -> Result<String, String>,
+) -> (Option<Version>, bool) {
+    let mut u = remembered(file);
+    if u.is_due(now) {
+        remember(file, |u| u.tried = now);
+        if remembered(file).tried == now
+            && let Some(v) = latest().ok().and_then(|t| version(&t))
+        {
+            u = remember(file, |u| u.answered(v, now));
+        }
+    }
+    (u.newer(have), u.to_offer(have, now).is_some())
+}
+
+/// What the running application knows about updates.
+#[derive(Default)]
+pub(super) struct State {
+    looking: bool,
+    /// Being downloaded and installed.
+    working: bool,
+    new: Option<Version>,
+}
+
+fn show(v: Version) -> String {
+    format!("{}.{}.{}", v[0], v[1], v[2])
 }
 
 /// The latest release. Nothing about the user or the computer is sent.
 fn latest() -> Result<String, String> {
+    #[cfg(feature = "selftest")]
+    return std::env::var("SVIF_LATEST").map_err(|_| tr().update_no_answer.into());
+    #[cfg(not(feature = "selftest"))]
+    ask_github()
+}
+
+#[cfg_attr(feature = "selftest", allow(dead_code))]
+fn ask_github() -> Result<String, String> {
     let url = format!("{REPOSITORY}/releases/latest");
     let end = run(
         "/usr/bin/curl",
@@ -177,21 +268,13 @@ fn download(tag: &str, dir: &Path) -> Result<PathBuf, String> {
     )
     .ok_or(tr().download_broken)?;
     let app = out.join("Svif.app");
-    let shown = run(
-        "/usr/bin/plutil",
-        &[
-            os("-extract"),
-            os("CFBundleShortVersionString"),
-            os("raw"),
-            app.join("Contents/Info.plist").as_os_str(),
-        ],
-    );
     let whole = run(
         "/usr/bin/codesign",
         &[os("--verify"), os("--strict"), os("--deep"), app.as_os_str()],
     );
     if identifier(&app).as_deref() != Some(ID)
-        || shown.as_deref().and_then(version) != version(tag)
+        || version_of(&app).is_none()
+        || version_of(&app) != version(tag)
         || whole.is_none()
     {
         return Err(tr().download_wrong.into());
@@ -234,7 +317,7 @@ impl App {
             return self.message(tr().install_only_app, false);
         };
         if is_installed(&from) {
-            return self.note(tr().installed_already, &from.display().to_string());
+            return self.note(tr().installed_already, &short(&from));
         }
         let to = place();
         let me = std::process::id() as i32;
@@ -252,7 +335,7 @@ impl App {
             } else {
                 tr().install_note
             },
-            &[("folder", &to.parent().unwrap_or(&to).display())],
+            &[("folder", &short(to.parent().unwrap_or(&to)))],
         )));
         a.addButtonWithTitle(&ns(tr().install));
         a.addButtonWithTitle(&ns(tr().cancel))
@@ -272,19 +355,119 @@ impl App {
         });
     }
 
+    fn updates_file(&self) -> PathBuf {
+        self.settings.with_file_name("updates.txt")
+    }
+
+    pub fn new_version(&self) -> Option<String> {
+        self.m.borrow().updates.new.map(show)
+    }
+
+    pub(super) fn toggle_update_check(&'static self) {
+        let on = !self.cfg(|c| c.update_check);
+        self.configure(move |c| c.update_check = on);
+        if on {
+            self.watch_updates();
+        }
+    }
+
+    /// Once a day asks for the latest version, without a word when there is nothing new. Only
+    /// an installed Svif does it, that is the one that can be replaced.
+    pub(super) fn watch_updates(&'static self) {
+        let test = cfg!(feature = "selftest") && std::env::var_os("SVIF_LATEST").is_some();
+        if !test && (cfg!(feature = "selftest") || !bundle().is_some_and(|p| is_installed(&p))) {
+            return;
+        }
+        {
+            let mut m = self.m.borrow_mut();
+            let m = &mut *m;
+            if !m.cfg.update_check || m.updates.working || std::mem::replace(&mut m.updates.looking, true) {
+                return;
+            }
+        }
+        let file = self.updates_file();
+        in_background(move || {
+            let (new, speak) = look(&file, present(), seconds(), latest);
+            on_main(move |a| {
+                let on = {
+                    let mut m = a.m.borrow_mut();
+                    m.updates.looking = false;
+                    let on = m.cfg.update_check && !m.updates.working;
+                    if on {
+                        m.updates.new = new;
+                    }
+                    on
+                };
+                if let Some(v) = new.filter(|_| on && speak && a.may_speak()) {
+                    a.say(
+                        &fill(tr().update_found, &[("version", &show(v))]),
+                        Some(Command::Update),
+                        12.0,
+                    );
+                    in_background(move || {
+                        remember(&file, |u| u.offered = seconds());
+                    });
+                }
+            });
+        });
+    }
+
+    /// The text and the button of the message, when it is there.
+    #[cfg(feature = "selftest")]
+    pub fn updates_for_test(&'static self, look: bool) -> (Option<(String, NSRect)>, PathBuf) {
+        if look {
+            self.watch_updates();
+        }
+        (self.ui.hud.for_test(), self.updates_file())
+    }
+
+    /// Nobody is in the middle of something. Otherwise it waits for the next time.
+    fn may_speak(&self) -> bool {
+        let m = self.m.borrow();
+        m.visible
+            && m.is_free()
+            && !m.adjusting
+            && m.slide_at.is_none()
+            && m.hud_until.is_none()
+            && self.playing.borrow().is_none()
+            && self.ui.window.attachedSheet().is_none()
+    }
+
     pub(super) fn ask_update(&'static self) {
+        if self.m.borrow().updates.working {
+            return self.say(tr().update_loading, None, 5.0);
+        }
         self.message(tr().update_checking, false);
-        in_background(|| {
+        let file = self.updates_file();
+        in_background(move || {
             let r = latest();
-            on_main(move |a| match r {
-                Err(e) => a.message(&e, false),
-                Ok(tag) if version(&tag) <= version(env!("CARGO_PKG_VERSION")) => {
-                    a.message(
+            let have = present();
+            if let Some(v) = r.as_ref().ok().and_then(|t| version(t)) {
+                let now = seconds();
+                remember(&file, |u| {
+                    u.answered(v, now);
+                    u.offered = now;
+                });
+            }
+            on_main(move |a| {
+                if !a.m.borrow().visible {
+                    return;
+                }
+                let tag = match r {
+                    Ok(t) => t,
+                    Err(e) => return a.message(&e, false),
+                };
+                let new = version(&tag).filter(|v| *v > have);
+                a.m.borrow_mut().updates.new = new;
+                match (new, bundle()) {
+                    (Some(_), _) => a.offer(tag),
+                    // Installed already, only this one is still the old one.
+                    (None, Some(p)) if have > running() => a.installed(p),
+                    _ => a.message(
                         &fill(tr().update_none, &[("version", &env!("CARGO_PKG_VERSION"))]),
                         false,
-                    );
+                    ),
                 }
-                Ok(tag) => a.offer(tag),
             });
         });
     }
@@ -298,17 +481,29 @@ impl App {
         )));
         a.setInformativeText(&NSString::from_str(&fill(
             tr().update_note,
-            &[("version", &env!("CARGO_PKG_VERSION")), ("path", &to.display())],
+            &[("version", &env!("CARGO_PKG_VERSION")), ("path", &short(&to))],
         )));
         a.addButtonWithTitle(&ns(tr().update_apply));
-        a.addButtonWithTitle(&ns(tr().cancel))
+        a.addButtonWithTitle(&ns(tr().later))
             .setKeyEquivalent(ns_string!("\u{1b}"));
+        a.addButtonWithTitle(&ns(tr().update_skip));
+        let file = self.updates_file();
         self.sheet(&a, move |i| {
+            if i == 2 {
+                let (file, v) = (file.clone(), version(&tag));
+                in_background(move || {
+                    remember(&file, |u| u.skipped = v);
+                });
+            }
             if i != 0 {
                 return;
             }
             let (tag, to) = (tag.clone(), to.clone());
-            with(|a| a.say(tr().update_loading, false, 300.0));
+            let busy = with(|a| std::mem::replace(&mut a.m.borrow_mut().updates.working, true));
+            if busy != Some(false) {
+                return;
+            }
+            with(|a| a.say(tr().update_loading, None, 300.0));
             in_background(move || {
                 let dir = std::env::temp_dir().join(format!("svif-update-{}", std::process::id()));
                 let _ = std::fs::remove_dir_all(&dir);
@@ -316,8 +511,12 @@ impl App {
                 let _ = std::fs::remove_dir_all(&dir);
                 on_main(move |a| {
                     a.ui.hud.hide(false);
+                    a.m.borrow_mut().updates.working = false;
                     match r {
-                        Ok(()) => a.installed(to),
+                        Ok(()) => {
+                            a.m.borrow_mut().updates.new = None;
+                            a.installed(to)
+                        }
                         Err(e) => a.note(tr().update_failed, &e),
                     }
                 });
@@ -330,7 +529,7 @@ impl App {
         a.setMessageText(&ns(tr().installed));
         a.setInformativeText(&NSString::from_str(&format!(
             "{}\n\n{}",
-            to.display(),
+            short(&to),
             tr().installed_note
         )));
         a.addButtonWithTitle(&ns(tr().switch));
@@ -513,12 +712,30 @@ mod tests {
     }
 
     #[test]
-    fn versions_are_compared_as_numbers() {
-        assert!(version("v0.10.0") > version("0.9.9"));
-        for bad in ["", "v1.2", "1.2.3.4", "latest", "1.2.x"] {
-            assert_eq!(version(bad), None);
-        }
+    fn looks_once_a_day_and_remembers() {
+        let d = std::env::temp_dir().join(format!("svif-look-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let file = d.join("Svif/updates.txt");
         assert!(version(env!("CARGO_PKG_VERSION")).is_some());
+        let have = [0, 5, 0];
+        let never = || -> Result<String, String> { panic!("asked too early") };
+        let t = 1_800_000_000;
+        let new = Some([0, 6, 0]);
+        // No answer is tried again soon, but not at once.
+        assert_eq!(look(&file, have, t, || Err("offline".into())), (None, false));
+        assert_eq!(look(&file, have, t + 60, never), (None, false));
+        assert_eq!(look(&file, have, t + 700, || Ok("v0.6.0".into())), (new, true));
+        // Not shown yet, so it is offered with the next start, without the network.
+        assert_eq!(look(&file, have, t + 800, never), (new, true));
+        remember(&file, |u| u.offered = t + 800);
+        assert_eq!(look(&file, have, t + 900, never), (new, false));
+        // Updated meanwhile.
+        assert_eq!(look(&file, [0, 6, 0], t + 900, never), (None, false));
+        assert_eq!(std::fs::read_dir(d.join("Svif")).unwrap().count(), 1);
+        // Where nothing can be written, nothing is asked.
+        std::fs::write(d.join("file"), "").unwrap();
+        assert_eq!(look(&d.join("file/updates.txt"), have, t, never), (None, false));
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     /// Needs the network: `cargo test release_can -- --ignored`
@@ -526,7 +743,7 @@ mod tests {
     #[ignore]
     fn release_can_be_downloaded_and_installed() {
         let d = std::env::temp_dir().join(format!("svif-release-{}", std::process::id()));
-        let app = download(&latest().unwrap(), &d).unwrap();
+        let app = download(&ask_github().unwrap(), &d).unwrap();
         install(&app, &d.join("Applications/Svif.app")).unwrap();
         assert_eq!(identifier(&d.join("Applications/Svif.app")).as_deref(), Some(ID));
         std::fs::remove_dir_all(d).unwrap();

@@ -227,6 +227,7 @@ pub fn start(a: &'static App) -> bool {
         "dialogs" => dialogs(&mut s),
         "adjust" => adjust(&mut s),
         "studio" => studio(&mut s),
+        "updates" => updates(&mut s),
         _ => {}
     }
     s.push(Box::new(|a| {
@@ -1737,6 +1738,96 @@ fn studio(s: &mut Vec<Step>) {
             "the text stayed with its photo",
         );
         a.run(Undo, 0.0);
+        0.1
+    }));
+}
+
+/// Offering a new version, which is `SVIF_LATEST`. Nothing is downloaded.
+fn updates(s: &mut Vec<Step>) {
+    use crate::command::Command::*;
+    const LOOK: f64 = 0.8;
+    s.push(Box::new(|a| {
+        let _ = std::fs::remove_file(a.updates_for_test(false).1);
+        // While the user is busy it waits.
+        key(a, 8, "c", false, false);
+        a.updates_for_test(true);
+        LOOK
+    }));
+    s.push(Box::new(|a| {
+        check(
+            a.updates_for_test(false).0.is_none(),
+            "it does not disturb cropping",
+        );
+        check(a.new_version().is_some(), "but it is known");
+        key(a, 53, "\u{1b}", false, false);
+        a.updates_for_test(true);
+        LOOK
+    }));
+    s.push(Box::new(|a| {
+        shoot(a, "offer");
+        let Some((text, r)) = a.updates_for_test(false).0 else {
+            check(false, "the new version is offered");
+            return 0.1;
+        };
+        check(true, format!("offered: {text}"));
+        let h = a.probe().frame.h;
+        let (x, y) = (
+            r.origin.x + r.size.width / 2.0,
+            h - r.origin.y - r.size.height / 2.0,
+        );
+        // A button follows the mouse by itself until it is released, so it is only checked
+        // that the click gets there.
+        let mtm = MainThreadMarker::new().unwrap();
+        let app = NSApplication::sharedApplication(mtm);
+        let w = app.windowWithWindowNumber(a.probe().window);
+        let hit = w
+            .and_then(|w| w.contentView())
+            .and_then(|v| v.hitTest(NSPoint::new(x, h - y)));
+        check(
+            hit.is_some_and(|v| {
+                v.downcast_ref::<NSButton>()
+                    .is_some_and(|b| b.tag() == Update.tag())
+            }),
+            "a click reaches its button",
+        );
+        a.run(Update, 0.0);
+        LOOK
+    }));
+    s.push(Box::new(|a| {
+        let sheet = a.open_sheet();
+        check(sheet.is_some(), "the question opens");
+        if let Some(w) = sheet {
+            shoot_window(w.windowNumber(), "question");
+        }
+        a.close_sheet();
+        LOOK
+    }));
+    s.push(Box::new(|a| {
+        a.updates_for_test(true);
+        LOOK
+    }));
+    s.push(Box::new(|a| {
+        check(a.updates_for_test(false).0.is_none(), "it is offered only once");
+        let text = std::fs::read_to_string(a.updates_for_test(false).1).unwrap_or_default();
+        check(text.contains("found = 9.9.9"), "it is remembered");
+        a.run(AutoUpdate, 0.0);
+        let _ = std::fs::remove_file(a.updates_for_test(false).1);
+        a.updates_for_test(true);
+        LOOK
+    }));
+    s.push(Box::new(|a| {
+        check(
+            !a.updates_for_test(false).1.exists(),
+            "nobody is asked when it is off",
+        );
+        a.run(AutoUpdate, 0.0);
+        LOOK
+    }));
+    s.push(Box::new(|a| {
+        check(
+            a.updates_for_test(false).1.exists(),
+            "and turning it on asks at once",
+        );
         0.1
     }));
 }

@@ -36,8 +36,8 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use svif_core::config::{Config, ScrollDevice};
 use svif_core::edges::{Edge, EdgeMap, Panels};
@@ -205,6 +205,7 @@ struct Model {
     retouched: Option<studio::Retouched>,
     /// Retouching goes on in the background.
     retouching: bool,
+    updates: setup::State,
     /// What waits for healing to find its sources.
     healed: Vec<Box<dyn FnOnce(&'static App)>>,
     /// Lines, shapes and texts as they were drawn last.
@@ -457,6 +458,7 @@ impl App {
             developed: None,
             retouched: None,
             retouching: false,
+            updates: Default::default(),
             healed: vec![],
             drawing: None,
             studio: None,
@@ -2083,15 +2085,19 @@ impl App {
     }
 
     fn hud(&'static self, text: &str) {
-        self.say(text, false, self.cfg(|c| c.hud_time));
+        self.say(text, None, self.cfg(|c| c.hud_time));
     }
 
     fn message(&'static self, text: &str, allow: bool) {
-        self.say(text, allow, if allow { 30.0 } else { READ_TIME });
+        self.say(
+            text,
+            allow.then_some(Command::Allow),
+            if allow { 30.0 } else { READ_TIME },
+        );
     }
 
-    fn say(&'static self, text: &str, allow: bool, seconds: f64) {
-        self.ui.hud.show(text, allow);
+    fn say(&'static self, text: &str, button: Option<Command>, seconds: f64) {
+        self.ui.hud.show(text, button);
         self.m.borrow_mut().hud_until = Some(now() + seconds);
         self.arm();
     }
@@ -2161,6 +2167,7 @@ impl App {
                 let on = !self.cfg(|c| c.panel_blur);
                 return self.configure(move |c| c.panel_blur = on);
             }
+            AutoUpdate => return self.toggle_update_check(),
             SettingsFile => return self.show_settings_file(),
             Allow => {
                 let u = ns_string!(
@@ -2529,6 +2536,10 @@ impl App {
         let Some(c) = Command::from_tag(i.tag()) else {
             return true;
         };
+        if c == Update {
+            let name = menu::update_name(self.new_version().as_deref());
+            i.setTitle(&NSString::from_str(&name));
+        }
         let m = self.m.borrow();
         // Shortcuts work in the whole application. In the Open panel they belong to its text.
         // The self test runs in a window that never gets the keyboard.
@@ -2552,6 +2563,7 @@ impl App {
             Memory4 => Some(m.cfg.memory_cap_gib == 4.0),
             Memory8 => Some(m.cfg.memory_cap_gib == 8.0),
             Blur => Some(m.cfg.panel_blur),
+            AutoUpdate => Some(m.cfg.update_check),
             PhotoText => Some(m.cfg.photo_text),
             Window => Some(m.windowed),
             Grid => Some(m.grid),
@@ -2582,7 +2594,7 @@ impl App {
             Undo => mine && m.can_undo(),
             Redo => mine && m.can_redo(),
             Open | WheelBrowses | WheelZooms | DeviceAuto | DeviceMouse | DeviceTrackpad | Memory2
-            | Memory4 | Memory8 | Blur | PhotoText | SettingsFile => true,
+            | Memory4 | Memory8 | Blur | AutoUpdate | PhotoText | SettingsFile => true,
             SortName | SortDate | SortSize | SortType | SortReverse | ShowAll | ShowPictures | ShowRaw
             | ShowDrawings => true,
             Window | Grid | Install | Update | FileTypes | Help | Find => m.visible && mine,
@@ -3260,6 +3272,8 @@ define_class!(
                     a.come_back()
                 }
             });
+            // The photo comes first.
+            after(1.5, |a| a.watch_updates());
         }
 
         #[unsafe(method(applicationDidResignActive:))]

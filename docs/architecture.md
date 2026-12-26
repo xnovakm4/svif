@@ -22,6 +22,7 @@
   AppKit call that may come back to the application.
 - `app/edits.rs` changes photos, saves copies and plays videos. `app/browse.rs` is the window with folders,
   `app/setup.rs` installs, updates and assigns file types.
+- `core/update.rs` decides when to ask for a new version and when to offer it. `app/setup.rs` asks, remembers and shows it.
 - `ui/` contains views. They show the state and send a `Command`, they do not decide.
 - `app/studio.rs` retouches and draws. Strokes and marks are part of the `Edit` and are kept in pixels of the file, so
   turning and cropping never touches them; `Edit::placement` says where they are in the result.

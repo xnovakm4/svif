@@ -5,6 +5,8 @@
 - Retouching: a healing brush that removes spots and scratches by itself, a clone brush and red eyes.
 - Drawing over the photo: pen, line, arrow, rectangle, ellipse and text. Everything stays movable until a copy is saved.
 - Size of the canvas: space around the photo in a chosen color.
+- Svif looks for a new version once a day and offers it with a short message. Nothing is downloaded or installed without
+  your agreement, a version can be skipped, and Settings → Look for Updates Automatically turns it off.
 
 ## 0.4.0
 

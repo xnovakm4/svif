@@ -129,6 +129,8 @@ config! {
     /// Order of files: name, date, size or type.
     sort_by: SortBy = SortBy::Name;
     sort_descending: bool = false;
+    /// Look for a new version once a day. Nothing is installed without asking.
+    update_check: bool = true;
     /// Blur the image behind the panels.
     panel_blur: bool = true;
     /// Trigger zone at an edge where the cursor stops.

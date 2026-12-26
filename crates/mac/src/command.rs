@@ -109,6 +109,7 @@ commands!(
     SettingsFile,
     Install,
     Update,
+    AutoUpdate,
     FileTypes,
     SortName,
     SortDate,
