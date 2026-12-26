@@ -254,6 +254,7 @@ impl Adjust {
             slider.setControlSize(NSControlSize::Small);
             slider.setTag(tag);
             slider.setAccessibilityLabel(Some(&ns(name)));
+            super::tip::set_tip(&slider, name);
             body.addSubview(&slider);
             // A click on the number puts the slider back.
             let value = Button::new(
@@ -323,7 +324,7 @@ impl Adjust {
         });
         let curve: Retained<CurveView> =
             unsafe { msg_send![super(curve), initWithFrame: rect(14.0, y, WIDTH - 28.0, CURVE)] };
-        curve.setToolTip(Some(&ns(t.curve_tip)));
+        super::tip::set_tip(&curve, t.curve_tip);
         curve.setAccessibilityElement(true);
         curve.setAccessibilityLabel(Some(&ns(t.curve)));
         body.addSubview(&curve);

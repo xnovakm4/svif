@@ -35,6 +35,7 @@ resize = Změnit velikost
 save_copy = Uložit kopii
 revert = Zahodit úpravy
 play = Přehrát video z fotky
+show_photo = Zobrazit fotku
 to_trash = Přesunout do koše
 copy = Kopírovat soubor
 reveal = Ukázat ve Finderu

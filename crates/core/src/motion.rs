@@ -29,8 +29,12 @@ pub fn find(photo: &Path) -> Option<Motion> {
     }
     let mut f = File::open(photo).ok()?;
     let size = f.metadata().ok()?.len();
-    if heif && let Some(m) = video_box(&mut f, size) {
-        return Some(m);
+    if heif && let Some((start, end)) = video_box(&mut f, size) {
+        if starts_video(&mut f, start) {
+            return cut(&mut f, start, end);
+        }
+        let all = part(&mut f, start, end - start)?;
+        return cut(&mut f, start + embedded(&all)? as u64, end);
     }
     let head = part(&mut f, 0, EDGE.min(size))?;
     let tail = part(&mut f, size - 4.min(size), 4.min(size))?;
@@ -41,12 +45,58 @@ pub fn find(photo: &Path) -> Option<Motion> {
     if !sign && tail != b"SEFT" {
         return None;
     }
+    if let Some(start) = described(&head, size)
+        && starts_video(&mut f, start)
+    {
+        return cut(&mut f, start, size);
+    }
     let all = part(&mut f, 0, size)?;
     let start = embedded(&all)? as u64;
+    cut(&mut f, start, size)
+}
+
+fn starts_video(f: &mut File, at: u64) -> bool {
+    part(f, at, 8).is_some_and(|h| h.get(4..8) == Some(b"ftyp"))
+}
+
+/// The video without what follows it, phones add their own data to the end of the file.
+fn cut(f: &mut File, start: u64, end: u64) -> Option<Motion> {
+    let mut at = start;
+    while let Some((kind, _, next)) = next_box(f, at, end)
+        && kind.iter().all(|b| b.is_ascii_graphic() || *b == b' ')
+    {
+        at = next;
+    }
+    let end = if at > start { at } else { end };
     Some(Motion::Inside {
         start,
-        len: size - start,
+        len: end - start,
     })
+}
+
+/// Start of the video by the description in the photo (XMP). The parts lie one after another
+/// at the end of the file, and only their lengths are given.
+fn described(head: &[u8], size: u64) -> Option<u64> {
+    let text = String::from_utf8_lossy(head);
+    let number = |s: &str, name: &str| -> Option<u64> {
+        let s = &s[s.find(name)? + name.len()..];
+        let s = s.trim_start_matches(['=', '"', '\'', '>', ' ']);
+        s[..s.find(|c: char| !c.is_ascii_digit())?].parse().ok()
+    };
+    if let Some(i) = text.find("Semantic=\"MotionPhoto\"") {
+        let first = text[..i].rfind('<')?;
+        let list = &text[first..];
+        let list = &list[..list.find("Directory>").unwrap_or(list.len())];
+        let mut back = 0u64;
+        for item in list.split('<').filter(|e| e.contains("Semantic=")) {
+            let item = &item[..item.find('>').unwrap_or(item.len())];
+            back = back
+                .checked_add(number(item, ":Length")?)?
+                .checked_add(number(item, ":Padding").unwrap_or(0))?;
+        }
+        return size.checked_sub(back);
+    }
+    size.checked_sub(number(&text, "MicroVideoOffset")?)
 }
 
 fn part(f: &mut File, at: u64, len: u64) -> Option<Vec<u8>> {
@@ -63,23 +113,29 @@ fn search(data: &[u8], what: &[u8], from: usize) -> Option<usize> {
         .map(|i| i + from)
 }
 
-/// HEIF is a row of boxes, one of them holds the video.
-fn video_box(f: &mut File, size: u64) -> Option<Motion> {
+/// MP4 and HEIF are rows of boxes. Kind of the one at `at`, where its content starts and where
+/// the next one is.
+fn next_box(f: &mut File, at: u64, size: u64) -> Option<([u8; 4], u64, u64)> {
+    if at + 8 > size {
+        return None;
+    }
+    let h = part(f, at, 16)?;
+    let short = u32::from_be_bytes(h.get(..4)?.try_into().ok()?) as u64;
+    let (len, header) = match short {
+        0 => (size - at, 8),
+        1 => (u64::from_be_bytes(h.get(8..16)?.try_into().ok()?), 16),
+        n => (n, 8),
+    };
+    let end = at.checked_add(len).filter(|e| len >= header && *e <= size)?;
+    Some((h.get(4..8)?.try_into().ok()?, at + header, end))
+}
+
+/// One of the boxes of a HEIF holds the video.
+fn video_box(f: &mut File, size: u64) -> Option<(u64, u64)> {
     let mut at = 0;
-    while at + 16 <= size {
-        let h = part(f, at, 16)?;
-        let short = u32::from_be_bytes(h[..4].try_into().ok()?) as u64;
-        let (len, header) = match short {
-            0 => (size - at, 8),
-            1 => (u64::from_be_bytes(h[8..16].try_into().ok()?), 16),
-            n => (n, 8),
-        };
-        let end = at.checked_add(len).filter(|e| len >= header && *e <= size)?;
-        if &h[4..8] == b"mpvd" {
-            return Some(Motion::Inside {
-                start: at + header,
-                len: end - at - header,
-            });
+    while let Some((kind, start, end)) = next_box(f, at, size) {
+        if &kind == b"mpvd" {
+            return Some((start, end));
         }
         at = end;
     }
@@ -88,6 +144,13 @@ fn video_box(f: &mut File, size: u64) -> Option<Motion> {
 
 /// Start of an MP4 that does not begin at the start of the file.
 fn embedded(data: &[u8]) -> Option<usize> {
+    // Samsung also saves a silent sample shorter than a second, in front of the real video.
+    const REAL: &[u8] = b"MotionPhoto_Data";
+    if let Some(i) = search(data, REAL, 0).map(|i| i + REAL.len())
+        && data.get(i + 4..i + 8) == Some(b"ftyp")
+    {
+        return Some(i);
+    }
     let mut from = 8;
     while let Some(i) = search(data, b"ftyp", from) {
         let size = u32::from_be_bytes(data[i - 4..i].try_into().ok()?);
@@ -127,6 +190,54 @@ mod tests {
                 len: MP4.len() as u64
             })
         );
+        // The silent sample of new Samsung phones comes first, and their data follow.
+        let sample = [
+            &[7u8; 500],
+            &b"MotionPhoto_AutoPlay"[..],
+            MP4,
+            b"\0\0\x30\x0a\x10\0\0\0",
+        ]
+        .concat();
+        let tail = b"\0\0\x61\x0c\x18\0\0\0more SEFT";
+        let old = [&sample, &b"MotionPhoto_Data"[..], MP4, tail].concat();
+        let start = (sample.len() + 16) as u64;
+        let real = Some(Motion::Inside {
+            start,
+            len: MP4.len() as u64,
+        });
+        assert_eq!(find(&write("s23.jpg", &old)), real);
+        // The description has the exact place, so the file is not searched.
+        let rest = [&sample, MP4, tail].concat();
+        let list = |n: usize| {
+            format!(
+                "GCamera:MotionPhoto=\"1\" <Container:Directory><Container:Item Item:Semantic=\"Primary\" \
+                 Item:Padding=\"9\"/><Container:Item Item:Mime=\"video/mp4\" Item:Semantic=\"MotionPhoto\" \
+                 Item:Length=\"{n:04}\" Item:Padding=\"0\"/></Container:Directory>"
+            )
+        };
+        let xmp = list(MP4.len() + tail.len());
+        let found = find(&write("s24.jpg", &[xmp.as_bytes(), &rest].concat()));
+        assert_eq!(
+            found,
+            Some(Motion::Inside {
+                start: (xmp.len() + sample.len()) as u64,
+                len: MP4.len() as u64
+            })
+        );
+        // Lengths that make no sense do not matter.
+        for n in [3, 9999] {
+            let j = [list(n).as_bytes(), &[7; 90], MP4].concat();
+            let start = (j.len() - MP4.len()) as u64;
+            assert!(
+                matches!(find(&write("odd.jpg", &j)), Some(Motion::Inside { start: s, .. }) if s == start)
+            );
+        }
+        let j = [&b"GCamera:MicroVideoOffset=\"32\" "[..], &[7; 90], MP4].concat();
+        assert_eq!(MP4.len(), 32);
+        assert!(matches!(
+            find(&write("old.jpg", &j)),
+            Some(Motion::Inside { len: 32, .. })
+        ));
         // Without the sign nothing is searched.
         let p = write("b.jpg", &[&[7u8; 500], MP4].concat());
         assert_eq!(find(&p), None);

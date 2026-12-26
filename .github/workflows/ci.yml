@@ -1,3 +1,5 @@
+# Only a second look, mostly for pull requests. The checks run on the computer of the author
+# before every push, and releases are built there.
 name: CI
 on:
   push:
@@ -12,7 +14,4 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
-      - run: cargo fmt --all --check
-      - run: cargo clippy --locked --workspace --all-targets --features svif/selftest -- -D warnings
-      - run: cargo test --locked --workspace
-      - run: scripts/bundle.sh
+      - run: scripts/check.sh

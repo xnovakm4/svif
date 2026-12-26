@@ -17,11 +17,18 @@ cargo run --release -p svif -- photo.jpg   # run
 cargo test --workspace                     # test
 cargo clippy --workspace --all-targets --features svif/selftest
 cargo fmt --all
+scripts/check.sh                           # all checks and the application
 scripts/bundle.sh                          # create dist/Svif.app
 scripts/install.sh                         # the same and move it to ~/Applications
 ```
 
-Please run the tests, Clippy and formatting before a pull request. [docs/architecture.md](docs/architecture.md) explains
+Please run `scripts/check.sh` before a pull request. To have it run by itself before every push:
+
+```sh
+git config core.hooksPath .githooks
+```
+
+ [docs/architecture.md](docs/architecture.md) explains
 where things are.
 
 ### Test of the whole application
@@ -48,4 +55,4 @@ script finds it.
 
 1. Raise `version` in `Cargo.toml` and describe the changes in `CHANGELOG.md`.
 2. Commit and push.
-3. Run `scripts/release.sh`. Installed copies find the new version with **Check for Updates…**.
+3. Run `scripts/release.sh`. It checks and builds everything on your computer and uploads the result. Installed copies find the new version with **Check for Updates…**.

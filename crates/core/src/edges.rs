@@ -195,7 +195,6 @@ impl Panels {
         self.candidate = match hit {
             _ if still => None,
             Some((edge, _)) if self.is_open(edge) => None,
-            Some(_) if now < self.guard_until => None,
             Some((edge, shared)) => match self.candidate {
                 Some(c)
                     if c.edge == edge && c.shared == shared && !(shared && speed >= cfg.shared_max_speed) =>
@@ -205,7 +204,8 @@ impl Panels {
                 _ => (!shared || speed < cfg.shared_max_speed).then_some(Candidate {
                     edge,
                     shared,
-                    since: now,
+                    // Who hurries to an edge right after a switch must not wait there forever.
+                    since: now.max(self.guard_until),
                 }),
             },
             None => None,
@@ -466,9 +466,9 @@ mod tests {
         p.entered(2.0, &cfg);
         p.mouse_moved(2.05, Point::new(900., 90.), false, None, &cfg);
         p.mouse_moved(2.1, Point::new(900., 0.), false, None, &cfg);
-        assert_eq!(p.deadline(&cfg), None, "guard");
-        p.mouse_moved(2.4, Point::new(901., 0.), false, None, &cfg);
-        assert!(p.tick(2.5, &cfg));
+        assert!(!p.tick(2.34, &cfg), "guard");
+        // The cursor rests at the edge, nothing else comes from it.
+        assert!(p.tick(2.35, &cfg));
     }
 
     #[test]

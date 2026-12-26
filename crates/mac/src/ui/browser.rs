@@ -69,7 +69,7 @@ impl Browser {
                 }
             }
             p.setRefusesFirstResponder(true);
-            p.setToolTip(Some(&ns(tip)));
+            super::tip::set_tip(&p, tip);
             p.setAccessibilityLabel(Some(&ns(tip)));
             p.sizeToFit();
             right.addSubview(&p);
@@ -93,7 +93,7 @@ impl Browser {
             rect(x, 9.0, (700.0 - 12.0 - x).max(60.0), 26.0),
         );
         search.setPlaceholderString(Some(&ns(tr().search)));
-        search.setToolTip(Some(&ns(&tip(tr().search, "Cmd+F"))));
+        super::tip::set_tip(&search, &tip(tr().search, "Cmd+F"));
         search.setSendsSearchStringImmediately(true);
         unsafe {
             search.setTarget(Some(app::target(mtm)));
@@ -177,7 +177,7 @@ impl Browser {
         slider.setContinuous(true);
         slider.setTrackFillColor(Some(&accent()));
         slider.setRefusesFirstResponder(true);
-        slider.setToolTip(Some(&ns(&tip(tr().thumbnail_size, "+ −"))));
+        super::tip::set_tip(&slider, &tip(tr().thumbnail_size, "+ −"));
         slider.setAccessibilityLabel(Some(&ns(tr().thumbnail_size)));
         for v in [&*line as &NSView, &name, &details, &photo, &full, &slider] {
             bar.addSubview(v);
@@ -256,7 +256,7 @@ impl Browser {
         set_text(&self.name, name);
         set_text(&self.details, details);
         // The end may not fit.
-        self.details.setToolTip(Some(&ns(details)));
+        super::tip::set_tip(&self.details, details);
     }
 
     pub fn set_arrangement(&self, a: &Arrangement) {

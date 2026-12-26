@@ -21,6 +21,8 @@ use svif_core::strip::{DEFAULT_RATIO, Strip};
 pub const HEIGHT: f64 = 136.0;
 const THUMB: f64 = 64.0;
 const LIFT: f64 = 6.0;
+/// Width of the panel with only a few photos.
+const LEAST: f64 = 1080.0;
 
 pub struct Item {
     pub id: FileId,
@@ -194,8 +196,8 @@ impl StripView {
             .collect()
     }
 
-    /// Fills in thumbnails that arrived.
-    pub fn update(&self, get: &dyn Fn(FileId) -> Option<Thumb>) {
+    /// Fills in thumbnails that arrived. True when they changed the widths.
+    pub fn update(&self, get: &dyn Fn(FileId) -> Option<Thumb>) -> bool {
         let v = self.ivars();
         let ids = self.needed();
         let mut moved = false;
@@ -221,6 +223,7 @@ impl StripView {
                 }
             }
         });
+        moved
     }
 
     fn layout_tiles(&self, animate: bool) {
@@ -307,6 +310,8 @@ pub struct Top {
     count: Retained<NSTextField>,
     pub pin: Retained<Button>,
     line: Retained<Plain>,
+    /// The window, and how much of its top the camera takes.
+    room: Cell<(NSSize, f64)>,
 }
 
 impl Top {
@@ -336,21 +341,33 @@ impl Top {
             count,
             pin,
             line,
+            room: Default::default(),
         }
     }
 
     pub fn layout(&self, screen: NSSize, safe_top: f64) {
-        let w = (screen.width - 2.0 * GAP).min(1080.0);
+        self.room.set((screen, safe_top));
+        self.fit();
+        self.strip
+            .set_current(self.strip.ivars().current.get(), true, false);
+    }
+
+    /// As wide as the thumbnails need, when there is place for them.
+    pub fn fit(&self) {
+        let (screen, safe_top) = self.room.get();
+        let most = screen.width - 2.0 * GAP;
+        let need = self.strip.ivars().strip.borrow().content() + 32.0;
+        let w = need.max(LEAST).min(most).round();
         self.island.resize(w, HEIGHT);
         self.pin.setFrameOrigin(NSPoint::new(w - 14.0 - 28.0, 10.0));
         self.strip.setFrame(rect(16.0, 38.0, w - 32.0, 86.0));
+        self.strip.ivars().strip.borrow_mut().widen(w - 32.0);
+        self.strip.layout_tiles(false);
         self.line.setFrame(rect(14.0, 123.0, w - 28.0, 1.0));
         let x = ((screen.width - w) / 2.0).round();
         self.slide
             .place(NSPoint::new(x, safe_top + GAP), NSPoint::new(x, -HEIGHT - 60.0));
         self.header();
-        self.strip
-            .set_current(self.strip.ivars().current.get(), true, false);
     }
 
     fn header(&self) {

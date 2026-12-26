@@ -34,7 +34,8 @@ impl Strip {
     pub fn offset(&self) -> f64 {
         self.offset
     }
-    fn content(&self) -> f64 {
+    /// Width of all items.
+    pub fn content(&self) -> f64 {
         (self.starts[self.len()] - self.gap).max(0.0)
     }
 
@@ -63,6 +64,14 @@ impl Strip {
 
     pub fn set_view(&mut self, w: f64) {
         self.view = w;
+        self.clamp();
+    }
+
+    /// Another width on both sides alike, items stay in their places on screen.
+    pub fn widen(&mut self, w: f64) {
+        let d = w - self.view;
+        self.view = w;
+        self.offset -= d / 2.0;
         self.clamp();
     }
 
@@ -139,6 +148,19 @@ mod tests {
         assert_eq!(s.visible(0.).end, 5000);
         let (x, w) = s.item(4999);
         assert_eq!(x + w, 1000.);
+    }
+
+    #[test]
+    fn widening_keeps_places() {
+        let mut s = strip(5000);
+        s.center(100);
+        let x = s.item(100).0;
+        s.widen(1600.);
+        assert_eq!(s.item(100).0, x + 300.);
+        // At the start there is nothing to show on the left.
+        s.center(0);
+        s.widen(2000.);
+        assert_eq!(s.item(0).0, 0.);
     }
 
     #[test]

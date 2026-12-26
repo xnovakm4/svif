@@ -7,7 +7,7 @@ use crate::ui::resize::Form;
 use crate::ui::widgets::{more, ns};
 use objc2::Message;
 use objc2_av_foundation::*;
-use objc2_quartz_core::CALayer;
+use objc2_quartz_core::{CALayer, CATransaction};
 use svif_core::edit::{self, Cropper, Edit, Grip, Shape};
 use svif_core::lang::{fill, tr};
 use svif_core::motion::Motion;
@@ -21,7 +21,13 @@ pub struct Playing {
     end: Retained<ProtocolObject<dyn NSObjectProtocol>>,
     /// Copy of a video that is stored inside the photo.
     copy: Option<PathBuf>,
+    serial: u64,
+    /// The photo is coming back.
+    ending: bool,
 }
+
+/// How the photo and its video change into each other.
+const BLEND: f64 = 0.22;
 
 impl Model {
     pub(super) fn edit(&self, id: FileId) -> Edit {
@@ -564,13 +570,14 @@ impl App {
     // ---- Video --------------------------------------------------------------------------------
 
     pub(super) fn is_playing(&self) -> bool {
-        self.playing.borrow().is_some()
+        self.playing.borrow().as_ref().is_some_and(|p| !p.ending)
     }
 
     pub(super) fn play(&'static self) {
         if self.is_playing() {
-            return self.stop_video();
+            return self.end_video(None);
         }
+        self.stop_video();
         if !self.see_photo() {
             return;
         }
@@ -631,14 +638,17 @@ impl App {
         view.setFrame(part);
         ui::still(|| {
             place_turned(&layer, whole, turn);
+            layer.setOpacity(0.0);
             if let Some(root) = view.layer() {
                 root.setMasksToBounds(true);
                 root.addSublayer(&layer);
             }
         });
         view.setHidden(false);
-        let done = RcBlock::new(|_: NonNull<NSNotification>| {
-            with(|a| a.stop_video());
+        static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let serial = COUNT.fetch_add(1, Ordering::Relaxed);
+        let done = RcBlock::new(move |_: NonNull<NSNotification>| {
+            with(|a| a.end_video(Some(serial)));
         });
         let end = unsafe {
             let item = player.currentItem();
@@ -649,26 +659,79 @@ impl App {
                 &done,
             )
         };
-        unsafe { player.play() };
+        #[cfg(feature = "selftest")]
+        unsafe {
+            player.setMuted(true);
+        }
         *self.playing.borrow_mut() = Some(Playing {
             player,
             layer,
             end,
             copy: copy.then_some(file),
+            serial,
+            ending: false,
         });
-        after(2.0, |a| {
-            let failed = a.playing.borrow().as_ref().is_some_and(|p| unsafe {
-                p.player
+        self.sync_motion();
+        self.start_video(serial, now() + 4.0);
+    }
+
+    /// Runs the video once its first picture is ready, so that the sound does not come first.
+    fn start_video(&'static self, serial: u64, limit: f64) {
+        let state = self
+            .playing
+            .borrow()
+            .as_ref()
+            .filter(|p| p.serial == serial && !p.ending)
+            .map(|p| unsafe {
+                let failed = p
+                    .player
                     .currentItem()
-                    .is_none_or(|i| i.status() == AVPlayerItemStatus::Failed)
+                    .is_none_or(|i| i.status() == AVPlayerItemStatus::Failed);
+                (
+                    failed || now() > limit,
+                    p.layer.isReadyForDisplay(),
+                    p.player.clone(),
+                    p.layer.clone(),
+                )
             });
-            if failed {
+        match state {
+            None => {}
+            Some((true, ..)) => {
+                self.stop_video();
+                self.message(tr().video_failed, false);
+            }
+            Some((_, true, player, layer)) => {
+                unsafe { player.play() };
+                blend(&layer, 1.0);
+            }
+            _ => after(0.02, move |a| a.start_video(serial, limit)),
+        }
+    }
+
+    /// Goes back to the photo. `serial` when it comes from a video that may be gone already.
+    pub(super) fn end_video(&'static self, serial: Option<u64>) {
+        let (serial, player, layer) = {
+            let mut p = self.playing.borrow_mut();
+            let Some(p) = p
+                .as_mut()
+                .filter(|p| !p.ending && serial.is_none_or(|s| s == p.serial))
+            else {
+                return;
+            };
+            p.ending = true;
+            (p.serial, p.player.clone(), p.layer.clone())
+        };
+        unsafe { player.pause() };
+        blend(&layer, 0.0);
+        self.sync_motion();
+        after(BLEND, move |a| {
+            if a.playing.borrow().as_ref().is_some_and(|p| p.serial == serial) {
                 a.stop_video();
-                a.message(tr().video_failed, false);
             }
         });
     }
 
+    /// At once, the photo is about to change.
     pub(super) fn stop_video(&self) {
         let Some(p) = self.playing.borrow_mut().take() else {
             return;
@@ -684,6 +747,7 @@ impl App {
         if let Some(f) = p.copy {
             let _ = std::fs::remove_file(f);
         }
+        self.sync_motion();
     }
 
     #[cfg(feature = "selftest")]
@@ -717,6 +781,19 @@ impl App {
         }
     }
 
+    /// Whether the video has a sound.
+    #[cfg(feature = "selftest")]
+    pub fn video_sounds(&self) -> bool {
+        let p = self.playing.borrow();
+        let item = p.as_ref().and_then(|p| unsafe { p.player.currentItem() });
+        item.is_some_and(|i| unsafe {
+            i.tracks().iter().any(|t| {
+                t.assetTrack()
+                    .is_some_and(|t| Some(&*t.mediaType()) == AVMediaTypeAudio)
+            })
+        })
+    }
+
     /// The video runs and its first frame is on screen.
     #[cfg(feature = "selftest")]
     pub fn video_runs(&self) -> bool {
@@ -725,6 +802,13 @@ impl App {
             .as_ref()
             .is_some_and(|p| unsafe { p.player.rate() > 0.0 && p.layer.isReadyForDisplay() })
     }
+}
+
+fn blend(l: &CALayer, to: f32) {
+    CATransaction::begin();
+    CATransaction::setAnimationDuration(BLEND);
+    l.setOpacity(to);
+    CATransaction::commit();
 }
 
 /// The player only takes files, so the video from inside of a photo gets its own for a while.

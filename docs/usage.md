@@ -36,6 +36,14 @@ With displays side by side the cursor does not stop at the shared edge. Slow dow
 past its middle part: the panel then waits a second for you to come back. `shared_return = 0` in the settings file turns
 the waiting off.
 
+The panel with thumbnails is as wide as they need, up to the whole screen. Hold the cursor over a button to see what it does
+and its key.
+
+## Photos that move
+
+Some phones save a few seconds of video with a photo. Such a photo has a round button in the upper right corner. Click
+it or press P to play the video with its sound. At the end, or after another click, the photo comes back.
+
 ## Window with folders
 
 Enter switches between the full screen and a window, G switches the window between thumbnails and one
@@ -124,7 +132,7 @@ F and Cmd+W only hide Svif, the next photo then opens faster. Esc closes a panel
   MOS. macOS has to know the camera.
 - **Drawings:** SVG, SVGZ, PDF (first page) and AI saved with a PDF inside. They are drawn on white.
 - **Videos in photos:** a `.mov` or `.mp4` of the same name next to the photo, Google Motion Photos and Samsung
-  motion photos.
+  motion photos, with sound.
 
 ## Settings
 

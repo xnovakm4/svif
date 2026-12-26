@@ -32,6 +32,8 @@ thread_local! {
     static WAITED: Cell<f64> = const { Cell::new(0.0) };
     static COST: RefCell<Vec<f64>> = RefCell::default();
     static T: Cell<f64> = const { Cell::new(0.0) };
+    /// Where the real cursor would be.
+    pub static CURSOR: Cell<Option<Point>> = const { Cell::new(None) };
     /// Bytes of the picture that would go to the clipboard.
     pub static COPIED: Cell<usize> = const { Cell::new(0) };
 }
@@ -302,6 +304,38 @@ fn panels(s: &mut Vec<Step>) {
         0.8
     }));
     s.push(Box::new(|a| {
+        let (n, bad) = a.helpless();
+        check(
+            bad.is_empty() && n > 80,
+            format!("{n} controls have a help, without it: {bad:?}"),
+        );
+        // The first button on the left.
+        let r = a.probe().panel[1];
+        a.hover_tip(Point::new(r.x + 25.0, r.y + 25.0));
+        check(a.tip_for_test().is_none(), "the help waits a moment");
+        0.7
+    }));
+    s.push(Box::new(|a| {
+        let r = a.probe().panel[1];
+        check(
+            a.tip_for_test()
+                .is_some_and(|(t, f)| t.ends_with("(L)") && f.x < 100.0 && (f.y - r.y).abs() < 40.0),
+            format!("help at the button: {:?}", a.tip_for_test()),
+        );
+        shoot(a, "tip");
+        a.hover_tip(Point::new(r.x + 64.0, r.y + 25.0));
+        0.3
+    }));
+    s.push(Box::new(|a| {
+        println!("     next: {:?}", a.tip_for_test());
+        check(a.tip_for_test().is_some(), "the next one comes sooner");
+        shoot(a, "tip-bottom");
+        let f = a.probe().frame;
+        a.hover_tip(Point::new(f.w / 2.0, f.h / 2.0));
+        check(a.tip_for_test().is_none(), "and none is over the photo");
+        0.0
+    }));
+    s.push(Box::new(|a| {
         check(
             a.probe().open == [true; 4],
             "keys 1 to 4 pin the panels on a Czech keyboard",
@@ -336,6 +370,45 @@ fn panels(s: &mut Vec<Step>) {
 
 fn window(s: &mut Vec<Step>) {
     let enter = |a: &App| key(a, 36, "\r", false, false);
+    // From the thumbnails to the full screen and to an edge at once, while the system does not
+    // report the mouse.
+    s.push(Box::new(move |a| {
+        enter(a);
+        0.7
+    }));
+    s.push(Box::new(move |a| {
+        check(a.probe().grid, "thumbnails are in the window");
+        let f = a.probe().display.unwrap().0;
+        CURSOR.set(Some(Point::new(f.w / 2.0, 200.0)));
+        enter(a);
+        0.1
+    }));
+    s.push(Box::new(move |a| {
+        let f = a.probe().frame;
+        CURSOR.set(Some(Point::new(f.w / 2.0, 0.0)));
+        T.set(now());
+        0.05
+    }));
+    s.push(Box::new(move |a| {
+        if !a.probe().open[0] && now() - T.get() < 3.0 {
+            return -0.01;
+        }
+        check(
+            a.probe().open[0] && now() - T.get() < 0.6,
+            format!(
+                "the panel opens {:.0} ms after reaching the edge",
+                (now() - T.get()) * 1e3
+            ),
+        );
+        let f = a.probe().frame;
+        CURSOR.set(Some(Point::new(f.w / 2.0, f.h / 2.0)));
+        0.7
+    }));
+    s.push(Box::new(move |a| {
+        check(!a.probe().open[0], "and closes again");
+        CURSOR.set(None);
+        0.0
+    }));
     s.push(Box::new(move |a| {
         check(a.probe().text, "details are over the photo");
         shoot(a, "text");
@@ -968,6 +1041,14 @@ fn dialogs(s: &mut Vec<Step>) {
 /// The opened photo has to contain a video.
 fn video(s: &mut Vec<Step>) {
     s.push(Box::new(|a| {
+        let (seen, playing, r) = a.motion_for_test();
+        check(
+            seen && !playing,
+            format!("the photo has a button for its video at {r:?}"),
+        );
+        shoot(a, "still");
+        let (x, y) = (r.origin.x + 20.0, r.origin.y + 20.0);
+        a.hover_tip(Point::new(x, y));
         key(a, 35, "p", false, false);
         T.set(now());
         0.05
@@ -980,13 +1061,44 @@ fn video(s: &mut Vec<Step>) {
             a.video_runs(),
             format!("P plays the video after {:.0} ms", (now() - T.get()) * 1e3),
         );
+        T.set(now());
+        println!("     with sound: {}", a.video_sounds());
+        shoot(a, "turning");
+        0.7
+    }));
+    s.push(Box::new(|a| {
+        check(a.motion_for_test().1, "the button offers a pause");
+        shoot(a, "video");
+        0.0
+    }));
+    s.push(Box::new(|a| {
+        if a.video_runs() && now() - T.get() < 20.0 {
+            return -0.02;
+        }
+        println!("     the video ended after {:.1} s", now() - T.get());
+        check(
+            !a.motion_for_test().1,
+            "at the end the photo comes back by itself",
+        );
         0.4
     }));
     s.push(Box::new(|a| {
-        shoot(a, "video");
+        shoot(a, "back");
         key(a, 35, "p", false, false);
-        check(!a.video_runs(), "and P stops it");
-        0.2
+        T.set(now());
+        0.05
+    }));
+    s.push(Box::new(|a| {
+        if !a.video_runs() && now() - T.get() < 4.0 {
+            return -0.02;
+        }
+        check(a.video_runs(), "it plays again");
+        0.4
+    }));
+    s.push(Box::new(|a| {
+        key(a, 35, "p", false, false);
+        check(!a.video_runs() && !a.motion_for_test().1, "and P stops it");
+        0.4
     }));
 }
 

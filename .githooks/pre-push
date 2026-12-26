@@ -1,0 +1,23 @@
+#!/bin/zsh
+# Checks what is being pushed. Turn it on with: git config core.hooksPath .githooks
+set -euo pipefail
+# Git sets these for the hook, and they would confuse git commands of the script.
+unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE
+cd "${0:A:h}/.."
+none=0000000000000000000000000000000000000000
+code=
+while read -r _ commit _ _; do
+  [[ $commit == $none ]] && continue
+  code=yes
+  if [[ $commit != $(git rev-parse HEAD) ]]; then
+    print -u2 "Only the checked out commit can be checked. Switch to what you are pushing."
+    exit 1
+  fi
+done
+# Only deleting something.
+[[ -n $code ]] || exit 0
+if [[ -n $(git status --porcelain) ]]; then
+  print -u2 "Commit or put away your changes first, the check looks at the files as they are."
+  exit 1
+fi
+scripts/check.sh < /dev/null

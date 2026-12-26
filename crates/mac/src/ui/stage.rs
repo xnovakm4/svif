@@ -29,6 +29,15 @@ define_class!(
         fn can_be_main(&self) -> bool {
             true
         }
+        /// Whatever is pressed, its help has served.
+        #[unsafe(method(sendEvent:))]
+        fn send(&self, e: &NSEvent) {
+            use NSEventType as T;
+            if matches!(e.r#type(), T::LeftMouseDown | T::RightMouseDown | T::ScrollWheel | T::KeyDown) {
+                app::with(|a| a.hide_tip());
+            }
+            unsafe { msg_send![super(self), sendEvent: e] }
+        }
         /// The system would push the window under the menu bar.
         #[unsafe(method(constrainFrameRect:toScreen:))]
         fn constrain(&self, r: NSRect, s: Option<&NSScreen>) -> NSRect {
@@ -219,11 +228,26 @@ pub fn window(mtm: MainThreadMarker) -> (Retained<Window>, Retained<Stage>) {
     v.setAccessibilityLabel(Some(&ns(tr().image)));
     unsafe {
         v.registerForDraggedTypes(&NSArray::from_slice(&[NSPasteboardTypeFileURL]));
+    }
+    watch_mouse(&v);
+    w.setAcceptsMouseMovedEvents(true);
+    w.setContentView(Some(&v));
+    w.makeFirstResponder(Some(&v));
+    (w, v)
+}
+
+/// Asks for movements of the mouse. Again after the window gets another frame, the system may
+/// lose the request with the old one.
+fn watch_mouse(v: &Stage) {
+    for a in v.trackingAreas().iter() {
+        v.removeTrackingArea(&a);
+    }
+    unsafe {
         let o = NSTrackingAreaOptions::MouseMoved
             | NSTrackingAreaOptions::MouseEnteredAndExited
             | NSTrackingAreaOptions::ActiveInKeyWindow
             | NSTrackingAreaOptions::InVisibleRect;
-        let owner: &AnyObject = &v;
+        let owner: &AnyObject = v;
         let a = NSTrackingArea::initWithRect_options_owner_userInfo(
             NSTrackingArea::alloc(),
             NSRect::ZERO,
@@ -233,9 +257,6 @@ pub fn window(mtm: MainThreadMarker) -> (Retained<Window>, Retained<Stage>) {
         );
         v.addTrackingArea(&a);
     }
-    w.setContentView(Some(&v));
-    w.makeFirstResponder(Some(&v));
-    (w, v)
 }
 
 /// Switches between a bare window over the whole display and an ordinary one.
@@ -257,6 +278,8 @@ pub fn set_framed(w: &Window, stage: &Stage, framed: bool) {
     });
     // The system forgets it with the change of the style.
     w.makeFirstResponder(Some(stage));
+    w.setAcceptsMouseMovedEvents(true);
+    watch_mouse(stage);
 }
 
 /// Small text about the photo in the upper left corner.
@@ -288,8 +311,8 @@ impl PhotoText {
         PhotoText { view, label, changes }
     }
 
-    /// `changes` are the unsaved edits, `top` is where the image area starts.
-    pub fn set(&self, text: Option<&str>, changes: Option<&str>, top: f64) {
+    /// `changes` are the unsaved edits.
+    pub fn set(&self, text: Option<&str>, changes: Option<&str>) {
         self.view.setHidden(text.is_none() && changes.is_none());
         let (mut y, mut w) = (0.0, 0.0f64);
         for (l, t) in [(&self.label, text), (&self.changes, changes)] {
@@ -304,7 +327,12 @@ impl PhotoText {
             y += s.height + 3.0;
             w = w.max(s.width);
         }
-        self.view.setFrame(rect(14.0, top + 10.0, w, y));
+        self.view.setFrameSize(NSSize::new(w, y));
+    }
+
+    /// `top` is where the free part of the image starts.
+    pub fn place(&self, top: f64) {
+        self.view.setFrameOrigin(NSPoint::new(14.0, top + 10.0));
     }
 }
 

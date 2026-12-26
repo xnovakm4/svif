@@ -37,6 +37,7 @@ resize = Resize
 save_copy = Save a Copy
 revert = Discard Changes
 play = Play Video in the Photo
+show_photo = Show the Photo
 to_trash = Move to Trash
 copy = Copy File
 reveal = Show in Finder

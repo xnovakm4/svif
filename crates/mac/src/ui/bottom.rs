@@ -135,6 +135,7 @@ impl Bottom {
         slider.setContinuous(true);
         slider.setTrackFillColor(Some(&accent()));
         slider.setAccessibilityLabel(Some(&ns(tr().zoom)));
+        super::tip::set_tip(&slider, tr().zoom);
         bar.content.addSubview(&slider);
         x = 283.0;
         let mut add = |look, icon, cmd, tip: &str, w: f64, h: f64| {

@@ -15,8 +15,10 @@ use crate::ui::adjust::{ADJUST_PLACE, Adjust};
 use crate::ui::bottom::{self, Bottom};
 use crate::ui::browser::Browser;
 use crate::ui::crop::Crop;
+use crate::ui::motion::{self, MotionButton};
 use crate::ui::side::{Left, Right};
 use crate::ui::stage::{self, Empty, Help, Hud, PhotoText, Stage, Window};
+use crate::ui::tip::Tip;
 use crate::ui::top::{Item, Top};
 use crate::ui::widgets::ns;
 use crate::ui::{self, panel::Slide};
@@ -231,6 +233,8 @@ struct Ui {
     hud: Hud,
     text: PhotoText,
     video: Retained<ui::widgets::Plain>,
+    motion: MotionButton,
+    tip: Tip,
     crop: Crop,
     adjust: Adjust,
     browser: Browser,
@@ -259,6 +263,10 @@ pub struct App {
     apps: RefCell<Vec<PathBuf>>,
     /// Requests to copy the image, only the last one counts.
     copies: Cell<u32>,
+    /// When the mouse last moved over the window, by the events.
+    mouse_at: Cell<f64>,
+    /// Until when the application looks for the cursor by itself, and the next time.
+    look: Cell<Option<(f64, f64)>>,
 }
 
 /// Folders next to the images.
@@ -343,6 +351,8 @@ impl App {
                     v.setHidden(true);
                     v
                 },
+                motion: MotionButton::new(mtm),
+                tip: Tip::new(mtm),
                 crop: Crop::new(mtm),
                 adjust: Adjust::new(mtm),
                 browser: Browser::new(mtm),
@@ -355,10 +365,11 @@ impl App {
                 timer,
             }
         };
-        let views: [&NSView; 15] = [
+        let views: [&NSView; 17] = [
             &ui.metal,
             &ui.video,
             &ui.text.view,
+            &ui.motion.view,
             &ui.crop.view,
             &ui.adjust.lines,
             &ui.browser.view,
@@ -371,6 +382,7 @@ impl App {
             &ui.adjust.slide.view,
             &ui.crop.bar.view,
             &ui.help.view,
+            &ui.tip.island.view,
         ];
         for v in views {
             ui.stage.addSubview(v);
@@ -456,6 +468,8 @@ impl App {
             awake: RefCell::new(None),
             apps: RefCell::new(vec![]),
             copies: Cell::new(0),
+            mouse_at: Cell::new(0.0),
+            look: Cell::new(None),
         };
         a.apply_blur();
         a
@@ -901,6 +915,7 @@ impl App {
         }
         self.use_screen(&screen);
         self.refresh_text();
+        self.look_for_mouse();
     }
 
     /// The menu bar and the Dock are only in the way of the full screen.
@@ -978,6 +993,7 @@ impl App {
         }
         self.sync_panels();
         self.touch();
+        self.look_for_mouse();
     }
 
     pub fn leave(&'static self) {
@@ -1348,6 +1364,7 @@ impl App {
                 m.show_by,
                 m.hud_until,
                 m.slide_at,
+                self.look.get().map(|l| l.1),
             ]
             .into_iter()
             .flatten()
@@ -1408,6 +1425,9 @@ impl App {
         }
         if slide {
             self.next_slide();
+        }
+        if due(self.look.get().map(|l| l.1)) {
+            self.look();
         }
         if refine {
             if self.canvas.is_busy() {
@@ -1575,6 +1595,7 @@ impl App {
         }
         let size = self.ui.stage.frame().size;
         self.ui.hud.place(size, open[Edge::Bottom.index()]);
+        self.sync_motion();
         self.sync_cursor();
         self.arm();
     }
@@ -1622,6 +1643,10 @@ impl App {
     fn over_panel(&self, p: Point) -> bool {
         let adjust = &self.ui.adjust.slide;
         if adjust.open.get() && adjust.frame().contains(p) {
+            return true;
+        }
+        let motion = &self.ui.motion.view;
+        if !motion.isHidden() && ui::from_ns(motion.frame()).contains(p) {
             return true;
         }
         self.slides().iter().any(|(e, s)| {
@@ -1681,8 +1706,16 @@ impl App {
             )
         };
         self.ui.top.strip.set_items(items, i);
+        self.fit_strip();
         self.refresh_grid();
         self.refresh_position(true);
+    }
+
+    /// The widths of thumbnails are known only after they are read.
+    fn fit_strip(&'static self) {
+        self.ui.top.fit();
+        self.place_adjust();
+        self.place_over_photo();
     }
 
     fn refresh_title(&self) {
@@ -1761,8 +1794,9 @@ impl App {
             // What is inside a folder is known together with its picture.
             return self.refresh_status();
         }
-        if self.ui.top.slide.open.get() {
-            self.ui.top.strip.update(&|id| self.thumbs.get(id));
+        if self.ui.top.slide.open.get() && self.ui.top.strip.update(&|id| self.thumbs.get(id)) {
+            // Many arrive one after another.
+            after(0.3, |a| a.fit_strip());
         }
         self.sync_bottom();
         self.show_info();
@@ -1842,15 +1876,56 @@ impl App {
             let edit = m.list.current().filter(|_| !m.grid && m.crop.is_none());
             let edit = edit.and_then(|c| m.edit(c.id).describe());
             let edit = edit.map(|e| fill(tr().unsaved, &[("changes", &e)]));
-            let top = m.display.as_ref().map_or(0.0, |d| d.image_top);
             self.ui
                 .text
-                .set(text.as_deref().filter(|_| m.crop.is_none()), edit.as_deref(), top);
+                .set(text.as_deref().filter(|_| m.crop.is_none()), edit.as_deref());
             title
         };
+        self.sync_motion();
         self.ui
             .window
             .setTitle(&NSString::from_str(title.as_deref().unwrap_or("Svif")));
+    }
+
+    /// The text on the left and the button on the right give way to pinned thumbnails.
+    fn place_over_photo(&self) {
+        let size = self.ui.stage.frame().size;
+        let (top, strip) = {
+            let m = self.m.borrow();
+            let pinned = !m.windowed && m.panels.is_pinned(Edge::Top) && m.crop.is_none();
+            (
+                m.display.as_ref().map_or(0.0, |d| d.image_top),
+                pinned.then(|| self.ui.top.slide.frame()),
+            )
+        };
+        let under = |left: f64, right: f64| match strip {
+            Some(s) if s.x < right && s.right() > left => s.bottom(),
+            _ => top,
+        };
+        self.ui
+            .text
+            .place(under(0.0, 14.0 + self.ui.text.view.frame().size.width));
+        let mut x = size.width - ui::GAP - motion::SIDE;
+        let y = under(x, size.width) + ui::GAP;
+        let adjust = &self.ui.adjust.slide;
+        if adjust.open.get() && adjust.frame().y < y + motion::SIDE {
+            x = adjust.frame().x - ui::GAP - motion::SIDE;
+        }
+        self.ui.motion.view.setFrameOrigin(NSPoint::new(x, y));
+    }
+
+    /// The button is there whenever the photo has a video.
+    fn sync_motion(&self) {
+        let on = {
+            let m = self.m.borrow();
+            let free = m.visible && !m.grid && m.crop.is_none() && m.slide_at.is_none();
+            let info = m.list.current().and_then(|c| m.infos.get(&c.id));
+            free && info.is_some_and(|i| i.motion.is_some())
+        };
+        self.place_over_photo();
+        let b = &self.ui.motion;
+        b.set_playing(self.is_playing(), on && !b.view.isHidden() && !reduce_motion());
+        b.view.setHidden(!on);
     }
 
     fn sync_bottom(&'static self) {
@@ -1914,6 +1989,7 @@ impl App {
             &self.ui.right.island,
             &self.ui.bottom.bar,
             &self.ui.bottom.nav,
+            &self.ui.tip.island,
         ] {
             i.set_blur(on);
         }
@@ -2571,7 +2647,7 @@ impl App {
             return self.act(a, 0.0);
         }
         if self.is_playing() {
-            return self.stop_video();
+            return self.end_video(None);
         }
         if self.stop_slides() {
             return;
@@ -2614,7 +2690,63 @@ impl App {
         Point::new(p.x * k, p.y * k)
     }
 
+    /// After a change of the window the system may not report the mouse for a while, and panels
+    /// would not open. Until its events come, the cursor is looked for.
+    fn look_for_mouse(&self) {
+        self.mouse_at.set(0.0);
+        self.look.set(Some((now() + 60.0, now())));
+    }
+
+    fn look(&'static self) {
+        let t = now();
+        let Some((end, _)) = self.look.get() else { return };
+        let full = {
+            let m = self.m.borrow();
+            m.visible && !m.windowed
+        };
+        if t > end || !full || self.mouse_at.get() > 0.0 {
+            return self.look.set(None);
+        }
+        let at = self.cursor_place();
+        let moved = at.is_some_and(|p| p != self.m.borrow().cursor);
+        self.look.set(Some((end, t + if moved { 0.016 } else { 0.05 })));
+        if let Some(p) = at.filter(|_| moved) {
+            self.pointer_at(t, p, NSEvent::pressedMouseButtons() != 0);
+            self.hover_tip(p);
+        }
+    }
+
+    /// The cursor over our window, when nothing else has the keyboard.
+    fn cursor_place(&self) -> Option<Point> {
+        #[cfg(feature = "selftest")]
+        if crate::selftest::hidden() {
+            return crate::selftest::CURSOR.get();
+        }
+        let w = &self.ui.window;
+        let at = NSEvent::mouseLocation();
+        if !w.isKeyWindow() || !ui::from_ns(w.frame()).contains(ui::point(at)) {
+            return None;
+        }
+        let p = w.convertPointFromScreen(at);
+        Some(ui::point(self.ui.stage.convertPoint_fromView(p, None)))
+    }
+
+    /// Shows the help of the control at `p` a moment later.
+    pub fn hover_tip(&'static self, p: Point) {
+        let stage = &self.ui.stage;
+        let at = stage.convertPoint_toView(NSPoint::new(p.x, p.y), None);
+        if let Some((wait, turn)) = self.ui.tip.over(stage.hitTest(at), stage, now()) {
+            after(wait, move |a| a.ui.tip.show(turn, &a.ui.stage));
+        }
+    }
+
+    pub fn hide_tip(&self) {
+        self.ui.tip.hide(now());
+    }
+
     pub fn mouse_moved(&'static self, e: &NSEvent) {
+        self.mouse_at.set(now());
+        self.hover_tip(self.at(e));
         self.pointer_at(e.timestamp(), self.at(e), NSEvent::pressedMouseButtons() != 0);
         self.ui
             .top
@@ -2659,6 +2791,7 @@ impl App {
             self.sync_panels();
         }
         self.ui.top.strip.set_hover(None);
+        self.ui.tip.leave(now());
         self.arm();
     }
 
@@ -3009,6 +3142,7 @@ define_class!(
             let tag: isize = unsafe { msg_send![sender, tag] };
             if let Some(c) = Command::from_tag(tag) {
                 with(|a| {
+                    a.hide_tip();
                     a.run(c, 0.0);
                     // The system flipped the button by itself, put it back in line.
                     a.sync_panels();
@@ -3149,6 +3283,18 @@ impl App {
     }
     pub fn strip(&self) -> &crate::ui::top::StripView {
         &self.ui.top.strip
+    }
+    pub fn motion_for_test(&self) -> (bool, bool, NSRect) {
+        self.ui.motion.state()
+    }
+    pub fn tip_for_test(&self) -> Option<(String, Rect)> {
+        self.ui.tip.state()
+    }
+    /// How many controls there are and which have no help.
+    pub fn helpless(&self) -> (usize, Vec<String>) {
+        let (mut found, mut seen) = (vec![], 0);
+        ui::tip::without_help(&self.ui.stage, &mut found, &mut seen);
+        (seen, found)
     }
     pub fn resize_for_test(&self, w: f64, h: f64) {
         self.ui.window.setContentSize(NSSize::new(w, h));

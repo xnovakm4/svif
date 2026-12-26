@@ -18,7 +18,8 @@ if [[ -z ${notes//[[:space:]]/} ]]; then
   print -u2 "Describe version $version in CHANGELOG.md first."
   exit 1
 fi
-scripts/bundle.sh
+# Also builds the application. Nothing waits for GitHub.
+scripts/check.sh
 rm -f dist/Svif.zip
 ditto -c -k --keepParent dist/Svif.app dist/Svif.zip
 gh release create "v$version" dist/Svif.zip --target "$(git rev-parse HEAD)" --title "Svif $version" --notes "$notes"

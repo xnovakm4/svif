@@ -13,6 +13,11 @@
 - Installing, updating, file types and the list of controls are in the menu even without a photo.
 - Information about the photo has more details: exposure program, metering, flash, place, software, resolution, kind
   and folder.
+- Photos with a video have a button that plays it, with a smooth change there and back. New Samsung phones save two
+  videos in a photo, Svif now plays the whole one with sound instead of the short silent sample.
+- Buttons and sliders show what they do and their key.
+- The panel with thumbnails uses the whole width of the screen when there are enough photos.
+- Panels open right after switching from the window to the full screen.
 - With displays side by side, moving past the shared edge opens its panel for a second, so there is time to come back.
 
 ## 0.3.0

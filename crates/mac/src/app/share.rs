@@ -116,6 +116,7 @@ impl App {
         if let Some(a) = self.awake.borrow_mut().take() {
             unsafe { NSProcessInfo::processInfo().endActivity(&a) };
         }
+        self.sync_motion();
         true
     }
 

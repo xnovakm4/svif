@@ -14,6 +14,8 @@ pub enum Look {
     Text,
     /// The filled button, used only where there is nothing else to do.
     Accent,
+    /// Somebody else draws it.
+    Bare,
 }
 
 pub struct ButtonState {
@@ -75,9 +77,7 @@ impl Button {
         b.setBordered(false);
         b.setTitle(ns_string!(""));
         b.setFocusRingType(NSFocusRingType::None);
-        let tip = NSString::from_str(tip);
-        b.setToolTip(Some(&tip));
-        b.setAccessibilityLabel(Some(&tip));
+        b.set_help(tip);
         if matches!(look, Look::Pin) || matches!(cmd, Command::Fit | Command::Fill | Command::Lock) {
             b.setButtonType(NSButtonType::PushOnPushOff);
         }
@@ -99,6 +99,13 @@ impl Button {
             b.addTrackingArea(&a);
         }
         b
+    }
+
+    /// What it does and, in brackets, its key.
+    pub fn set_help(&self, tip: &str) {
+        super::tip::set_tip(self, tip);
+        let name = tip.rsplit_once(" (").map_or(tip, |t| t.0);
+        self.setAccessibilityLabel(Some(&ns(name)));
     }
 
     pub fn set_on(&self, on: bool) {
@@ -131,6 +138,7 @@ impl Button {
         let on = v.on.get();
         let fill = match v.look {
             Look::Accent => Some(accent()),
+            Look::Bare => None,
             Look::Icon if on => Some(ink()),
             Look::Text if on => Some(grey(255.0, 0.26)),
             _ if pressed => Some(grey(255.0, 0.17)),
@@ -146,7 +154,8 @@ impl Button {
             grey(255.0, if pressed { 0.17 } else { 0.09 }).setFill();
             NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(b, r, r).fill();
         }
-        if v.icon.is_empty() {
+        if v.look == Look::Bare {
+        } else if v.icon.is_empty() {
             let (font, color) = match v.look {
                 Look::Accent => (font(15.0, Weight::Semibold), dark()),
                 _ => (digits(13.0, Weight::Medium), ink()),
