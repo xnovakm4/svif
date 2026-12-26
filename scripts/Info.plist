@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key><string>cz.svif.viewer</string>
+	<key>CFBundleName</key><string>Svif</string>
+	<key>CFBundleDisplayName</key><string>Svif</string>
+	<key>CFBundleExecutable</key><string>svif</string>
+	<key>CFBundleIconFile</key><string>Svif</string>
+	<key>CFBundlePackageType</key><string>APPL</string>
+	<key>CFBundleShortVersionString</key><string>@VERSION@</string>
+	<key>CFBundleVersion</key><string>@BUILD@</string>
+	<key>CFBundleDevelopmentRegion</key><string>en</string>
+	<key>CFBundleLocalizations</key><array><string>en</string></array>
+	<key>LSMinimumSystemVersion</key><string>14.0</string>
+	<key>LSApplicationCategoryType</key><string>public.app-category.photography</string>
+	<key>NSPrincipalClass</key><string>NSApplication</string>
+	<key>NSHighResolutionCapable</key><true/>
+	<key>NSPrefersDisplaySafeAreaCompatibilityMode</key><false/>
+	<key>NSDesktopFolderUsageDescription</key><string>Svif shows images from the Desktop and browses among them.</string>
+	<key>NSDocumentsFolderUsageDescription</key><string>Svif shows images from Documents and browses among them.</string>
+	<key>NSDownloadsFolderUsageDescription</key><string>Svif shows images from Downloads and browses among them.</string>
+	<key>NSRemovableVolumesUsageDescription</key><string>Svif shows images from connected disks and browses among them.</string>
+	<key>NSNetworkVolumesUsageDescription</key><string>Svif shows images from network disks and browses among them.</string>
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key><string>Image</string>
+			<key>CFBundleTypeRole</key><string>Viewer</string>
+			<key>LSHandlerRank</key><string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.jpeg</string><string>public.png</string><string>com.compuserve.gif</string>
+				<string>public.tiff</string><string>com.microsoft.bmp</string><string>org.webmproject.webp</string>
+				<string>public.avif</string><string>public.heic</string><string>public.heif</string>
+				<string>public.heics</string><string>public.jpeg-xl</string><string>public.jpeg-2000</string>
+				<string>com.microsoft.ico</string><string>com.apple.icns</string>
+				<string>com.adobe.photoshop-image</string><string>com.ilm.openexr-image</string>
+				<string>public.radiance</string><string>com.truevision.tga-image</string><string>public.mpo-image</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key><string>Vector drawing</string>
+			<key>CFBundleTypeRole</key><string>Viewer</string>
+			<key>LSHandlerRank</key><string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.svg-image</string><string>com.adobe.pdf</string>
+				<string>com.adobe.illustrator.ai-image</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key><string>Camera RAW image</string>
+			<key>CFBundleTypeRole</key><string>Viewer</string>
+			<key>LSHandlerRank</key><string>Alternate</string>
+			<key>LSItemContentTypes</key><array><string>public.camera-raw-image</string></array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key><string>Folder</string>
+			<key>CFBundleTypeRole</key><string>Viewer</string>
+			<key>LSHandlerRank</key><string>Alternate</string>
+			<key>LSItemContentTypes</key><array><string>public.folder</string></array>
+		</dict>
+	</array>
+</dict>
+</plist>

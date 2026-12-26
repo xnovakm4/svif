@@ -1,0 +1,880 @@
+//! Drives the real application with synthetic events and checks what happened.
+//!
+//! It never moves the real cursor and stops as soon as somebody touches the computer.
+//! `SVIF_SELFTEST` is a file to open, `SVIF_OUT` a folder for pictures of the window.
+
+use crate::app::App;
+use crate::canvas::now;
+use block2::RcBlock;
+use objc2::MainThreadMarker;
+use objc2_app_kit::*;
+use objc2_core_foundation::*;
+use objc2_core_graphics::*;
+use objc2_foundation::*;
+use objc2_image_io::*;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::ptr::NonNull;
+use svif_core::geom::Point;
+use svif_core::scroll::ScrollEvent;
+use svif_core::store::Tier;
+
+unsafe extern "C" {
+    fn CGEventSourceSecondsSinceLastEventType(state: i32, kind: u32) -> f64;
+    fn CGWindowListCreateImage(r: CGRect, options: u32, window: u32, image: u32) -> *mut CGImage;
+}
+
+type Step = Box<dyn Fn(&'static App) -> f64>;
+thread_local! {
+    static STEPS: RefCell<VecDeque<Step>> = RefCell::default();
+    static BAD: Cell<u32> = const { Cell::new(0) };
+    static WAITED: Cell<f64> = const { Cell::new(0.0) };
+    static COST: RefCell<Vec<f64>> = RefCell::default();
+    static T: Cell<f64> = const { Cell::new(0.0) };
+}
+
+pub fn screen() -> Option<usize> {
+    std::env::var("SVIF_SCREEN").ok()?.parse().ok()
+}
+
+/// `SVIF_HIDDEN`: runs under the desktop picture, so the computer can be used meanwhile.
+pub fn hidden() -> bool {
+    std::env::var_os("SVIF_HIDDEN").is_some()
+}
+
+fn out() -> PathBuf {
+    std::env::var_os("SVIF_OUT")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+fn check(ok: bool, what: impl AsRef<str>) {
+    println!("{} {}", if ok { "ok  " } else { "FAIL" }, what.as_ref());
+    if !ok {
+        BAD.set(BAD.get() + 1);
+    }
+}
+
+/// Pixels of our own window, as the window server composed them. Needs no permission.
+struct Shot {
+    w: usize,
+    h: usize,
+    px: Vec<u8>,
+}
+
+fn shoot(a: &App, name: &str) -> Option<Shot> {
+    shoot_window(a.probe().window, name)
+}
+
+fn shoot_window(window: isize, name: &str) -> Option<Shot> {
+    unsafe {
+        let null = CGRect::new(CGPoint::new(f64::INFINITY, f64::INFINITY), CGSize::new(0.0, 0.0));
+        let p = CGWindowListCreateImage(null, 8, window as u32, 1 | 8);
+        let i = CFRetained::from_raw(NonNull::new(p)?);
+        let (w, h) = (CGImage::width(Some(&i)), CGImage::height(Some(&i)));
+        let mut px = vec![0u8; w * h * 4];
+        let cs = CGColorSpace::with_name(Some(kCGColorSpaceDisplayP3));
+        let c = CGBitmapContextCreate(
+            px.as_mut_ptr().cast(),
+            w,
+            h,
+            8,
+            w * 4,
+            cs.as_deref(),
+            CGImageAlphaInfo::NoneSkipLast.0,
+        )?;
+        CGContext::draw_image(
+            Some(&c),
+            CGRect::new(CGPoint::new(0., 0.), CGSize::new(w as f64, h as f64)),
+            Some(&i),
+        );
+        if !name.is_empty() {
+            let s = CGBitmapContextCreateImage(Some(&c))?;
+            let u = CFURL::from_file_path(out().join(format!("{name}.png")))?;
+            let d = CGImageDestination::with_url(&u, &CFString::from_str("public.png"), 1, None)?;
+            d.add_image(&s, None);
+            d.finalize();
+        }
+        Some(Shot { w, h, px })
+    }
+}
+
+impl Shot {
+    fn at(&self, x: usize, y: usize) -> [u8; 3] {
+        let o = (y.min(self.h - 1) * self.w + x.min(self.w - 1)) * 4;
+        [self.px[o], self.px[o + 1], self.px[o + 2]]
+    }
+}
+
+fn key(a: &App, code: u16, chars: &str, repeat: bool, up: bool) {
+    let s = NSString::from_str(chars);
+    let e = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+        if up { NSEventType::KeyUp } else { NSEventType::KeyDown },
+        NSPoint::ZERO, NSEventModifierFlags::empty(), now(), a.probe().window, None, &s, &s, repeat, code,
+    );
+    if let (true, Some(e)) = (hidden(), &e) {
+        // Only the active application gets keys from the queue.
+        crate::app::with(|a| if up { a.key_up(e) } else { a.key_down(e) });
+        return;
+    }
+    if let Some(e) = e {
+        NSApplication::sharedApplication(MainThreadMarker::new().unwrap()).postEvent_atStart(&e, false);
+    }
+}
+
+/// Goes straight to the view: a hidden window is not active and would ignore clicks.
+fn mouse(a: &App, kind: NSEventType, x: f64, y: f64) {
+    let h = a.probe().frame.h;
+    let e = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+        kind, NSPoint::new(x, h - y), NSEventModifierFlags::empty(), now(), a.probe().window, None, 0, 1, 1.0,
+    );
+    let mtm = MainThreadMarker::new().unwrap();
+    let Some(e) = e else { return };
+    let view = e.window(mtm).and_then(|w| w.contentView());
+    if let Some(v) = view.and_then(|v| v.hitTest(e.locationInWindow())) {
+        match kind {
+            NSEventType::LeftMouseDown => v.mouseDown(&e),
+            NSEventType::LeftMouseDragged => v.mouseDragged(&e),
+            _ => v.mouseUp(&e),
+        }
+    }
+}
+
+fn stats(mut v: Vec<f64>) -> String {
+    if v.is_empty() {
+        return "no samples".into();
+    }
+    v.sort_by(f64::total_cmp);
+    let q = |p: f64| v[((v.len() - 1) as f64 * p) as usize] * 1e3;
+    format!(
+        "n {} median {:.1} p90 {:.1} max {:.1} ms",
+        v.len(),
+        q(0.5),
+        q(0.9),
+        q(1.0)
+    )
+}
+
+/// Waits until the current image is on screen in full, at most `limit` seconds.
+fn settle(limit: f64) -> Step {
+    Box::new(move |a| {
+        let p = a.probe();
+        let ready = p.failed
+            || p.shown
+                .is_some_and(|s| Some(s.0) == p.current && s.1 == Tier::Full);
+        if ready || WAITED.get() > limit {
+            check(
+                ready,
+                format!(
+                    "image {} of {} is shown in full after {:.0} ms",
+                    p.index + 1,
+                    p.len,
+                    WAITED.get() * 1e3
+                ),
+            );
+            WAITED.set(0.0);
+            return 0.0;
+        }
+        WAITED.set(WAITED.get() + 0.005);
+        -0.005
+    })
+}
+
+pub fn start(a: &'static App) -> bool {
+    let Some(file) = std::env::var_os("SVIF_SELFTEST").map(PathBuf::from) else {
+        return false;
+    };
+    let part = std::env::var("SVIF_PART").unwrap_or_default();
+    let mut s: Vec<Step> = vec![];
+    let f = file.clone();
+    s.push(Box::new(move |a| {
+        T.set(now());
+        a.open(vec![f.clone()]);
+        0.0
+    }));
+    s.push(settle(4.0));
+    s.push(Box::new(|a| {
+        let p = a.probe();
+        println!("     opened and complete after {:.0} ms", (now() - T.get()) * 1e3);
+        let d = p.display.unwrap();
+        check(
+            p.visible && p.frame == d.0,
+            format!("window covers the display {:?}", p.frame),
+        );
+        0.6
+    }));
+    match part.as_str() {
+        "panels" => panels(&mut s),
+        "browse" => browse(&mut s),
+        "zoom" => zoom(&mut s),
+        "formats" => formats(&mut s),
+        "files" => files(&mut s, file.parent().unwrap().to_path_buf()),
+        "many" => many(&mut s),
+        "window" => window(&mut s),
+        "grid" => grid(&mut s),
+        "edit" => edit(&mut s),
+        "video" => video(&mut s),
+        "dialogs" => dialogs(&mut s),
+        _ => {}
+    }
+    s.push(Box::new(|a| {
+        for _ in 0..2 {
+            key(a, 53, "\u{1b}", false, false);
+        }
+        0.3
+    }));
+    s.push(Box::new(|a| {
+        let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
+        check(!a.probe().visible, "Esc leaves the viewer");
+        check(app.presentationOptions().is_empty(), "menu bar and Dock are back");
+        std::process::exit(BAD.get().min(1) as i32);
+    }));
+    STEPS.set(s.into());
+    next(a, 0.2);
+    true
+}
+
+fn next(a: &'static App, wait: f64) {
+    let b = RcBlock::new(move |_: NonNull<NSTimer>| {
+        if !hidden() && unsafe { CGEventSourceSecondsSinceLastEventType(1, u32::MAX) } < 2.0 {
+            println!("STOP somebody is using the computer");
+            NSApplication::sharedApplication(MainThreadMarker::new().unwrap())
+                .setPresentationOptions(NSApplicationPresentationOptions::empty());
+            std::process::exit(3);
+        }
+        let Some(step) = STEPS.with_borrow_mut(VecDeque::pop_front) else {
+            return;
+        };
+        let w = step(a);
+        if w < 0.0 {
+            STEPS.with_borrow_mut(|s| s.push_front(step));
+        }
+        next(a, w.abs());
+    });
+    let t = unsafe { NSTimer::timerWithTimeInterval_repeats_block(wait.max(0.001), false, &b) };
+    unsafe { NSRunLoop::mainRunLoop().addTimer_forMode(&t, NSRunLoopCommonModes) };
+}
+
+fn panels(s: &mut Vec<Step>) {
+    s.push(Box::new(|a| {
+        shoot(a, "image");
+        let f = a.probe().frame;
+        // A real movement needs two points; the second one is on the edge.
+        a.pointer_at(now(), Point::new(f.w / 2.0, 40.0), false);
+        a.pointer_at(now() + 0.01, Point::new(f.w / 2.0, 0.0), false);
+        0.03
+    }));
+    s.push(Box::new(|a| {
+        check(!a.probe().open[0], "the panel waits before opening");
+        0.6
+    }));
+    s.push(Box::new(|a| {
+        let p = a.probe();
+        check(p.open == [true, false, false, false], "only the top panel opened");
+        let safe = p.display.unwrap().2;
+        check(
+            p.panel[0].y == safe + 12.0,
+            format!("top panel at {:?}, safe area {safe}", p.panel[0]),
+        );
+        if let Some(i) = shoot(a, "top") {
+            let k = p.display.unwrap().1;
+            // Between the title and the pin there is only the background.
+            let c = i.at(
+                ((p.panel[0].x + p.panel[0].w * 0.7) * k) as usize,
+                ((p.panel[0].y + 8.0) * k) as usize,
+            );
+            println!("     panel background {c:?}");
+        }
+        a.pointer_at(now(), Point::new(p.frame.w / 2.0, 500.0), false);
+        a.pointer_at(now() + 0.01, Point::new(p.frame.w / 2.0, 520.0), false);
+        0.45
+    }));
+    s.push(Box::new(|a| {
+        check(a.probe().open == [false; 4], "it closes after the mouse left");
+        for (c, k) in [(18, "+"), (19, "ě"), (20, "š"), (21, "č")] {
+            key(a, c, k, false, false);
+        }
+        0.8
+    }));
+    s.push(Box::new(|a| {
+        check(
+            a.probe().open == [true; 4],
+            "keys 1 to 4 pin the panels on a Czech keyboard",
+        );
+        shoot(a, "all");
+        key(a, 24, "+", false, false);
+        key(a, 24, "+", false, false);
+        key(a, 24, "+", false, false);
+        0.6
+    }));
+    s.push(Box::new(|a| {
+        shoot(a, "zoomed");
+        key(a, 124, "", false, false);
+        key(a, 37, "l", false, false);
+        0.6
+    }));
+    s.push(Box::new(|a| {
+        shoot(a, "rotated");
+        a.run(crate::command::Command::Help, 0.0);
+        0.6
+    }));
+    s.push(Box::new(|a| {
+        shoot(a, "help");
+        key(a, 53, "\u{1b}", false, false);
+        0.2
+    }));
+    s.push(Box::new(|a| {
+        check(a.probe().visible, "Esc closes the help first");
+        0.0
+    }));
+}
+
+fn window(s: &mut Vec<Step>) {
+    let enter = |a: &App| key(a, 36, "\r", false, false);
+    s.push(Box::new(move |a| {
+        check(a.probe().text, "details are over the photo");
+        shoot(a, "text");
+        key(a, 2, "d", false, false);
+        0.3
+    }));
+    s.push(Box::new(move |a| {
+        check(!a.probe().text, "D hides them");
+        key(a, 2, "d", false, false);
+        enter(a);
+        0.7
+    }));
+    s.push(Box::new(move |a| {
+        let p = a.probe();
+        check(
+            p.windowed && !p.text && p.grid,
+            format!("Enter shows a window with thumbnails at {:?}", p.frame),
+        );
+        key(a, 5, "g", false, false);
+        0.5
+    }));
+    s.push(settle(2.0));
+    s.push(Box::new(move |a| {
+        let p = a.probe();
+        check(!p.grid, "G shows the photo in it");
+        check(p.open == [true, false, false, false], "with thumbnails");
+        let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
+        check(app.presentationOptions().is_empty(), "and with the menu bar");
+        shoot(a, "window");
+        key(a, 124, "", false, false);
+        a.resize_for_test(1000.0, 640.0);
+        0.7
+    }));
+    s.push(settle(2.0));
+    s.push(Box::new(move |a| {
+        check(
+            a.probe().refined || a.probe().zoom >= 1.0,
+            "keys work and the smaller window is sharp",
+        );
+        shoot(a, "window-small");
+        key(a, 18, "+", false, false);
+        0.6
+    }));
+    s.push(Box::new(move |a| {
+        check(a.probe().open == [false; 4], "1 hides the thumbnails");
+        shoot(a, "window-bare");
+        key(a, 18, "+", false, false);
+        enter(a);
+        0.7
+    }));
+    s.push(Box::new(move |a| {
+        let p = a.probe();
+        check(
+            !p.windowed && p.text && p.open == [false; 4] && p.frame == p.display.unwrap().0,
+            "Enter goes back to the full screen",
+        );
+        shoot(a, "full-again");
+        enter(a);
+        0.6
+    }));
+    s.push(Box::new(move |a| {
+        check(
+            a.probe().windowed && a.probe().frame.w == 1000.0,
+            "the window remembers its size",
+        );
+        0.0
+    }));
+}
+
+/// Waits for the thumbnails that are visible.
+fn tiles(name: &'static str) -> Step {
+    Box::new(move |a| {
+        let n = a.missing_tiles();
+        if n > 0 && WAITED.get() < 8.0 {
+            WAITED.set(WAITED.get() + 0.01);
+            return -0.01;
+        }
+        check(
+            n == 0,
+            format!("{name}: thumbnails are ready after {:.0} ms", WAITED.get() * 1e3),
+        );
+        WAITED.set(0.0);
+        shoot(a, name);
+        0.1
+    })
+}
+
+fn grid(s: &mut Vec<Step>) {
+    s.push(Box::new(|a| {
+        key(a, 36, "\r", false, false);
+        0.8
+    }));
+    s.push(tiles("grid"));
+    s.push(Box::new(|a| {
+        let (dir, rows) = a.tree().selected_for_test();
+        check(
+            rows > 2 && dir.is_dir() && a.browser().grid.grid().columns() > 2,
+            format!("the tree has {rows} rows and shows {}", dir.display()),
+        );
+        a.set_grid_size(320.0);
+        0.1
+    }));
+    s.push(tiles("grid-large"));
+    s.push(Box::new(|a| {
+        a.set_grid_size(90.0);
+        0.1
+    }));
+    s.push(tiles("grid-small"));
+    s.push(Box::new(|a| {
+        a.set_grid_size(180.0);
+        let i = a.probe().index;
+        key(a, 125, "", false, false);
+        let columns = a.browser().grid.grid().columns();
+        let j = a.probe().index;
+        check(
+            j == i + columns || j + 1 == a.probe().len,
+            format!("the down arrow goes from {i} to {j}, {columns} columns"),
+        );
+        key(a, 119, "", false, false);
+        check(a.probe().index + 1 == a.probe().len, "End goes to the last one");
+        COST.set(vec![]);
+        0.3
+    }));
+    for i in 0..120 {
+        s.push(Box::new(move |a| {
+            let t = now();
+            a.browser().grid.scroll_for_test(i as f64 * 60.0);
+            COST.with_borrow_mut(|c| c.push(now() - t));
+            0.012
+        }));
+    }
+    s.push(Box::new(|_| {
+        let c = COST.take();
+        println!("     one scroll step on the main thread: {}", stats(c.clone()));
+        check(
+            c.iter().filter(|x| **x > 0.008).count() <= 2,
+            "scrolling the grid leaves time for every frame",
+        );
+        0.0
+    }));
+    s.push(tiles("grid-scrolled"));
+    s.push(Box::new(|a| {
+        key(a, 36, "\r", false, false);
+        0.1
+    }));
+    s.push(settle(3.0));
+    s.push(Box::new(|a| {
+        let p = a.probe();
+        check(
+            !p.windowed && !p.grid && p.index + 1 == p.len,
+            "Enter opens the marked photo in the full screen",
+        );
+        shoot(a, "grid-opened");
+        0.0
+    }));
+}
+
+/// Needs a disposable folder.
+fn edit(s: &mut Vec<Step>) {
+    use svif_core::geom::Size;
+    thread_local! { static WAS: Cell<(Size, usize)> = Cell::default(); }
+    s.push(Box::new(|a| {
+        WAS.set((a.probe().size, a.probe().len));
+        key(a, 8, "c", false, false);
+        0.3
+    }));
+    s.push(Box::new(|a| {
+        shoot(a, "crop-free");
+        key(a, 20, "3", false, false);
+        0.3
+    }));
+    s.push(Box::new(|a| {
+        shoot(a, "crop-ratio");
+        key(a, 36, "\r", false, false);
+        0.6
+    }));
+    s.push(Box::new(|a| {
+        let s = a.probe().size;
+        check(
+            s != WAS.get().0 && (s.w / s.h - 4.0 / 3.0).abs() < 0.01,
+            format!("4:3 crop leaves {} x {}", s.w, s.h),
+        );
+        shoot(a, "cropped");
+        key(a, 37, "l", false, false);
+        0.5
+    }));
+    s.push(Box::new(|a| {
+        let s = a.probe().size;
+        check(s.w < s.h, "L turns the crop");
+        a.resize_for_check(Size::new(600.0, 800.0));
+        0.6
+    }));
+    s.push(Box::new(|a| {
+        check(a.probe().size == Size::new(600.0, 800.0), "resized to 600 x 800");
+        shoot(a, "edited");
+        a.save_for_test("vysledek.png");
+        1.5
+    }));
+    s.push(settle(3.0));
+    s.push(Box::new(|a| {
+        let p = a.probe();
+        check(
+            p.name == "vysledek.png" && p.size == Size::new(600.0, 800.0) && p.len == WAS.get().1 + 1,
+            format!("the copy {} is selected, {} files", p.name, p.len),
+        );
+        shoot(a, "saved");
+        key(a, 37, "l", false, false);
+        key(a, 6, "z", false, false);
+        check(a.probe().size == p.size, "Z takes the changes back");
+        key(a, 8, "c", false, false);
+        key(a, 53, "\u{1b}", false, false);
+        check(a.probe().visible, "Esc only leaves the crop");
+        0.2
+    }));
+}
+
+/// Questions open and close. Nothing is ever confirmed.
+fn dialogs(s: &mut Vec<Step>) {
+    use crate::command::Command;
+    s.push(Box::new(|a| {
+        a.run(Command::RotateLeft, 0.0);
+        0.4
+    }));
+    for (c, name) in [
+        (Command::Resize, "resize"),
+        (Command::FileTypes, "types"),
+        (Command::Save, "save"),
+    ] {
+        s.push(Box::new(move |a| {
+            a.run(c, 0.0);
+            1.2
+        }));
+        s.push(Box::new(move |a| {
+            let sheet = a.open_sheet();
+            check(sheet.is_some(), format!("the question {name} opens"));
+            if let Some(w) = sheet {
+                shoot_window(w.windowNumber(), name);
+            }
+            a.close_sheet();
+            0.6
+        }));
+    }
+}
+
+/// The opened photo has to contain a video.
+fn video(s: &mut Vec<Step>) {
+    s.push(Box::new(|a| {
+        key(a, 35, "p", false, false);
+        T.set(now());
+        0.05
+    }));
+    s.push(Box::new(|a| {
+        if !a.video_runs() && now() - T.get() < 4.0 {
+            return -0.02;
+        }
+        check(
+            a.video_runs(),
+            format!("P plays the video after {:.0} ms", (now() - T.get()) * 1e3),
+        );
+        0.4
+    }));
+    s.push(Box::new(|a| {
+        shoot(a, "video");
+        key(a, 35, "p", false, false);
+        check(!a.video_runs(), "and P stops it");
+        0.2
+    }));
+}
+
+fn browse(s: &mut Vec<Step>) {
+    // Prepared neighbours: one key press at a time, at changing phases of the refresh.
+    for i in 0..14 {
+        s.push(Box::new(move |a| {
+            if i == 0 {
+                a.samples();
+            }
+            key(a, 124, "", false, false);
+            0.35 + i as f64 * 0.0037
+        }));
+    }
+    s.push(Box::new(|a| {
+        let l: Vec<f64> = a.samples().iter().map(|s| s.presented - s.event).collect();
+        println!("     key to display, prepared images: {}", stats(l.clone()));
+        check(
+            l.iter().filter(|x| **x < 0.050).count() * 10 >= l.len() * 8,
+            "prepared images within about two refreshes",
+        );
+        0.0
+    }));
+    // A held key.
+    for i in 0..60 {
+        s.push(Box::new(move |a| {
+            key(a, 124, "", i > 0, false);
+            0.033
+        }));
+    }
+    s.push(Box::new(|a| {
+        let n = a.samples().len();
+        println!(
+            "     held for 2 s: {n} images drawn, now at {}",
+            a.probe().index + 1
+        );
+        let p = a.probe();
+        check(
+            n >= 20 || p.index + 1 == p.len,
+            "images keep coming while the key is held",
+        );
+        key(a, 124, "", false, true);
+        T.set(now());
+        0.0
+    }));
+    s.push(settle(2.0));
+    s.push(Box::new(|a| {
+        println!("     settled {:.0} ms after release", (now() - T.get()) * 1e3);
+        let p = a.probe();
+        println!("     decoded images take {} MiB", p.used >> 20);
+        0.5
+    }));
+    s.push(Box::new(|a| {
+        check(
+            a.probe().refined || a.probe().zoom >= 1.0 || a.probe().failed,
+            "the resting image is resampled in full quality",
+        );
+        let i = a.probe().index;
+        a.scrolled(
+            ScrollEvent {
+                dy: -1.0,
+                ..Default::default()
+            },
+            false,
+            Point::new(500., 500.),
+            now(),
+        );
+        check(a.probe().index != i, "wheel moves to another image");
+        0.4
+    }));
+}
+
+fn zoom(s: &mut Vec<Step>) {
+    s.push(Box::new(|a| {
+        for k in [NSEventType::LeftMouseDown, NSEventType::LeftMouseUp] {
+            mouse(a, k, 700.0, 400.0);
+        }
+        0.5
+    }));
+    s.push(Box::new(|a| {
+        check(
+            a.probe().zoom >= 1.0,
+            format!("a click goes to {:.2}", a.probe().zoom),
+        );
+        shoot(a, "detail");
+        a.samples();
+        T.set(now());
+        mouse(a, NSEventType::LeftMouseDown, 700.0, 400.0);
+        0.0
+    }));
+    // Dragging in a circle at 125 Hz.
+    for i in 0..250 {
+        s.push(Box::new(move |a| {
+            let t = i as f64 * 0.05;
+            mouse(
+                a,
+                NSEventType::LeftMouseDragged,
+                700.0 + 300.0 * t.sin(),
+                400.0 + 200.0 * t.cos(),
+            );
+            (T.get() + (i + 1) as f64 * 0.008 - now()).max(0.0)
+        }));
+    }
+    s.push(frames("dragging"));
+    s.push(Box::new(|a| {
+        mouse(a, NSEventType::LeftMouseUp, 700.0, 400.0);
+        0.2
+    }));
+    s.push(Box::new(|a| {
+        a.samples();
+        T.set(now());
+        0.0
+    }));
+    for i in 0..250 {
+        s.push(Box::new(move |a| {
+            let e = ScrollEvent {
+                dy: if i / 60 % 2 == 0 { -2.0 } else { 2.0 },
+                precise: true,
+                gesture: true,
+                modifier: true,
+                ..Default::default()
+            };
+            a.scrolled(e, false, Point::new(700., 400.), now());
+            (T.get() + (i + 1) as f64 * 0.008 - now()).max(0.0)
+        }));
+    }
+    s.push(frames("zooming"));
+}
+
+fn frames(what: &'static str) -> Step {
+    Box::new(move |a| {
+        let v = a.samples();
+        let mut t: Vec<f64> = v.iter().map(|s| s.presented).collect();
+        t.sort_by(f64::total_cmp);
+        let gaps: Vec<f64> = t.windows(2).map(|w| w[1] - w[0]).collect();
+        let late = gaps.iter().filter(|g| **g > 0.025).count();
+        let fps = gaps.len() as f64 / (t.last().unwrap_or(&1.0) - t.first().unwrap_or(&0.0));
+        println!(
+            "     {what}: {fps:.1} frames per second, {late} late of {}, input to display {}",
+            gaps.len(),
+            stats(v.iter().map(|s| s.presented - s.event).collect())
+        );
+        check(fps > 55.0, format!("{what} keeps the refresh rate"));
+        0.0
+    })
+}
+
+/// Walks through the whole folder, whatever is in it.
+fn formats(s: &mut Vec<Step>) {
+    let n = std::env::var("SVIF_COUNT")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(1);
+    for _ in 0..n {
+        s.push(settle(3.0));
+        s.push(Box::new(|a| {
+            let p = a.probe();
+            println!(
+                "     {:2} {:24} {}",
+                p.index + 1,
+                p.name,
+                if p.failed { "cannot be read" } else { "" }
+            );
+            shoot(a, &format!("f{}", p.index + 1));
+            key(a, 49, " ", false, false);
+            0.12
+        }));
+    }
+}
+
+/// Changes made in the folder, trash and undo. Runs in a disposable folder on a disk image.
+fn files(s: &mut Vec<Step>, dir: PathBuf) {
+    use crate::command::Command;
+    let (d1, d2, d3) = (dir.clone(), dir.clone(), dir);
+    s.push(Box::new(move |a| {
+        T.set(a.probe().len as f64);
+        std::fs::copy(d1.join(a.probe().name), d1.join("IMG_1b.jpg")).unwrap();
+        0.8
+    }));
+    s.push(Box::new(move |a| {
+        let p = a.probe();
+        check(
+            p.len as f64 == T.get() + 1.0,
+            format!("a new file appears in the list, {} files", p.len),
+        );
+        std::fs::remove_file(d2.join("IMG_1b.jpg")).unwrap();
+        0.8
+    }));
+    s.push(Box::new(|a| {
+        check(a.probe().len as f64 == T.get(), "and disappears again");
+        a.run(Command::Trash, 0.0);
+        0.8
+    }));
+    s.push(Box::new(|a| {
+        let p = a.probe();
+        check(
+            p.len as f64 == T.get() - 1.0,
+            format!("trash removes the image, now {} is shown", p.name),
+        );
+        check(
+            p.shown.is_some_and(|s| Some(s.0) == p.current),
+            "the next image is on screen",
+        );
+        a.run(Command::Undo, 0.0);
+        0.8
+    }));
+    s.push(Box::new(move |a| {
+        let p = a.probe();
+        check(p.len as f64 == T.get(), format!("undo brings back {}", p.name));
+        for f in std::fs::read_dir(&d3)
+            .unwrap()
+            .flatten()
+            .filter(|f| f.path().extension().is_some())
+        {
+            std::fs::remove_file(f.path()).unwrap();
+        }
+        1.0
+    }));
+    s.push(Box::new(|a| {
+        check(a.empty(), "an emptied folder shows the empty state");
+        shoot(a, "empty");
+        0.1
+    }));
+}
+
+/// A folder with thousands of photos.
+fn many(s: &mut Vec<Step>) {
+    s.push(Box::new(|a| {
+        println!("     {} files", a.probe().len);
+        key(a, 18, "+", false, false);
+        T.set(now());
+        0.05
+    }));
+    s.push(Box::new(|a| {
+        if a.strip().missing() > 0 && now() - T.get() < 5.0 {
+            return -0.01;
+        }
+        check(
+            a.strip().missing() == 0,
+            format!(
+                "visible thumbnails are ready {:.0} ms after opening",
+                (now() - T.get()) * 1e3
+            ),
+        );
+        0.0
+    }));
+    s.push(Box::new(|_| {
+        COST.set(vec![]);
+        0.0
+    }));
+    for i in 0..180 {
+        s.push(Box::new(move |a| {
+            let t = now();
+            a.strip().scroll_by(if i % 60 < 50 { 90.0 } else { 6000.0 });
+            COST.with_borrow_mut(|c| c.push(now() - t));
+            0.012
+        }));
+    }
+    s.push(Box::new(|_| {
+        let c = COST.take();
+        println!("     one scroll step on the main thread: {}", stats(c.clone()));
+        check(
+            c.iter().filter(|x| **x > 0.008).count() <= 2,
+            "scrolling thumbnails leaves time for every frame",
+        );
+        T.set(now());
+        0.0
+    }));
+    s.push(Box::new(|a| {
+        if a.strip().missing() > 0 && now() - T.get() < 5.0 {
+            return -0.01;
+        }
+        println!(
+            "     thumbnails complete {:.0} ms after the last scroll",
+            (now() - T.get()) * 1e3
+        );
+        shoot(a, "many");
+        0.0
+    }));
+}

@@ -1,0 +1,51 @@
+# Contributing
+
+Bug reports, ideas, translations and code are welcome. For a bigger change, please open an issue first, so we can agree
+on it before you spend time.
+
+## Translations
+
+One text file, no programming. See [docs/translating.md](docs/translating.md).
+
+## Code
+
+You need a Mac with Apple silicon, the Command Line Tools (`xcode-select --install`) and a current stable
+[Rust](https://rustup.rs).
+
+```sh
+cargo run --release -p svif -- photo.jpg   # run
+cargo test --workspace                     # test
+cargo clippy --workspace --all-targets --features svif/selftest
+cargo fmt --all
+scripts/bundle.sh                          # create dist/Svif.app
+scripts/install.sh                         # the same and move it to ~/Applications
+```
+
+Please run the tests, Clippy and formatting before a pull request. [docs/architecture.md](docs/architecture.md) explains
+where things are.
+
+### Test of the whole application
+
+The self test controls the real application with synthetic events. It never moves the real cursor. With
+`SVIF_HIDDEN` it runs under the desktop, so you can work meanwhile. `SVIF_OUT` gets screenshots.
+
+```sh
+cargo build --profile selftest -p svif --features selftest
+SVIF_HIDDEN=1 SVIF_PART=grid SVIF_SELFTEST=/path/photo.jpg SVIF_CONFIG=/tmp/svif.txt SVIF_OUT=/tmp target/selftest/svif
+```
+
+Parts: `panels`, `browse`, `zoom`, `formats`, `many`, `window`, `grid`, `video`, `dialogs`, `edit` (saves a file next to
+the photo) and `files` (**deletes files in the folder**, use a copy). `formats` goes
+through `SVIF_COUNT` files of the folder, one by default. `SVIF_LANGUAGE=cs` chooses the language.
+
+### Signing
+
+Without a certificate the application gets an ad-hoc signature. macOS may then ask for access to folders again after
+each build. To avoid it, create a code signing certificate named `Svif Local Signing` in Keychain Access, the
+script finds it.
+
+## Releasing
+
+1. Raise `version` in `Cargo.toml` and describe the changes in `CHANGELOG.md`.
+2. Commit and push.
+3. Run `scripts/release.sh`. Installed copies find the new version with **Check for Updates…**.

@@ -1,0 +1,739 @@
+//! Changing the photo: turning, cropping, resizing and saving a copy. And its short video.
+
+use super::*;
+use crate::ui::crop::{SHAPES, SIZE_TAG};
+use crate::ui::panel::place_turned;
+use crate::ui::resize::Form;
+use crate::ui::widgets::{more, ns};
+use objc2::Message;
+use objc2_av_foundation::*;
+use objc2_quartz_core::CALayer;
+use svif_core::edit::{self, Cropper, Edit, Grip, Shape};
+use svif_core::lang::{fill, tr};
+use svif_core::motion::Motion;
+
+/// How close to a side of the rectangle the mouse takes hold of it, in points.
+const REACH: f64 = 12.0;
+
+pub struct Playing {
+    player: Retained<AVPlayer>,
+    layer: Retained<AVPlayerLayer>,
+    end: Retained<ProtocolObject<dyn NSObjectProtocol>>,
+    /// Copy of a video that is stored inside the photo.
+    copy: Option<PathBuf>,
+}
+
+impl Model {
+    pub(super) fn edit(&self, id: FileId) -> Edit {
+        self.list
+            .position(id)
+            .and_then(|i| self.edits.get(self.list.entries()[i].path()))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Size of the image on screen before all changes, turned by its EXIF orientation.
+    fn plain_size(&self) -> Option<Size> {
+        self.shown
+            .as_ref()
+            .map(|s| s.picture.orientation.apply(s.picture.stored))
+    }
+
+    pub(super) fn precious(&self) -> usize {
+        self.edits.values().filter(|e| e.is_precious()).count()
+    }
+}
+
+impl App {
+    /// Changes the edit of the image on screen. False when there is none.
+    fn change(&'static self, event: f64, f: impl FnOnce(&mut Edit, Size)) -> bool {
+        {
+            let mut m = self.m.borrow_mut();
+            let m = &mut *m;
+            let Some(c) = m.list.current() else { return false };
+            let Some(s) = m.shown.as_ref().filter(|s| s.key.0 == c.id) else {
+                return false;
+            };
+            let image = s.picture.orientation.apply(s.picture.stored);
+            let path = c.file.path.clone();
+            let mut e = m.edits.get(&path).copied().unwrap_or_default();
+            f(&mut e, image);
+            m.view.set_image(e.result(image));
+            m.refined = None;
+            if e.is_empty() {
+                m.edits.remove(&path);
+            } else {
+                m.edits.insert(path, e);
+            }
+        }
+        self.view_changed(event);
+        self.refresh_strip();
+        true
+    }
+
+    pub(super) fn rotate(&'static self, quarters: u8, event: f64) {
+        let grid = self.m.borrow().grid;
+        if grid {
+            // Only the thumbnail is on screen. A crop needs the real size, so it waits.
+            let known = {
+                let mut m = self.m.borrow_mut();
+                let m = &mut *m;
+                let Some(c) = m.list.current() else { return };
+                let (id, path) = (c.id, c.file.path.clone());
+                let size = m.infos.get(&id).and_then(|i| i.size);
+                let mut e = m.edits.get(&path).copied().unwrap_or_default();
+                if e.is_precious() && size.is_none() {
+                    false
+                } else {
+                    e.rotate(quarters, size.unwrap_or(Size::new(1.0, 1.0)));
+                    if e.is_empty() {
+                        m.edits.remove(&path);
+                    } else {
+                        m.edits.insert(path, e);
+                    }
+                    // Placed again when the photo is opened.
+                    if m.shown.as_ref().is_some_and(|s| s.key.0 == id) {
+                        m.shown = None;
+                    }
+                    true
+                }
+            };
+            if !known {
+                return self.hud(tr().still_loading);
+            }
+            return self.refresh_strip();
+        }
+        if !self.change(event, |e, image| e.rotate(quarters, image)) {
+            self.hud(tr().still_loading);
+        }
+    }
+
+    pub(super) fn revert(&'static self) {
+        if self.m.borrow().grid {
+            let removed = {
+                let mut m = self.m.borrow_mut();
+                let m = &mut *m;
+                let Some(c) = m.list.current() else { return };
+                let removed = m.edits.remove(c.path()).is_some();
+                // Placed again when the photo is opened.
+                if m.shown.as_ref().is_some_and(|s| s.key.0 == c.id) {
+                    m.shown = None;
+                    m.refined = None;
+                }
+                removed
+            };
+            if removed {
+                self.refresh_strip();
+                self.hud(tr().reverted);
+            }
+        } else if self.change(0.0, |e, _| *e = Edit::default()) {
+            self.hud(tr().reverted);
+        } else {
+            self.hud(tr().still_loading);
+        }
+    }
+
+    /// Editing needs to see the photo itself.
+    fn see_photo(&'static self) -> bool {
+        if self.m.borrow().grid {
+            self.show_grid(false);
+        }
+        self.stop_video();
+        let m = self.m.borrow();
+        let ready = m
+            .shown
+            .as_ref()
+            .is_some_and(|s| m.list.current().is_some_and(|c| c.id == s.key.0));
+        let failed = m.failed;
+        drop(m);
+        if !ready && !failed {
+            self.hud(tr().still_loading);
+        }
+        ready
+    }
+
+    // ---- Crop ---------------------------------------------------------------------------------
+
+    pub(super) fn is_cropping(&self) -> bool {
+        self.m.borrow().crop.is_some()
+    }
+
+    pub(super) fn start_crop(&'static self) {
+        if self.is_cropping() {
+            return self.end_crop();
+        }
+        if !self.see_photo() {
+            return;
+        }
+        self.cancel_input();
+        {
+            let mut m = self.m.borrow_mut();
+            let Some(id) = m.list.current().map(|c| c.id) else {
+                return;
+            };
+            m.crop = Some((id, Cropper::new(m.view.image())));
+            m.view.fit();
+        }
+        self.ui.help.view.setHidden(true);
+        self.sync_panels();
+        self.view_changed(0.0);
+        self.refresh_text();
+    }
+
+    pub(super) fn end_crop(&'static self) {
+        if self.m.borrow_mut().crop.take().is_none() {
+            return;
+        }
+        self.ui.crop.hide();
+        self.sync_panels();
+        self.view_changed(0.0);
+        self.refresh_text();
+    }
+
+    /// The image under the rectangle was replaced by another one.
+    pub(super) fn check_crop(&'static self) {
+        let gone = {
+            let m = self.m.borrow();
+            m.crop
+                .as_ref()
+                .is_some_and(|(id, _)| m.list.current().is_none_or(|c| c.id != *id))
+        };
+        if gone {
+            self.end_crop();
+        }
+    }
+
+    fn cropper<T>(&'static self, f: impl FnOnce(&mut Cropper) -> T) -> Option<T> {
+        let r = self.m.borrow_mut().crop.as_mut().map(|c| f(&mut c.1));
+        self.draw_crop();
+        r
+    }
+
+    pub(super) fn draw_crop(&self) {
+        let (image, r, pixels, shape) = {
+            let m = self.m.borrow();
+            let Some((_, c)) = &m.crop else { return };
+            let (k, top) = m.display.as_ref().map_or((1.0, 0.0), |d| (d.scale, d.image_top));
+            let (v, z, p) = (m.view.draw_rect(), m.view.zoom() / k, c.rect());
+            let image = Rect::new(v.x / k, v.y / k + top, v.w / k, v.h / k);
+            let r = Rect::new(image.x + p.x * z, image.y + p.y * z, p.w * z, p.h * z);
+            (image, r, p, c.shape())
+        };
+        self.ui.crop.show(image, r, pixels, shape);
+    }
+
+    pub(super) fn run_crop(&'static self, c: Command) {
+        use Command::*;
+        match c {
+            CropApply => {
+                let Some(r) = self.m.borrow().crop.as_ref().map(|c| c.1.rect()) else {
+                    return;
+                };
+                self.end_crop();
+                self.change(0.0, |e, image| e.cut(r, image));
+                self.hud(&format!("{} × {}", r.w, r.h));
+            }
+            CropCancel => self.end_crop(),
+            CropSwap => {
+                if self.cropper(Cropper::swap) == Some(false) {
+                    self.hud(tr().crop_shape_first);
+                }
+            }
+            CropSizes => {
+                let size = self.m.borrow().view.image();
+                self.ui.crop.sizes_menu(self.mtm, size);
+            }
+            _ => {
+                if let Some((_, _, s)) = SHAPES.iter().find(|s| s.0 == c) {
+                    self.cropper(|c| c.set_shape(*s));
+                }
+            }
+        }
+    }
+
+    pub(super) fn crop_size(&'static self, tag: isize) {
+        let Some(&(w, h)) = edit::SIZES.get((tag - SIZE_TAG) as usize) else {
+            return;
+        };
+        self.cropper(|c| c.set_shape(Shape::Pixels(w, h)) || c.set_shape(Shape::Pixels(h, w)));
+    }
+
+    /// All keys belong to the rectangle while it is being chosen.
+    pub(super) fn crop_key(&'static self, e: &NSEvent) {
+        use Command::*;
+        let far = e.modifierFlags().contains(NSEventModifierFlags::Shift);
+        let d = if far { 10.0 } else { 1.0 };
+        let move_by = |x: f64, y: f64| {
+            self.cropper(|c| c.nudge(x * d, y * d));
+        };
+        match e.keyCode() {
+            123 => move_by(-1.0, 0.0),
+            124 => move_by(1.0, 0.0),
+            125 => move_by(0.0, 1.0),
+            126 => move_by(0.0, -1.0),
+            24 | 69 => self.run(ZoomIn, e.timestamp()),
+            27 | 78 => self.run(ZoomOut, e.timestamp()),
+            _ if e.isARepeat() => {}
+            36 | 76 => self.run_crop(CropApply),
+            53 | 8 => self.end_crop(),
+            7 => self.run_crop(CropSwap),
+            25 => self.run_crop(CropSizes),
+            k => {
+                if let Some(i) = [18, 19, 20, 21, 23, 22, 26, 28].iter().position(|x| *x == k) {
+                    self.run_crop(SHAPES[i].0);
+                }
+            }
+        }
+    }
+
+    /// Position in pixels of the image, and the reach of the mouse there.
+    fn on_image(&self, p: Point) -> (Point, f64) {
+        let q = self.image_pixels(p);
+        let m = self.m.borrow();
+        let (r, z) = (m.view.image_rect(), m.view.zoom());
+        let k = m.display.as_ref().map_or(1.0, |d| d.scale);
+        (Point::new((q.x - r.x) / z, (q.y - r.y) / z), REACH * k / z)
+    }
+
+    pub(super) fn crop_down(&'static self, p: Point) {
+        let (at, slop) = self.on_image(p);
+        self.cropper(|c| c.down(at, slop));
+    }
+
+    pub(super) fn crop_drag(&'static self, p: Point) {
+        let (at, _) = self.on_image(p);
+        self.cropper(|c| c.drag(at));
+    }
+
+    pub(super) fn crop_up(&'static self) {
+        let least = self.on_image(Point::default()).1;
+        self.cropper(|c| c.up(least.max(2.0)));
+    }
+
+    pub(super) fn crop_cursor(&self, p: Point) {
+        let (at, slop) = self.on_image(p);
+        let grip = match &self.m.borrow().crop {
+            Some((_, c)) if !c.is_dragging() => c.grip(at, slop),
+            _ => return,
+        };
+        if ui::from_ns(self.ui.crop.bar.view.frame()).contains(p) {
+            return NSCursor::arrowCursor().set();
+        }
+        #[allow(deprecated)]
+        match grip {
+            Grip::Move => NSCursor::openHandCursor(),
+            Grip::Side(_, 0) => NSCursor::resizeLeftRightCursor(),
+            Grip::Side(0, _) => NSCursor::resizeUpDownCursor(),
+            _ => NSCursor::crosshairCursor(),
+        }
+        .set();
+    }
+
+    // ---- Resize -------------------------------------------------------------------------------
+
+    pub(super) fn ask_size(&'static self) {
+        if !self.see_photo() {
+            return;
+        }
+        let (base, now, id, edit) = {
+            let m = self.m.borrow();
+            let (Some(image), Some(id)) = (m.plain_size(), m.list.current().map(|c| c.id)) else {
+                return;
+            };
+            let e = m.edit(id);
+            (Edit { size: None, ..e }.result(image), e.result(image), id, e)
+        };
+        let form = Form::new(self.mtm, base, now);
+        let a = NSAlert::new(self.mtm);
+        a.setMessageText(&ns(tr().resize));
+        a.setInformativeText(&ns(&fill(tr().size_now, &[("w", &now.w), ("h", &now.h)])));
+        a.setAccessoryView(Some(&form.view(self.mtm)));
+        a.addButtonWithTitle(&ns(tr().size_apply));
+        a.addButtonWithTitle(&ns(tr().cancel))
+            .setKeyEquivalent(ns_string!("\u{1b}"));
+        a.layout();
+        a.window().setInitialFirstResponder(Some(form.first()));
+        self.sheet(&a, move |i| {
+            if i != 0 || !form.is_changed() {
+                return;
+            }
+            // A save that ended meanwhile takes the changes away.
+            let same = with(|a| {
+                let m = a.m.borrow();
+                m.list.current().is_some_and(|c| c.id == id) && m.edit(id) == edit
+            });
+            if same != Some(true) {
+                with(|a| a.message(tr().photo_changed, false));
+                return;
+            }
+            match form.value().filter(|s| edit::can_save(*s)) {
+                Some(to) => with(|a| a.resize_to(to)),
+                None => with(|a| a.message(tr().size_wrong, false)),
+            };
+        });
+    }
+
+    pub(super) fn resize_to(&'static self, to: Size) {
+        if self.change(0.0, |e, image| e.resize(to, image)) {
+            self.hud(&format!("{} × {}", to.w, to.h));
+        }
+    }
+
+    /// A question that belongs to the window. `done` gets the index of the button.
+    pub(super) fn sheet(&'static self, a: &NSAlert, done: impl Fn(isize) + 'static) {
+        self.cancel_input();
+        self.stop_video();
+        let kept = a.retain();
+        let done = RcBlock::new(move |r: NSModalResponse| {
+            // The question lives until it is answered.
+            let _ = &kept;
+            done(r - NSAlertFirstButtonReturn);
+        });
+        a.beginSheetModalForWindow_completionHandler(&self.ui.window, Some(&done));
+    }
+
+    // ---- Save ---------------------------------------------------------------------------------
+
+    pub(super) fn ask_save(&'static self) {
+        let (path, edit) = {
+            let m = self.m.borrow();
+            let Some(c) = m.list.current() else { return };
+            (c.file.path.clone(), m.edit(c.id))
+        };
+        if edit.is_empty() {
+            return self.hud(tr().nothing_to_save);
+        }
+        self.cancel_input();
+        self.stop_video();
+        let dir = path.parent().unwrap_or(Path::new("/")).to_path_buf();
+        let name = edit::copy_name(&file_name(&path), |n| {
+            let p = dir.join(n);
+            p.exists() || self.m.borrow().saving.contains(&p)
+        });
+        let p = NSSavePanel::savePanel(self.mtm);
+        p.setTitle(Some(&ns(tr().save_title)));
+        p.setMessage(Some(&ns(&fill(
+            tr().save_changes,
+            &[("changes", &edit.describe().unwrap_or_default())],
+        ))));
+        p.setPrompt(Some(&ns(tr().save)));
+        p.setNameFieldStringValue(&NSString::from_str(&name));
+        p.setExtensionHidden(false);
+        p.setCanCreateDirectories(true);
+        if let Some(u) = files::url(&dir) {
+            p.setDirectoryURL(Some(&u));
+        }
+        let panel = p.clone();
+        let done = RcBlock::new(move |r: NSModalResponse| {
+            if r != NSModalResponseOK {
+                return;
+            }
+            if let Some(to) = panel.URL().and_then(|u| files::path(&u)) {
+                with(|a| a.save_copy(path.clone(), edit, to));
+            }
+        });
+        p.beginSheetModalForWindow_completionHandler(&self.ui.window, &done);
+    }
+
+    pub(super) fn save_copy(&'static self, from: PathBuf, edit: Edit, to: PathBuf) {
+        let to = files::normalize(&to);
+        if self.m.borrow().saving.contains(&to) {
+            return self.message(tr().already_saving, false);
+        }
+        self.message(tr().saving, false);
+        self.m.borrow_mut().saving.push(to.clone());
+        in_background(move || {
+            let r = crate::save::save(&from, &edit, &to);
+            on_main(move |a| {
+                a.m.borrow_mut().saving.retain(|p| *p != to);
+                match r {
+                    Ok(()) => a.saved(from, edit, to),
+                    Err(e) => a.message(&e, false),
+                }
+            });
+        });
+    }
+
+    fn saved(&'static self, from: PathBuf, edit: Edit, to: PathBuf) {
+        let (stayed, in_list, taken, replaced) = {
+            let mut m = self.m.borrow_mut();
+            let m = &mut *m;
+            // Changes made while saving are not in the file.
+            let taken = m.edits.get(&from) == Some(&edit);
+            if taken {
+                m.edits.remove(&from);
+            }
+            // Files opened together are not watched, a new version has to be noticed here.
+            let replaced = m.fixed && m.list.entries().iter().any(|e| e.path() == to);
+            if replaced {
+                let files = m.list.entries().iter().map(|e| {
+                    if e.path() == to {
+                        found(&to)
+                    } else {
+                        e.file.clone()
+                    }
+                });
+                let files: Vec<FoundFile> = files.collect();
+                m.list.update(files);
+            }
+            (
+                m.list.current().is_some_and(|c| c.file.path == from),
+                !m.fixed && m.folder.as_deref() == to.parent(),
+                taken,
+                replaced,
+            )
+        };
+        // The original on screen goes back to what the file really holds.
+        if stayed && taken {
+            // The rectangle was chosen in what is no longer on screen.
+            self.end_crop();
+        }
+        if replaced {
+            self.files_changed();
+        }
+        self.replace_shown();
+        self.message(&fill(tr().saved_as, &[("name", &file_name(&to))]), false);
+        if stayed && in_list {
+            self.show_file(to);
+        }
+    }
+
+    /// Places the current image again, with its present changes.
+    fn replace_shown(&'static self) {
+        self.m.borrow_mut().shown = None;
+        self.show_current(0.0);
+        self.refresh_strip();
+    }
+
+    /// Only once nothing would be lost, or after the user agreed.
+    pub(super) fn may_quit(&'static self) -> bool {
+        let (n, first, saving) = {
+            let m = self.m.borrow();
+            let first = m
+                .list
+                .entries()
+                .iter()
+                .position(|e| m.edits.get(e.path()).is_some_and(Edit::is_precious));
+            (m.precious(), first, !m.saving.is_empty())
+        };
+        if saving {
+            self.message(tr().still_saving, false);
+            return false;
+        }
+        if n == 0 || cfg!(feature = "selftest") {
+            return true;
+        }
+        self.cancel_input();
+        let a = NSAlert::new(self.mtm);
+        a.setMessageText(&NSString::from_str(&if n == 1 {
+            tr().quit_one.to_string()
+        } else {
+            fill(tr().quit_more, &[("count", &n)])
+        }));
+        a.setInformativeText(&ns(tr().quit_note));
+        if first.is_some() {
+            a.addButtonWithTitle(&ns(&more(tr().save)));
+        }
+        let drop = a.addButtonWithTitle(&ns(tr().quit_discard));
+        drop.setKeyEquivalent(ns_string!("d"));
+        drop.setKeyEquivalentModifierMask(NSEventModifierFlags::Command);
+        a.addButtonWithTitle(&ns(tr().quit_stay))
+            .setKeyEquivalent(ns_string!("\u{1b}"));
+        let mut i = a.runModal() - NSAlertFirstButtonReturn;
+        if first.is_none() {
+            i += 1;
+        }
+        if i == 0 {
+            // After the termination was called off.
+            after(0.05, move |a| {
+                if let Some(i) = first {
+                    a.select(i);
+                }
+                a.ask_save();
+            });
+        }
+        i == 1
+    }
+
+    // ---- Video --------------------------------------------------------------------------------
+
+    pub(super) fn is_playing(&self) -> bool {
+        self.playing.borrow().is_some()
+    }
+
+    pub(super) fn play(&'static self) {
+        if self.is_playing() {
+            return self.stop_video();
+        }
+        if !self.see_photo() {
+            return;
+        }
+        let Some((id, path)) = self
+            .m
+            .borrow()
+            .list
+            .current()
+            .map(|c| (c.id, c.file.path.clone()))
+        else {
+            return;
+        };
+        in_background(move || {
+            let found = svif_core::motion::find(&path).map(|m| match m {
+                Motion::Beside(p) => Some((p, false)),
+                Motion::Inside { start, len } => take_out(&path, start, len).map(|p| (p, true)),
+            });
+            on_main(move |a| match found {
+                None => a.hud(tr().no_video),
+                Some(None) => a.message(tr().video_failed, false),
+                Some(Some((p, copy))) => a.play_file(id, p, copy),
+            });
+        });
+    }
+
+    fn play_file(&'static self, id: FileId, file: PathBuf, copy: bool) {
+        let wanted = {
+            let m = self.m.borrow();
+            m.visible && !m.grid && m.crop.is_none() && m.shown.as_ref().is_some_and(|s| s.key.0 == id)
+        };
+        let url = files::url(&file).filter(|_| wanted && !self.is_playing());
+        let Some(url) = url else {
+            if copy {
+                let _ = std::fs::remove_file(&file);
+            }
+            return;
+        };
+        // In points: the visible result, and the whole image around it.
+        let (part, whole, turn) = {
+            let m = self.m.borrow();
+            let Some(image) = m.plain_size() else { return };
+            let (k, top) = m.display.as_ref().map_or((1.0, 0.0), |d| (d.scale, d.image_top));
+            let e = m.edit(id);
+            let v = m.view.draw_rect();
+            let w = e.whole(v, image);
+            (
+                ui::rect(v.x / k, v.y / k + top, v.w / k, v.h / k),
+                ui::rect((w.x - v.x) / k, (w.y - v.y) / k, w.w / k, w.h / k),
+                e.turn,
+            )
+        };
+        let (player, layer) = unsafe {
+            let p = AVPlayer::playerWithURL(&url, self.mtm);
+            let l = AVPlayerLayer::playerLayerWithPlayer(Some(&p));
+            (p, l)
+        };
+        let view = &self.ui.video;
+        view.setFrame(part);
+        ui::still(|| {
+            place_turned(&layer, whole, turn);
+            if let Some(root) = view.layer() {
+                root.setMasksToBounds(true);
+                root.addSublayer(&layer);
+            }
+        });
+        view.setHidden(false);
+        let done = RcBlock::new(|_: NonNull<NSNotification>| {
+            with(|a| a.stop_video());
+        });
+        let end = unsafe {
+            let item = player.currentItem();
+            NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
+                Some(AVPlayerItemDidPlayToEndTimeNotification),
+                item.as_deref().map(|i| i as &AnyObject),
+                Some(&NSOperationQueue::mainQueue()),
+                &done,
+            )
+        };
+        unsafe { player.play() };
+        *self.playing.borrow_mut() = Some(Playing {
+            player,
+            layer,
+            end,
+            copy: copy.then_some(file),
+        });
+        after(2.0, |a| {
+            let failed = a.playing.borrow().as_ref().is_some_and(|p| unsafe {
+                p.player
+                    .currentItem()
+                    .is_none_or(|i| i.status() == AVPlayerItemStatus::Failed)
+            });
+            if failed {
+                a.stop_video();
+                a.message(tr().video_failed, false);
+            }
+        });
+    }
+
+    pub(super) fn stop_video(&self) {
+        let Some(p) = self.playing.borrow_mut().take() else {
+            return;
+        };
+        self.ui.video.setHidden(true);
+        unsafe {
+            p.player.pause();
+            let end: &AnyObject = p.end.as_ref();
+            NSNotificationCenter::defaultCenter().removeObserver(end);
+        }
+        let l: &CALayer = &p.layer;
+        l.removeFromSuperlayer();
+        if let Some(f) = p.copy {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+
+    #[cfg(feature = "selftest")]
+    pub fn resize_for_check(&'static self, to: Size) {
+        self.resize_to(to);
+    }
+
+    #[cfg(feature = "selftest")]
+    pub fn save_for_test(&'static self, name: &str) {
+        let (from, e) = {
+            let m = self.m.borrow();
+            let c = m.list.current().expect("an image");
+            (c.file.path.clone(), m.edit(c.id))
+        };
+        let to = from.with_file_name(name);
+        self.save_copy(from, e, to);
+    }
+
+    #[cfg(feature = "selftest")]
+    pub fn open_sheet(&self) -> Option<Retained<NSWindow>> {
+        self.ui.window.attachedSheet()
+    }
+
+    /// Calls the open question off.
+    #[cfg(feature = "selftest")]
+    pub fn close_sheet(&self) {
+        if let Some(s) = self.open_sheet() {
+            self.ui
+                .window
+                .endSheet_returnCode(&s, NSAlertFirstButtonReturn + 1);
+        }
+    }
+
+    /// The video runs and its first frame is on screen.
+    #[cfg(feature = "selftest")]
+    pub fn video_runs(&self) -> bool {
+        self.playing
+            .borrow()
+            .as_ref()
+            .is_some_and(|p| unsafe { p.player.rate() > 0.0 && p.layer.isReadyForDisplay() })
+    }
+}
+
+/// The player only takes files, so the video from inside of a photo gets its own for a while.
+fn take_out(photo: &Path, start: u64, len: u64) -> Option<PathBuf> {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let n = COUNT.fetch_add(1, Ordering::Relaxed);
+    let to = std::env::temp_dir().join(format!("svif-video-{}-{n}.mp4", std::process::id()));
+    let mut f = std::fs::File::open(photo).ok()?;
+    f.seek(SeekFrom::Start(start)).ok()?;
+    let mut out = std::fs::File::create(&to).ok()?;
+    if std::io::copy(&mut f.take(len), &mut out).is_err() {
+        let _ = std::fs::remove_file(&to);
+        return None;
+    }
+    Some(to)
+}

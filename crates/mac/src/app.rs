@@ -1,0 +1,2781 @@
+//! Application state and everything that happens in response to input.
+//!
+//! The state lives in one `RefCell`. It is never borrowed across a call into AppKit that
+//! could come back here, so every method first decides, then lets go, then acts.
+
+use crate::canvas::{Canvas, Frame, now};
+use crate::command::Command;
+use crate::files::{self, FinderOrder, Trashed};
+use crate::gpu::{Gpu, Refined, Scene};
+use crate::loader::{Event, Loader, Pic};
+use crate::menu;
+use crate::thumbs::{Thumbs, load_info};
+use crate::ui::bottom::{self, Bottom};
+use crate::ui::browser::Browser;
+use crate::ui::crop::Crop;
+use crate::ui::side::{Left, Right};
+use crate::ui::stage::{self, Empty, Help, Hud, PhotoText, Stage, Window};
+use crate::ui::top::{Item, Top};
+use crate::ui::widgets::ns;
+use crate::ui::{self, panel::Slide};
+use block2::RcBlock;
+use dispatch2::{DispatchQoS, DispatchQueue, DispatchTime, GlobalQueueIdentifier};
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2_app_kit::*;
+use objc2_foundation::*;
+use objc2_quartz_core::CADisplayLink;
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::ptr::NonNull;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use svif_core::config::{Config, ScrollDevice};
+use svif_core::edges::{Edge, EdgeMap, Panels};
+use svif_core::edit::{Cropper, Edit};
+use svif_core::geom::{Point, Rect, Size};
+use svif_core::info::Info;
+use svif_core::info::position;
+use svif_core::lang::{fill, tr};
+use svif_core::list::{FileId, FileList, FoundFile, Listing, file_name, read_folder};
+use svif_core::pointer::{self, Pointer};
+use svif_core::scroll::{self, ScrollEvent, Scroller};
+use svif_core::store::{Key, Tier};
+use svif_core::viewport::{Mode, Viewport};
+
+mod browse;
+mod edits;
+mod setup;
+
+/// How long to wait for the first image before the window appears without it.
+const SHOW_PATIENCE: f64 = 0.120;
+/// A message the user has to read, unlike a mere counter.
+const READ_TIME: f64 = 4.0;
+/// Memory kept while hidden.
+const HIDDEN_BYTES: u64 = 256 << 20;
+
+thread_local! {
+    static APP: OnceCell<&'static App> = const { OnceCell::new() };
+    static DELEGATE: OnceCell<Retained<Delegate>> = const { OnceCell::new() };
+}
+
+pub fn with<R>(f: impl FnOnce(&'static App) -> R) -> Option<R> {
+    APP.with(|a| a.get().copied()).map(f)
+}
+
+/// Runs on the main thread soon. Callable from anywhere.
+fn on_main(f: impl FnOnce(&'static App) + Send + 'static) {
+    DispatchQueue::main().exec_async(move || {
+        with(f);
+    });
+}
+
+fn after(seconds: f64, f: impl FnOnce(&'static App) + Send + 'static) {
+    if let Ok(t) = DispatchTime::try_from(Duration::from_secs_f64(seconds)) {
+        let _ = DispatchQueue::main().after(t, move || {
+            with(f);
+        });
+    }
+}
+
+fn in_background(f: impl FnOnce() + Send + 'static) {
+    DispatchQueue::global_queue(GlobalQueueIdentifier::QualityOfService(
+        DispatchQoS::UserInitiated,
+    ))
+    .exec_async(f);
+}
+
+pub fn percent(zoom: f64) -> String {
+    fill(tr().percent, &[("n", &(zoom * 100.0).round())])
+}
+
+struct Shown {
+    key: Key,
+    picture: Pic,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Display {
+    id: u32,
+    frame: Rect,
+    scale: f64,
+    safe_top: f64,
+    /// The image starts here, below the thumbnails that stay in an ordinary window.
+    image_top: f64,
+}
+
+struct Undo {
+    file: Trashed,
+    /// Where it was in the list, for files that were opened together.
+    index: usize,
+    listing: u64,
+}
+
+struct Model {
+    cfg: Config,
+    list: FileList,
+    view: Viewport,
+    panels: Panels,
+    pointer: Pointer,
+    scroller: Scroller,
+    /// Changes made by the user. They live only here until a copy is saved.
+    edits: HashMap<PathBuf, Edit>,
+    /// The rectangle being chosen and the image it belongs to.
+    crop: Option<(FileId, Cropper)>,
+    /// Copies being written.
+    saving: Vec<PathBuf>,
+    shown: Option<Shown>,
+    refined: Option<Refined>,
+    refine_at: Option<f64>,
+    /// The current image cannot be read.
+    failed: bool,
+
+    holding: bool,
+    hold_until: Option<f64>,
+    stepped_at: f64,
+    wheel_at: f64,
+
+    folder: Option<PathBuf>,
+    /// Several files were opened together, the folder does not matter.
+    fixed: bool,
+    listing: u64,
+    listed: bool,
+    relist_at: Option<f64>,
+    relist_first: f64,
+    /// Something changed while the first listing was running.
+    relist_pending: bool,
+
+    display: Option<Display>,
+    visible: bool,
+    show_by: Option<f64>,
+    hud_until: Option<f64>,
+    trashing: HashSet<FileId>,
+    trashed: Vec<Undo>,
+    /// Undo was asked for while the file was still on its way to the Trash.
+    undo_next: bool,
+    infos: HashMap<FileId, Info>,
+    reading: HashSet<FileId>,
+    /// An ordinary window instead of the full screen.
+    windowed: bool,
+    /// The window shows folders and thumbnails, not the photo.
+    grid: bool,
+    /// The same for the next time the window appears.
+    want_grid: bool,
+    /// Size of thumbnails in the settings file.
+    grid_saved: f64,
+    /// Pinned panels of the other kind of window.
+    other_pins: [bool; 4],
+    window_frame: Option<NSRect>,
+    zoomed_with_right: bool,
+    cursor: Point,
+}
+
+struct Ui {
+    window: Retained<Window>,
+    stage: Retained<Stage>,
+    metal: Retained<ui::widgets::Plain>,
+    top: Top,
+    left: Left,
+    right: Right,
+    bottom: Bottom,
+    hud: Hud,
+    text: PhotoText,
+    video: Retained<ui::widgets::Plain>,
+    crop: Crop,
+    browser: Browser,
+    empty: Empty,
+    help: Help,
+    link: Retained<CADisplayLink>,
+    timer: Retained<NSTimer>,
+}
+
+pub struct App {
+    mtm: MainThreadMarker,
+    m: RefCell<Model>,
+    ui: Ui,
+    canvas: Canvas,
+    loader: Arc<Loader>,
+    thumbs: Arc<Thumbs>,
+    dirty: Cell<bool>,
+    idle_frames: Cell<u32>,
+    event: Cell<f64>,
+    watcher: RefCell<Option<notify::RecommendedWatcher>>,
+    settings: PathBuf,
+    playing: RefCell<Option<edits::Playing>>,
+}
+
+fn settings_path() -> PathBuf {
+    match std::env::var_os("SVIF_CONFIG") {
+        Some(p) => p.into(),
+        None => std::env::home_dir()
+            .unwrap_or_default()
+            .join("Library/Application Support/Svif/settings.txt"),
+    }
+}
+
+impl App {
+    fn new(mtm: MainThreadMarker, gpu: Arc<Gpu>) -> App {
+        let settings = settings_path();
+        let cfg = Config::parse(&std::fs::read_to_string(&settings).unwrap_or_default());
+        let loader = Loader::new(gpu.clone(), &cfg, Box::new(|e| on_main(move |a| a.loaded(e))));
+        let waiting = Arc::new(AtomicBool::new(false));
+        let thumbs = Thumbs::new(move |_| {
+            // Many arrive at once, one refresh is enough for all of them.
+            if !waiting.swap(true, Ordering::AcqRel) {
+                let w = waiting.clone();
+                on_main(move |a| {
+                    w.store(false, Ordering::Release);
+                    a.thumbs_ready();
+                });
+            }
+        });
+
+        let canvas = Canvas::new(gpu);
+        let (window, stage) = stage::window(mtm);
+        let metal = stage::metal_view(mtm, &canvas.layer);
+        let ui = {
+            let link = unsafe { stage.displayLinkWithTarget_selector(&stage, sel!(svifFrame:)) };
+            link.setPaused(true);
+            unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
+            let tick = RcBlock::new(|_: NonNull<NSTimer>| {
+                with(|a| a.tick());
+            });
+            let timer = unsafe { NSTimer::timerWithTimeInterval_repeats_block(1e9, true, &tick) };
+            unsafe { NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes) };
+            Ui {
+                top: Top::new(mtm),
+                left: Left::new(mtm),
+                right: Right::new(mtm),
+                bottom: Bottom::new(mtm),
+                hud: Hud::new(mtm),
+                text: PhotoText::new(mtm),
+                video: {
+                    let v = ui::widgets::Plain::new(mtm, ui::rect(0.0, 0.0, 10.0, 10.0));
+                    v.setWantsLayer(true);
+                    v.setHidden(true);
+                    v
+                },
+                crop: Crop::new(mtm),
+                browser: Browser::new(mtm),
+                empty: Empty::new(mtm),
+                help: Help::new(mtm),
+                window,
+                stage,
+                metal,
+                link,
+                timer,
+            }
+        };
+        let views: [&NSView; 13] = [
+            &ui.metal,
+            &ui.video,
+            &ui.text.view,
+            &ui.crop.view,
+            &ui.browser.view,
+            ui.hud.view(),
+            &ui.empty.view,
+            &ui.top.slide.view,
+            &ui.left.slide.view,
+            &ui.right.slide.view,
+            &ui.bottom.slide.view,
+            &ui.crop.bar.view,
+            &ui.help.view,
+        ];
+        for v in views {
+            ui.stage.addSubview(v);
+        }
+        let m = Model {
+            view: Viewport::new(&cfg),
+            list: FileList::default(),
+            panels: Panels::default(),
+            pointer: Pointer::default(),
+            scroller: Scroller::default(),
+            edits: HashMap::new(),
+            crop: None,
+            saving: vec![],
+            shown: None,
+            refined: None,
+            refine_at: None,
+            failed: false,
+            holding: false,
+            hold_until: None,
+            stepped_at: 0.0,
+            wheel_at: 0.0,
+            folder: None,
+            fixed: false,
+            listing: 0,
+            listed: false,
+            relist_at: None,
+            relist_first: 0.0,
+            relist_pending: false,
+            display: None,
+            visible: false,
+            show_by: None,
+            hud_until: None,
+            trashing: HashSet::new(),
+            trashed: vec![],
+            undo_next: false,
+            infos: HashMap::new(),
+            reading: HashSet::new(),
+            windowed: false,
+            grid: false,
+            want_grid: true,
+            grid_saved: cfg.grid_size,
+            other_pins: [true, false, false, false],
+            window_frame: None,
+            zoomed_with_right: false,
+            cursor: Point::default(),
+            cfg,
+        };
+        let a = App {
+            mtm,
+            m: RefCell::new(m),
+            ui,
+            canvas,
+            loader,
+            thumbs,
+            dirty: Cell::new(false),
+            idle_frames: Cell::new(0),
+            event: Cell::new(0.0),
+            watcher: RefCell::new(None),
+            settings,
+            playing: RefCell::new(None),
+        };
+        a.apply_blur();
+        a
+    }
+
+    fn cfg<T>(&self, f: impl FnOnce(&Config) -> T) -> T {
+        f(&self.m.borrow().cfg)
+    }
+
+    // ---- Opening ----------------------------------------------------------------------
+
+    /// From Finder, by dropping or from the menu. A photo is there to be seen, so thumbnails
+    /// give way to the full screen.
+    pub fn open(&'static self, paths: Vec<PathBuf>) {
+        let photo = paths.first().is_some_and(|p| !p.is_dir());
+        self.open_here(paths);
+        if photo && self.m.borrow().grid {
+            self.toggle_window();
+        }
+    }
+
+    fn open_here(&'static self, paths: Vec<PathBuf>) {
+        let Some(first) = paths.first() else { return };
+        self.attach_display();
+        let generation = {
+            let mut m = self.m.borrow_mut();
+            m.listing += 1;
+            m.listed = false;
+            m.relist_at = None;
+            m.relist_pending = false;
+            m.undo_next = false;
+            m.infos.clear();
+            m.reading.clear();
+            m.failed = false;
+            m.fixed = paths.len() > 1;
+            m.holding = false;
+            m.hold_until = None;
+            m.listing
+        };
+        *self.watcher.borrow_mut() = None;
+        if !self.m.borrow().visible {
+            // A slow image must not be preceded by the one from last time.
+            {
+                let mut m = self.m.borrow_mut();
+                m.shown = None;
+                m.refined = None;
+            }
+            self.loader.set_shown(None);
+        }
+        self.loader.resume();
+        if paths.len() > 1 {
+            let files: Vec<FoundFile> = paths
+                .iter()
+                .map(|p| found(&files::normalize(p)))
+                .filter(|f| !f.path.is_dir())
+                .collect();
+            {
+                let mut m = self.m.borrow_mut();
+                m.folder = files.first().and_then(|f| f.path.parent()).map(Path::to_path_buf);
+                m.list.reset(files, 0);
+                m.listed = true;
+            }
+            self.files_changed();
+        } else {
+            let first = files::normalize(first);
+            let (dir, file) = if first.is_dir() {
+                (std::fs::canonicalize(&first).unwrap_or(first), None)
+            } else {
+                (
+                    first.parent().unwrap_or(Path::new("/")).to_path_buf(),
+                    Some(first),
+                )
+            };
+            {
+                let mut m = self.m.borrow_mut();
+                m.folder = Some(dir.clone());
+                m.list.reset(file.iter().map(|f| found(f)).collect(), 0);
+            }
+            // The image itself does not wait for the listing, which may ask for permission.
+            self.files_changed();
+            self.read_listing(generation, dir, file);
+        }
+        let dir = {
+            let m = self.m.borrow();
+            m.folder.clone().filter(|_| m.grid)
+        };
+        if let Some(d) = dir {
+            self.tree().reveal(&d);
+        }
+        self.appear();
+    }
+
+    fn read_listing(&self, generation: u64, dir: PathBuf, file: Option<PathBuf>) {
+        in_background(move || {
+            // Watching starts first, otherwise a change during the listing would be missed.
+            let w = watch_folder(&dir);
+            let l = read_folder(&dir, &FinderOrder, file.as_deref());
+            let w = w.filter(|_| l.is_ok());
+            on_main(move |a| a.listed(generation, l, w));
+        });
+    }
+
+    fn listed(
+        &'static self,
+        generation: u64,
+        l: std::io::Result<Listing>,
+        w: Option<notify::RecommendedWatcher>,
+    ) {
+        // The user may have left in the meantime. Then only the list is kept.
+        let (wanted, again) = {
+            let mut m = self.m.borrow_mut();
+            if m.listing != generation {
+                return;
+            }
+            m.listed = true;
+            (
+                m.visible || m.show_by.is_some(),
+                std::mem::take(&mut m.relist_pending),
+            )
+        };
+        *self.watcher.borrow_mut() = w;
+        match l {
+            Ok(l) => {
+                {
+                    let mut m = self.m.borrow_mut();
+                    if m.list.is_empty() {
+                        m.list.reset(l.files, l.opened.unwrap_or(0));
+                    } else {
+                        m.list.adopt(l.files, l.opened);
+                    }
+                }
+                self.files_changed();
+                if wanted {
+                    self.appear();
+                }
+                if again {
+                    self.relist();
+                }
+            }
+            Err(e) if wanted => {
+                self.show_window();
+                self.sync_empty();
+                self.folder_error(&e);
+            }
+            Err(_) => {}
+        }
+    }
+
+    fn folder_error(&'static self, e: &std::io::Error) {
+        match e.kind() {
+            std::io::ErrorKind::PermissionDenied => self.message(tr().no_access, true),
+            std::io::ErrorKind::NotFound => self.message(tr().folder_gone, false),
+            _ => self.message(tr().folder_unreadable, false),
+        }
+    }
+
+    /// Something happened in the folder. Waits for quiet, but not forever.
+    fn folder_event(&'static self) {
+        let t = now();
+        {
+            let mut m = self.m.borrow_mut();
+            if m.relist_at.is_none() {
+                m.relist_first = t;
+            }
+            m.relist_at = Some((t + 0.15).min(m.relist_first + 0.5));
+        }
+        self.arm();
+    }
+
+    fn relist(&'static self) {
+        let (generation, dir) = {
+            let mut m = self.m.borrow_mut();
+            m.relist_at = None;
+            if m.fixed {
+                return;
+            }
+            if !m.listed {
+                m.relist_pending = true;
+                return;
+            }
+            let Some(d) = m.folder.clone() else { return };
+            (m.listing, d)
+        };
+        // Missing when the folder was not accessible at first.
+        let unwatched = self.watcher.borrow().is_none();
+        in_background(move || {
+            let w = if unwatched { watch_folder(&dir) } else { None };
+            let l = read_folder(&dir, &FinderOrder, None);
+            on_main(move |a| {
+                if a.m.borrow().listing == generation {
+                    if l.is_ok() && w.is_some() {
+                        *a.watcher.borrow_mut() = w;
+                    }
+                    a.relisted(l);
+                }
+            });
+        });
+    }
+
+    fn relisted(&'static self, l: std::io::Result<Listing>) {
+        let mut l = match l {
+            Ok(l) => l,
+            // The images already loaded stay, so there is something to look at.
+            Err(e) => return self.folder_error(&e),
+        };
+        {
+            let mut m = self.m.borrow_mut();
+            // A file with an unusual name was opened explicitly, the folder does not list it.
+            if let Some(c) = m.list.current()
+                && !l.files.iter().any(|f| f.path == c.file.path)
+                && !svif_core::list::is_image(c.path())
+                && c.path().exists()
+            {
+                let at = m.list.index().min(l.files.len());
+                l.files.insert(at, c.file.clone());
+            }
+            let same = m.list.entries().iter().map(|e| &e.file).eq(l.files.iter());
+            if same {
+                return;
+            }
+            m.list.update(l.files);
+        }
+        self.files_changed();
+    }
+
+    /// Hands a new list to everybody.
+    fn files_changed(&'static self) {
+        let (files, index, dir, holding) = {
+            let m = self.m.borrow();
+            let f: Vec<_> = m
+                .list
+                .entries()
+                .iter()
+                .map(|e| (e.id, e.file.path.clone()))
+                .collect();
+            (f, m.list.index(), m.list.direction(), m.holding)
+        };
+        self.loader.set_files(files, index, dir, holding);
+        self.check_crop();
+        self.refresh_strip();
+        self.show_current(0.0);
+        self.request_thumbs();
+    }
+
+    // ---- Window -------------------------------------------------------------------------
+
+    /// Shows the window once there is something in it, or after a moment without it.
+    fn appear(&'static self) {
+        {
+            let mut m = self.m.borrow_mut();
+            if m.visible {
+                drop(m);
+                self.ui.window.deminiaturize(None);
+                return self.sync_empty();
+            }
+            let ready = m
+                .shown
+                .as_ref()
+                .is_some_and(|s| m.list.current().is_some_and(|c| c.id == s.key.0))
+                || (m.list.is_empty() && m.listed);
+            if !ready {
+                if m.show_by.is_none() {
+                    m.show_by = Some(now() + SHOW_PATIENCE);
+                }
+                drop(m);
+                return self.arm();
+            }
+        }
+        self.show_window();
+    }
+
+    /// The display with the mouse.
+    fn attach_display(&self) {
+        if self.m.borrow().visible {
+            return;
+        }
+        let at = NSEvent::mouseLocation();
+        let all = NSScreen::screens(self.mtm);
+        #[cfg(feature = "selftest")]
+        if let Some(s) = crate::selftest::screen().and_then(|i| all.iter().nth(i)) {
+            return self.use_screen(&s);
+        }
+        let here = all
+            .iter()
+            .find(|s| ui::from_ns(s.frame()).contains(ui::point(at)));
+        if let Some(s) = here.or_else(|| NSScreen::mainScreen(self.mtm)) {
+            self.use_screen(&s);
+        }
+    }
+
+    fn use_screen(&self, s: &NSScreen) {
+        if self.m.borrow().windowed {
+            return self.layout_window();
+        }
+        let frames: Vec<Rect> = NSScreen::screens(self.mtm)
+            .iter()
+            .map(|s| ui::from_ns(s.frame()))
+            .collect();
+        let d = Display {
+            id: s.CGDirectDisplayID(),
+            frame: ui::from_ns(s.frame()),
+            scale: s.backingScaleFactor(),
+            safe_top: s.safeAreaInsets().top,
+            image_top: 0.0,
+        };
+        let index = frames.iter().position(|f| *f == d.frame).unwrap_or(0);
+        self.ui.window.setFrame_display(s.frame(), false);
+        self.arrange(d, EdgeMap::new(&frames, index));
+    }
+
+    /// The content of an ordinary window. Thumbnails stay above the image, not over it.
+    fn layout_window(&self) {
+        let Some(s) = self.ui.window.screen().or_else(|| NSScreen::mainScreen(self.mtm)) else {
+            return;
+        };
+        let frame = ui::from_ns(self.ui.stage.frame());
+        let strip = {
+            let m = self.m.borrow();
+            m.panels.is_pinned(Edge::Top) && !m.list.is_empty() && m.crop.is_none()
+        };
+        let d = Display {
+            id: s.CGDirectDisplayID(),
+            frame,
+            scale: self.ui.window.backingScaleFactor(),
+            safe_top: 0.0,
+            image_top: if strip {
+                ui::top::HEIGHT + 2.0 * ui::GAP
+            } else {
+                0.0
+            },
+        };
+        self.arrange(d, EdgeMap::window(Size::new(frame.w, frame.h)));
+    }
+
+    pub fn window_resized(&'static self) {
+        let before = {
+            // Also called from inside of our own changes of the window, which end with a layout.
+            let Ok(m) = self.m.try_borrow() else { return };
+            if !m.windowed || !m.visible {
+                return;
+            }
+            m.display.clone()
+        };
+        self.layout_window();
+        if !self.ui.stage.inLiveResize() {
+            self.prepare_for_size();
+        }
+        if self.m.borrow().display != before {
+            self.view_changed(0.0);
+        }
+    }
+
+    /// Previews are made for the size of the screen.
+    fn prepare_for_size(&self) {
+        let s = self.m.borrow().view.screen();
+        self.loader.set_screen(s);
+    }
+
+    fn toggle_window(&'static self) {
+        if !self.m.borrow().visible {
+            return;
+        }
+        self.cancel_input();
+        self.end_crop();
+        let on = !self.m.borrow().windowed;
+        self.set_windowed(on);
+        self.ui.window.makeKeyAndOrderFront(None);
+        self.sync_browser();
+    }
+
+    fn set_windowed(&'static self, on: bool) {
+        let w = &self.ui.window;
+        let screen = w.screen().or_else(|| NSScreen::mainScreen(self.mtm));
+        let Some(screen) = screen else { return };
+        if !on {
+            self.m.borrow_mut().window_frame = Some(w.frame());
+        }
+        let frame = {
+            let mut m = self.m.borrow_mut();
+            let m = &mut *m;
+            m.windowed = on;
+            m.grid = on && m.want_grid;
+            m.panels.swap_pinned(&mut m.other_pins);
+            m.display = None;
+            m.window_frame
+        };
+        let visible = self.m.borrow().visible;
+        self.set_bars(visible);
+        stage::set_framed(w, &self.ui.stage, on);
+        if on {
+            let s = ui::from_ns(screen.frame());
+            // The same place as last time, unless it was on another display.
+            let frame = frame
+                .filter(|f| {
+                    let f = ui::from_ns(*f);
+                    s.contains(Point::new(f.x + f.w / 2.0, f.y + f.h / 2.0))
+                })
+                .unwrap_or(ui::rect(
+                    (s.x + s.w * 0.1).round(),
+                    (s.y + s.h * 0.1).round(),
+                    (s.w * 0.8).round(),
+                    (s.h * 0.8).round(),
+                ));
+            w.setFrame_display(frame, false);
+        }
+        self.use_screen(&screen);
+        self.refresh_text();
+    }
+
+    /// The menu bar and the Dock are only in the way of the full screen.
+    fn set_bars(&self, visible: bool) {
+        let hide = visible && !self.m.borrow().windowed;
+        NSApplication::sharedApplication(self.mtm).setPresentationOptions(if hide {
+            NSApplicationPresentationOptions::HideDock | NSApplicationPresentationOptions::HideMenuBar
+        } else {
+            NSApplicationPresentationOptions::empty()
+        });
+    }
+
+    fn arrange(&self, d: Display, map: EdgeMap) {
+        let size = NSSize::new(d.frame.w, d.frame.h);
+        let area = Size::new(d.frame.w, (d.frame.h - d.image_top).max(1.0));
+        let pixels = Size::new((area.w * d.scale).round(), (area.h * d.scale).round());
+        {
+            let mut m = self.m.borrow_mut();
+            m.panels.map = map;
+            // The system reports a change every time the menu bar is hidden.
+            if m.display.as_ref() == Some(&d) {
+                return;
+            }
+            m.display = Some(d.clone());
+            m.view.set_screen(pixels);
+            m.refined = None;
+            let m = &mut *m;
+            m.panels.entered(now(), &m.cfg);
+        }
+        if !self.ui.stage.inLiveResize() {
+            self.loader.set_screen(pixels);
+        }
+        self.canvas.resize(pixels, d.scale);
+        self.ui.metal.setFrame(ui::rect(0.0, d.image_top, area.w, area.h));
+        self.ui.top.layout(size, d.safe_top);
+        self.ui.left.layout(size);
+        self.ui.right.layout(size);
+        self.ui.bottom.layout(size);
+        self.ui.empty.layout(size);
+        self.ui.crop.layout(size);
+        self.ui.browser.layout(size);
+        self.ui.help.layout(size);
+        self.ui.hud.place(size, self.ui.bottom.slide.open.get());
+    }
+
+    fn show_window(&'static self) {
+        {
+            let mut m = self.m.borrow_mut();
+            m.show_by = None;
+            if std::mem::replace(&mut m.visible, true) {
+                return;
+            }
+            let m = &mut *m;
+            m.panels.entered(now(), &m.cfg);
+        }
+        self.sync_empty();
+        self.draw(0.0);
+        #[cfg(feature = "selftest")]
+        if crate::selftest::hidden() {
+            // Under the desktop picture. Nobody sees it and nothing loses the focus.
+            self.ui.window.setLevel(-2_147_483_000);
+            self.ui.window.orderFrontRegardless();
+            self.sync_panels();
+            return self.touch();
+        }
+        let app = NSApplication::sharedApplication(self.mtm);
+        self.set_bars(true);
+        self.ui.window.makeKeyAndOrderFront(None);
+        self.ui.window.makeFirstResponder(Some(&self.ui.stage));
+        app.activate();
+        if !app.isActive() {
+            #[allow(deprecated)]
+            app.activateIgnoringOtherApps(true);
+        }
+        self.sync_panels();
+        self.touch();
+    }
+
+    pub fn leave(&'static self) {
+        if !self.m.borrow().visible {
+            return;
+        }
+        self.cancel_input();
+        self.end_crop();
+        self.stop_video();
+        {
+            let mut m = self.m.borrow_mut();
+            if m.windowed {
+                // Its thumbnails stay for the next time, the full screen starts clean.
+                m.panels.close_hot();
+                m.other_pins = [false; 4];
+            } else {
+                m.panels.close_all();
+            }
+            m.visible = false;
+            m.hud_until = None;
+            m.refine_at = None;
+            m.refined = None;
+            if !m.view.locked() {
+                m.view.fit();
+            }
+        }
+        self.ui.help.view.setHidden(true);
+        self.ui.hud.hide(false);
+        self.sync_panels();
+        // Black, so that the next image is not preceded by a flash of this one.
+        self.present(Frame {
+            scene: None,
+            refine: None,
+            event: 0.0,
+        });
+        self.loader.pause(HIDDEN_BYTES);
+        self.set_bars(false);
+        after(0.05, |a| {
+            if a.m.borrow().visible {
+                return;
+            }
+            a.ui.window.orderOut(None);
+            // The next image opens over the whole display again.
+            if a.m.borrow().windowed {
+                a.set_windowed(false);
+                a.ui.browser.view.setHidden(true);
+            }
+            let app = NSApplication::sharedApplication(a.mtm);
+            // Without a bundle there is no icon to come back with.
+            if NSBundle::mainBundle().bundleIdentifier().is_none() && cfg!(not(feature = "selftest")) {
+                app.terminate(None);
+            } else {
+                app.hide(None);
+            }
+        });
+    }
+
+    /// Back to the last image, or to the empty state.
+    fn come_back(&'static self) {
+        if self.m.borrow().visible {
+            return self.ui.window.deminiaturize(None);
+        }
+        if self.m.borrow().show_by.is_some() {
+            return;
+        }
+        self.attach_display();
+        self.loader.resume();
+        if self.m.borrow().list.is_empty() {
+            self.m.borrow_mut().listed = true;
+        } else {
+            self.show_current(0.0);
+        }
+        self.appear();
+        self.relist();
+    }
+
+    fn screens_changed(&'static self) {
+        let Some(id) = self.m.borrow().display.as_ref().map(|d| d.id) else {
+            return;
+        };
+        let screens = NSScreen::screens(self.mtm);
+        let s = screens
+            .iter()
+            .find(|s| s.CGDirectDisplayID() == id)
+            .or_else(|| NSScreen::mainScreen(self.mtm));
+        let before = self.m.borrow().display.clone();
+        if let Some(s) = s {
+            self.use_screen(&s);
+        }
+        if self.m.borrow().display != before && self.m.borrow().visible {
+            self.view_changed(0.0);
+        }
+    }
+
+    /// The press or hold goes on in another application and would never end here.
+    fn cancel_input(&'static self) {
+        let end = {
+            let mut m = self.m.borrow_mut();
+            m.panels.close_hot();
+            m.zoomed_with_right = false;
+            m.pointer.cancel()
+        };
+        self.end_holding();
+        self.act(end, 0.0);
+        self.sync_panels();
+    }
+
+    // ---- Showing the current image --------------------------------------------------------
+
+    /// Puts the best available version of the current image on screen.
+    fn show_current(&'static self, event: f64) {
+        let Some(id) = self.m.borrow().list.current().map(|c| c.id) else {
+            self.m.borrow_mut().shown = None;
+            self.loader.set_shown(None);
+            return self.sync_empty();
+        };
+        let best = self.loader.best(id);
+        let broken = best.is_none() && self.loader.is_broken(id);
+        let key = best.as_ref().map(|b| b.0);
+        let changed = {
+            let mut m = self.m.borrow_mut();
+            let m = &mut *m;
+            m.failed = broken;
+            match best {
+                Some((key, _)) if m.shown.as_ref().is_some_and(|s| s.key == key) => false,
+                Some((key, picture)) => {
+                    let new = m.shown.as_ref().is_none_or(|s| s.key.0 != id);
+                    if new {
+                        let image = picture.orientation.apply(picture.stored);
+                        let mut edit = m.edit(id);
+                        if !edit.suits(image) {
+                            // Another program replaced the file.
+                            edit = Edit::default();
+                            if let Some(c) = m.list.current() {
+                                m.edits.remove(c.path());
+                            }
+                        }
+                        m.view.set_image(edit.result(image));
+                    }
+                    m.refined = None;
+                    m.shown = Some(Shown { key, picture });
+                    true
+                }
+                // The previous image stays until this one is ready, unless it never will be.
+                None if broken => m.shown.take().is_some(),
+                None => false,
+            }
+        };
+        if changed {
+            self.loader.set_shown(key);
+            self.view_changed(event);
+        }
+        if broken {
+            let big = self.loader.is_too_big(id);
+            self.message(if big { tr().too_big } else { tr().unreadable }, false);
+        }
+        self.sync_empty();
+        if self.m.borrow().show_by.is_some() {
+            self.appear();
+        }
+    }
+
+    fn loaded(&'static self, e: Event) {
+        let current = self.m.borrow().list.current().map(|c| c.id);
+        let id = match e {
+            Event::Ready(k) | Event::Failed(k) | Event::TooBig(k) => k.0,
+            Event::Blocked(id) => id,
+        };
+        if current != Some(id) {
+            return;
+        }
+        match e {
+            Event::Ready(_) => self.show_current(0.0),
+            Event::Failed((_, Tier::Full)) => self.show_current(0.0),
+            Event::TooBig((_, Tier::Full)) => self.show_current(0.0),
+            // A preview is better than nothing.
+            Event::Blocked(_) if self.loader.best(id).is_none() => {
+                {
+                    let mut m = self.m.borrow_mut();
+                    m.shown = None;
+                    m.refined = None;
+                }
+                self.loader.set_shown(None);
+                self.draw(0.0);
+            }
+            _ => {}
+        }
+    }
+
+    /// The image or its placement changed because of one event: draw now.
+    fn view_changed(&'static self, event: f64) {
+        self.stop_video();
+        self.draw_crop();
+        self.draw(event);
+        self.touch();
+        self.sync_bottom();
+        self.sync_cursor();
+    }
+
+    /// It changes continuously: draw with the next refresh of the display.
+    fn view_moving(&'static self, event: f64) {
+        self.stop_video();
+        self.draw_crop();
+        self.event.set(event);
+        self.schedule();
+        self.touch();
+        self.sync_bottom();
+    }
+
+    /// Full quality comes once the view has settled.
+    fn touch(&'static self) {
+        {
+            let mut m = self.m.borrow_mut();
+            m.refine_at = m.visible.then(|| now() + m.cfg.refine_delay);
+        }
+        self.arm();
+    }
+
+    fn schedule(&self) {
+        self.dirty.set(true);
+        self.idle_frames.set(0);
+        self.ui.link.setPaused(false);
+    }
+
+    pub fn frame_due(&'static self) {
+        if self.dirty.get() {
+            self.draw(self.event.replace(0.0));
+        } else {
+            self.idle_frames.set(self.idle_frames.get() + 1);
+            if self.idle_frames.get() > 30 {
+                self.ui.link.setPaused(true);
+            }
+        }
+    }
+
+    fn draw(&'static self, event: f64) {
+        if self.m.borrow().grid {
+            // The photo is covered. It is drawn again when it comes back.
+            return self.dirty.set(false);
+        }
+        if self.canvas.is_busy() {
+            self.event.set(event);
+            return self.schedule();
+        }
+        self.dirty.set(false);
+        self.draw_frame(event, false);
+    }
+
+    fn draw_frame(&self, event: f64, refine: bool) {
+        let (scene_parts, refined) = {
+            let mut m = self.m.borrow_mut();
+            let moving = m.refine_at.is_some_and(|t| t > now()) && !refine;
+            let refined = m.refined.take();
+            let parts = m.shown.as_ref().map(|s| {
+                let edit = m.edit(s.key.0);
+                let shown = m.view.draw_rect();
+                let image = s.picture.orientation.apply(s.picture.stored);
+                (
+                    s.picture.clone(),
+                    edit.whole(shown, image),
+                    s.picture.orientation.turned(edit.turn),
+                    shown,
+                    m.cfg.pixel_zoom,
+                    moving,
+                )
+            });
+            (parts, refined)
+        };
+        let scene = scene_parts.as_ref().map(|(p, image, o, clip, z, moving)| Scene {
+            picture: p,
+            image: *image,
+            clip: *clip,
+            orientation: *o,
+            refined: refined.as_ref(),
+            pixel_zoom: *z,
+            moving: *moving,
+        });
+        let wish = scene_parts.as_ref().filter(|_| refine).map(|p| (p.1, p.2));
+        let new = self.present(Frame {
+            scene,
+            refine: wish,
+            event,
+        });
+        self.m.borrow_mut().refined = new.or(refined);
+    }
+
+    fn present(&self, f: Frame) -> Option<Refined> {
+        let (ok, refined) = self.canvas.draw(f);
+        if !ok {
+            self.schedule();
+        }
+        refined
+    }
+
+    // ---- Timer ------------------------------------------------------------------------------
+
+    /// Sets the one timer to the nearest deadline.
+    fn arm(&self) {
+        let next = {
+            let m = self.m.borrow();
+            [
+                m.panels.deadline(&m.cfg),
+                m.pointer.deadline(&m.cfg),
+                m.refine_at,
+                m.hold_until,
+                m.relist_at,
+                m.show_by,
+                m.hud_until,
+            ]
+            .into_iter()
+            .flatten()
+            .fold(f64::INFINITY, f64::min)
+        };
+        let wait = if next.is_finite() {
+            (next - now()).max(0.0)
+        } else {
+            1e9
+        };
+        self.ui
+            .timer
+            .setFireDate(&NSDate::dateWithTimeIntervalSinceNow(wait));
+    }
+
+    pub fn tick(&'static self) {
+        let t = now();
+        let due = |d: Option<f64>| d.is_some_and(|d| d <= t + 1e-4);
+        let (panels, act, refine, hold, relist, show, hud) = {
+            let mut m = self.m.borrow_mut();
+            let m = &mut *m;
+            let panels = m.panels.tick(t + 1e-4, &m.cfg);
+            let act = m.pointer.tick(t + 1e-4, &m.cfg);
+            let refine = due(m.refine_at);
+            if refine {
+                m.refine_at = None;
+            }
+            let hud = due(m.hud_until);
+            if hud {
+                m.hud_until = None;
+            }
+            (
+                panels,
+                act,
+                refine && m.visible && !m.holding && !m.grid,
+                due(m.hold_until),
+                due(m.relist_at),
+                due(m.show_by),
+                hud,
+            )
+        };
+        if panels {
+            self.sync_panels();
+        }
+        self.act(act, 0.0);
+        if hold {
+            self.end_holding();
+        }
+        if show {
+            self.show_window();
+        }
+        if relist {
+            self.relist();
+        }
+        if hud {
+            self.ui.hud.hide(!reduce_motion());
+        }
+        if refine {
+            if self.canvas.is_busy() {
+                self.touch();
+            } else {
+                self.dirty.set(false);
+                self.draw_frame(0.0, true);
+            }
+        }
+        self.arm();
+    }
+
+    // ---- Browsing ---------------------------------------------------------------------------
+
+    fn step(&'static self, forward: bool, repeat: bool, event: f64) {
+        let t = now();
+        {
+            let mut m = self.m.borrow_mut();
+            let waiting = m.shown.as_ref().map(|s| s.key.0) != m.list.current().map(|c| c.id) && !m.failed;
+            // A held key does not run ahead of the images, but does not get stuck either.
+            if repeat && waiting && t - m.stepped_at < m.cfg.hold_patience {
+                m.hold_until = Some(t + m.cfg.hold_delay);
+                drop(m);
+                return self.arm();
+            }
+        }
+        self.advance(forward, repeat, event);
+    }
+
+    fn advance(&'static self, forward: bool, repeat: bool, event: f64) {
+        let t = now();
+        {
+            let mut m = self.m.borrow_mut();
+            if !m.list.step(forward, !repeat) {
+                return;
+            }
+            m.stepped_at = t;
+            if repeat {
+                m.holding = true;
+                m.hold_until = Some(t + m.cfg.hold_delay);
+            }
+        }
+        self.moved(event);
+    }
+
+    pub fn select(&'static self, i: usize) {
+        if self.m.borrow_mut().list.select(i) {
+            self.moved(0.0);
+        }
+    }
+
+    /// The position in the list changed.
+    fn moved(&'static self, event: f64) {
+        let (index, dir, holding, n) = {
+            let mut m = self.m.borrow_mut();
+            m.failed = false;
+            (m.list.index(), m.list.direction(), m.holding, m.list.len())
+        };
+        self.check_crop();
+        self.stop_video();
+        if self.m.borrow().grid {
+            self.prepare_soon();
+            self.refresh_position(true);
+            return self.arm();
+        }
+        self.loader.focus(index, dir, holding);
+        self.hud(&position(index + 1, n));
+        self.show_current(event);
+        NSCursor::setHiddenUntilMouseMoves(true);
+        self.refresh_position(!holding);
+        self.arm();
+    }
+
+    fn end_holding(&'static self) {
+        let was = {
+            let mut m = self.m.borrow_mut();
+            m.hold_until = None;
+            std::mem::replace(&mut m.holding, false)
+        };
+        if was {
+            let (i, d) = {
+                let m = self.m.borrow();
+                (m.list.index(), m.list.direction())
+            };
+            self.loader.focus(i, d, false);
+            self.touch();
+            self.refresh_position(true);
+        }
+    }
+
+    // ---- Panels -------------------------------------------------------------------------------
+
+    fn slides(&self) -> [(Edge, &Slide); 4] {
+        [
+            (Edge::Top, &self.ui.top.slide),
+            (Edge::Left, &self.ui.left.slide),
+            (Edge::Right, &self.ui.right.slide),
+            (Edge::Bottom, &self.ui.bottom.slide),
+        ]
+    }
+
+    fn sync_panels(&'static self) {
+        // The thumbnails take or give back their place above the image.
+        if self.m.borrow().windowed && self.m.borrow().visible {
+            let before = self.m.borrow().display.clone();
+            self.layout_window();
+            if self.m.borrow().display != before {
+                self.view_changed(0.0);
+            }
+        }
+        let (open, pinned, times) = {
+            let m = self.m.borrow();
+            let usable = m.visible && !m.list.is_empty() && !m.grid && m.crop.is_none();
+            let still = reduce_motion() || !m.visible;
+            (
+                Edge::ALL.map(|e| usable && m.panels.is_open(e)),
+                Edge::ALL.map(|e| m.panels.is_pinned(e)),
+                if still {
+                    (0.0, 0.0)
+                } else {
+                    (m.cfg.panel_in, m.cfg.panel_out)
+                },
+            )
+        };
+        for (e, s) in self.slides() {
+            let on = open[e.index()];
+            let opening = on && !s.open.get();
+            s.set_open(on, if on { times.0 } else { times.1 });
+            // Both happen before the screen is updated, so the panel never slides in empty.
+            if opening {
+                self.fill_panel(e);
+            }
+        }
+        let pins = [
+            (Edge::Top, &self.ui.top.pin),
+            (Edge::Left, &self.ui.left.pin),
+            (Edge::Right, &self.ui.right.pin),
+            (Edge::Bottom, &self.ui.bottom.pin),
+        ];
+        for (e, b) in pins {
+            b.set_on(pinned[e.index()]);
+        }
+        let size = self.ui.stage.frame().size;
+        self.ui.hud.place(size, open[Edge::Bottom.index()]);
+        self.sync_cursor();
+        self.arm();
+    }
+
+    fn fill_panel(&'static self, e: Edge) {
+        match e {
+            Edge::Top => {
+                self.refresh_title();
+                self.ui
+                    .top
+                    .strip
+                    .set_current(self.m.borrow().list.index(), true, false);
+                self.request_thumbs();
+                self.thumbs_ready();
+            }
+            Edge::Left => {}
+            Edge::Right => self.refresh_info(),
+            Edge::Bottom => self.update_bottom(),
+        }
+    }
+
+    /// The panel opened by the mouse, as the state machine needs it.
+    fn hot_frame(&self) -> Option<Rect> {
+        let e = self.m.borrow().panels.hot()?;
+        Some(if e == Edge::Bottom {
+            self.ui.bottom.frame()
+        } else {
+            self.slides()[e.index()].1.frame()
+        })
+    }
+
+    fn over_panel(&self, p: Point) -> bool {
+        self.slides().iter().any(|(e, s)| {
+            s.open.get()
+                && if *e == Edge::Bottom {
+                    self.ui.bottom.frame()
+                } else {
+                    s.frame()
+                }
+                .contains(p)
+        }) || !self.ui.help.view.isHidden() && ui::from_ns(self.ui.help.view.frame()).contains(p)
+    }
+
+    fn sync_cursor(&self) {
+        let m = self.m.borrow();
+        if !m.visible || m.grid || m.crop.is_some() {
+            return;
+        }
+        // Outside of an ordinary window the cursor belongs to somebody else.
+        if m.windowed && m.cursor.x < 0.0 {
+            return;
+        }
+        let (at, pan, dragging) = (
+            m.cursor,
+            m.shown.is_some() && m.view.can_pan(),
+            m.pointer.is_dragging(),
+        );
+        drop(m);
+        if pan && dragging {
+            NSCursor::closedHandCursor().set();
+        } else if pan && !self.over_panel(at) {
+            NSCursor::openHandCursor().set();
+        } else {
+            NSCursor::arrowCursor().set();
+        }
+    }
+
+    fn refresh_strip(&'static self) {
+        let (items, i) = {
+            let m = self.m.borrow();
+            let turn = |p: &Path| m.edits.get(p).map_or(0, |e| e.turn);
+            (
+                m.list
+                    .entries()
+                    .iter()
+                    .map(|e| Item {
+                        id: e.id,
+                        quarter: turn(e.path()),
+                    })
+                    .collect(),
+                m.list.index(),
+            )
+        };
+        self.ui.top.strip.set_items(items, i);
+        self.refresh_grid();
+        self.refresh_position(true);
+    }
+
+    fn refresh_title(&self) {
+        let m = self.m.borrow();
+        let folder = m.folder.as_deref().map(file_name).unwrap_or_default();
+        let count = if m.list.is_empty() {
+            String::new()
+        } else {
+            position(m.list.index() + 1, m.list.len())
+        };
+        drop(m);
+        self.ui.top.set_title(&folder, &count);
+    }
+
+    /// `resting`: also what is not worth doing while running through the folder.
+    fn refresh_position(&'static self, resting: bool) {
+        if self.ui.top.slide.open.get() {
+            self.refresh_title();
+            let i = self.m.borrow().list.index();
+            self.ui
+                .top
+                .strip
+                .set_current(i, true, resting && !reduce_motion());
+            self.thumbs_ready();
+        }
+        self.refresh_text();
+        if self.m.borrow().grid {
+            return self.grid_position();
+        }
+        if resting {
+            self.request_thumbs();
+            self.refresh_info();
+        }
+        self.sync_bottom();
+    }
+
+    pub fn request_thumbs(&'static self) {
+        let m = self.m.borrow();
+        let mut ids: Vec<FileId> = vec![];
+        // The navigator and the histogram use the thumbnail of the current image.
+        ids.extend(m.list.current().map(|c| c.id));
+        let grid = m.grid;
+        drop(m);
+        if grid {
+            ids = self.ui.browser.grid.needed();
+        } else if self.ui.top.slide.open.get() {
+            ids.extend(self.ui.top.strip.needed());
+        }
+        let m = self.m.borrow();
+        let paths: HashMap<FileId, &Path> = m.list.entries().iter().map(|e| (e.id, e.path())).collect();
+        let mut seen = HashSet::new();
+        let files = ids
+            .into_iter()
+            .filter(|i| seen.insert(*i))
+            .filter_map(|i| Some((i, paths.get(&i)?.to_path_buf())))
+            .collect();
+        drop(m);
+        let need = if grid {
+            self.grid_need()
+        } else {
+            crate::thumbs::STRIP
+        };
+        self.thumbs.request(files, need);
+    }
+
+    pub fn thumbs_ready(&'static self) {
+        if self.m.borrow().grid {
+            return self.ui.browser.grid.update(&|id| self.thumbs.get(id));
+        }
+        if self.ui.top.slide.open.get() {
+            self.ui.top.strip.update(&|id| self.thumbs.get(id));
+        }
+        self.sync_bottom();
+        self.show_info();
+    }
+
+    /// Read even when nothing shows it, so that a panel never slides in half empty. The
+    /// neighbours come along, otherwise the text over the photo would blink at every step.
+    fn refresh_info(&'static self) {
+        let wanted: Vec<(FileId, PathBuf)> = {
+            let mut m = self.m.borrow_mut();
+            let m = &mut *m;
+            let i = m.list.index();
+            [Some(i), i.checked_add(1), i.checked_sub(1)]
+                .into_iter()
+                .flatten()
+                .filter_map(|i| m.list.entries().get(i))
+                .filter(|e| !m.infos.contains_key(&e.id) && m.reading.insert(e.id))
+                .map(|e| (e.id, e.file.path.clone()))
+                .collect()
+        };
+        self.show_info();
+        if wanted.is_empty() {
+            return;
+        }
+        let generation = self.m.borrow().listing;
+        in_background(move || {
+            for (id, path) in wanted {
+                let info = load_info(&path).unwrap_or_default();
+                on_main(move |a| {
+                    {
+                        let mut m = a.m.borrow_mut();
+                        if m.listing != generation {
+                            return;
+                        }
+                        m.reading.remove(&id);
+                        m.infos.insert(id, info);
+                        if m.list.current().is_none_or(|c| c.id != id) {
+                            return;
+                        }
+                    }
+                    a.refresh_text();
+                    a.show_info();
+                });
+            }
+        });
+    }
+
+    fn show_info(&'static self) {
+        if !self.m.borrow().panels.is_open(Edge::Right) {
+            return;
+        }
+        let (name, mut info, id) = {
+            let m = self.m.borrow();
+            let Some(c) = m.list.current() else { return };
+            let Some(info) = m.infos.get(&c.id) else { return };
+            (c.name(), info.clone(), c.id)
+        };
+        info.histogram = self.thumbs.get(id).map(|t| *t.histogram);
+        self.ui.right.set(&name, &info);
+    }
+
+    /// The text over the photo, and the title of an ordinary window.
+    fn refresh_text(&self) {
+        let title = {
+            let m = self.m.borrow();
+            let text = m
+                .list
+                .current()
+                .filter(|_| m.cfg.photo_text && !m.windowed)
+                .map(|c| Info::overlay(&c.name(), m.list.index() + 1, m.list.len(), m.infos.get(&c.id)));
+            let title = if m.grid {
+                m.folder.as_deref().map(file_name)
+            } else {
+                m.list.current().filter(|_| m.windowed).map(|c| c.name())
+            };
+            let edit = m.list.current().filter(|_| !m.grid && m.crop.is_none());
+            let edit = edit.and_then(|c| m.edit(c.id).describe());
+            let edit = edit.map(|e| fill(tr().unsaved, &[("changes", &e)]));
+            let top = m.display.as_ref().map_or(0.0, |d| d.image_top);
+            self.ui
+                .text
+                .set(text.as_deref().filter(|_| m.crop.is_none()), edit.as_deref(), top);
+            title
+        };
+        self.ui
+            .window
+            .setTitle(&NSString::from_str(title.as_deref().unwrap_or("Svif")));
+    }
+
+    fn sync_bottom(&'static self) {
+        if self.ui.bottom.slide.open.get() {
+            self.update_bottom();
+        }
+    }
+
+    fn update_bottom(&'static self) {
+        let id = self.m.borrow().shown.as_ref().map(|s| s.key.0);
+        let thumb = id.and_then(|id| self.thumbs.get(id));
+        let s = {
+            let m = self.m.borrow();
+            let edit = id.map(|id| m.edit(id)).unwrap_or_default();
+            bottom::State {
+                zoom: m.view.zoom(),
+                slider: m.view.slider(),
+                fit: m.view.mode() == Mode::Fit,
+                fill: m.view.mode() == Mode::Fill,
+                locked: m.view.locked(),
+                visible: (m.shown.is_some() && m.view.is_zoomed() && edit.crop.is_none())
+                    .then(|| m.view.visible()),
+                thumb: thumb.as_ref(),
+                quarter: edit.turn,
+            }
+        };
+        self.ui.bottom.set(&s);
+    }
+
+    fn sync_empty(&'static self) {
+        let empty = {
+            let m = self.m.borrow();
+            m.list.is_empty() && m.listed && !m.grid
+        };
+        if self.ui.empty.view.isHidden() == empty {
+            self.ui.empty.view.setHidden(!empty);
+            self.sync_panels();
+            if empty && self.m.borrow().folder.is_some() && self.m.borrow().visible {
+                self.message(tr().no_images, false);
+            }
+            self.draw(0.0);
+        }
+    }
+
+    fn apply_blur(&self) {
+        let on = self.cfg(|c| c.panel_blur);
+        for i in [
+            &self.ui.crop.bar,
+            &self.ui.top.island,
+            &self.ui.left.island,
+            &self.ui.right.island,
+            &self.ui.bottom.bar,
+            &self.ui.bottom.nav,
+        ] {
+            i.set_blur(on);
+        }
+        self.ui.hud.set_blur(on);
+    }
+
+    fn hud(&'static self, text: &str) {
+        self.say(text, false, self.cfg(|c| c.hud_time));
+    }
+
+    fn message(&'static self, text: &str, allow: bool) {
+        self.say(text, allow, if allow { 30.0 } else { READ_TIME });
+    }
+
+    fn say(&'static self, text: &str, allow: bool, seconds: f64) {
+        self.ui.hud.show(text, allow);
+        self.m.borrow_mut().hud_until = Some(now() + seconds);
+        self.arm();
+    }
+
+    // ---- Commands -----------------------------------------------------------------------------
+
+    pub fn run(&'static self, c: Command, event: f64) {
+        use Command::*;
+        if self.is_cropping() {
+            match c {
+                CropFree | Crop11 | Crop43 | Crop34 | Crop32 | Crop23 | Crop169 | Crop916 | CropSizes
+                | CropSwap | CropApply | CropCancel => return self.run_crop(c),
+                ZoomIn | ZoomOut | Full | Fit | Fill | Crop => {}
+                _ => self.end_crop(),
+            }
+        }
+        match c {
+            Open => return self.choose(),
+            Grid => {
+                let on = !self.m.borrow().grid;
+                return self.show_grid(on);
+            }
+            Leave => {
+                let key = NSApplication::sharedApplication(self.mtm).keyWindow();
+                if let Some(w) = key
+                    .filter(|w| self.m.borrow().visible && w.windowNumber() != self.ui.window.windowNumber())
+                {
+                    return w.performClose(None);
+                }
+                return self.leave();
+            }
+            Window => return self.toggle_window(),
+            PhotoText => {
+                let on = !self.cfg(|c| c.photo_text);
+                self.configure(move |c| c.photo_text = on);
+                return self.refresh_text();
+            }
+            WheelBrowses => return self.configure(|c| c.wheel_zooms = false),
+            WheelZooms => return self.configure(|c| c.wheel_zooms = true),
+            DeviceAuto => return self.configure(|c| c.scroll_device = ScrollDevice::Auto),
+            DeviceMouse => return self.configure(|c| c.scroll_device = ScrollDevice::Mouse),
+            DeviceTrackpad => return self.configure(|c| c.scroll_device = ScrollDevice::Trackpad),
+            Memory2 => return self.configure(|c| c.memory_cap_gib = 2.0),
+            Memory4 => return self.configure(|c| c.memory_cap_gib = 4.0),
+            Memory8 => return self.configure(|c| c.memory_cap_gib = 8.0),
+            Blur => {
+                let on = !self.cfg(|c| c.panel_blur);
+                return self.configure(move |c| c.panel_blur = on);
+            }
+            SettingsFile => return self.show_settings_file(),
+            Allow => {
+                let u = ns_string!(
+                    "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders"
+                );
+                if let Some(u) = NSURL::URLWithString(u) {
+                    NSWorkspace::sharedWorkspace().openURL(&u);
+                }
+                return;
+            }
+            Undo => return self.untrash(),
+            Install => return self.ask_install(),
+            Update => return self.ask_update(),
+            FileTypes => return self.ask_types(),
+            _ => {}
+        }
+        if self.m.borrow().list.is_empty() {
+            return;
+        }
+        match c {
+            Prev | Next => return self.step(c == Next, false, event),
+            First => return self.select(0),
+            Last => {
+                let n = self.m.borrow().list.len();
+                return self.select(n - 1);
+            }
+            PinTop | PinLeft | PinRight | PinBottom => {
+                let e = Edge::ALL[[PinTop, PinLeft, PinRight, PinBottom]
+                    .iter()
+                    .position(|x| *x == c)
+                    .unwrap_or(0)];
+                self.m.borrow_mut().panels.toggle_pin(e);
+                return self.sync_panels();
+            }
+            AllPanels => {
+                self.m.borrow_mut().panels.toggle_all();
+                return self.sync_panels();
+            }
+            Help => {
+                let v = &self.ui.help.view;
+                v.setHidden(!v.isHidden());
+                return;
+            }
+            Trash => return self.trash(),
+            Crop => return self.start_crop(),
+            Resize => return self.ask_size(),
+            Save => return self.ask_save(),
+            Revert => return self.revert(),
+            Play => return self.play(),
+            Copy => return self.copy(),
+            Reveal => {
+                if let Some(u) = self.m.borrow().list.current().and_then(|c| files::url(c.path())) {
+                    NSWorkspace::sharedWorkspace()
+                        .activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&[u]));
+                }
+                return;
+            }
+            RotateLeft | RotateRight => return self.rotate(if c == RotateLeft { 3 } else { 1 }, event),
+            _ => {}
+        }
+        if self.m.borrow().grid {
+            self.show_grid(false);
+        }
+        // Everything below changes the view of the image on screen.
+        let text = {
+            let mut m = self.m.borrow_mut();
+            if m.shown.is_none() {
+                return;
+            }
+            let center = m.view.screen().center();
+            match c {
+                ZoomIn => m.view.zoom_step(1, center),
+                ZoomOut => m.view.zoom_step(-1, center),
+                Full => m.view.zoom_to(1.0, center),
+                Fit => m.view.fit(),
+                Fill => m.view.fill(),
+                Lock => {
+                    let on = !m.view.locked();
+                    m.view.set_locked(on);
+                }
+                _ => return,
+            }
+            match c {
+                Fit => tr().whole_image.into(),
+                Fill => tr().fill_on.into(),
+                Lock => if m.view.locked() {
+                    tr().zoom_locked
+                } else {
+                    tr().zoom_unlocked
+                }
+                .into(),
+                _ => percent(m.view.zoom()),
+            }
+        };
+        self.view_changed(event);
+        self.hud(&text);
+    }
+
+    fn trash(&'static self) {
+        // Holding the shortcut must not empty the folder.
+        if NSApplication::sharedApplication(self.mtm)
+            .currentEvent()
+            .is_some_and(|e| e.r#type() == NSEventType::KeyDown && e.isARepeat())
+        {
+            return;
+        }
+        let Some((id, path)) = self
+            .m
+            .borrow()
+            .list
+            .current()
+            .map(|c| (c.id, c.file.path.clone()))
+        else {
+            return;
+        };
+        // The previous image stays on screen until the next one is ready. Never delete a
+        // file the user has not seen.
+        let seen = {
+            let m = self.m.borrow();
+            m.grid || m.failed || m.shown.as_ref().is_some_and(|s| s.key.0 == id)
+        };
+        if !seen {
+            return self.hud(tr().still_loading);
+        }
+        if cfg!(feature = "selftest") {
+            return self.trash_now(id, path);
+        }
+        let a = NSAlert::new(self.mtm);
+        a.setMessageText(&ns(&fill(tr().trash_question, &[("name", &file_name(&path))])));
+        a.setInformativeText(&ns(tr().trash_note));
+        a.addButtonWithTitle(&ns(tr().to_trash));
+        a.addButtonWithTitle(&ns(tr().cancel))
+            .setKeyEquivalent(ns_string!("\u{1b}"));
+        self.sheet(&a, move |i| {
+            if i == 0 {
+                with(|a| a.trash_now(id, path.clone()));
+            }
+        });
+    }
+
+    fn trash_now(&'static self, id: FileId, path: PathBuf) {
+        // The folder may have changed while the question was open.
+        if self.m.borrow().list.position(id).is_none() || !self.m.borrow_mut().trashing.insert(id) {
+            return;
+        }
+        in_background(move || {
+            let r = files::trash(&path);
+            on_main(move |a| a.trash_done(id, r));
+        });
+    }
+
+    fn trash_done(&'static self, id: FileId, r: Result<Trashed, String>) {
+        let undo = {
+            let mut m = self.m.borrow_mut();
+            m.trashing.remove(&id);
+            m.trashing.is_empty() && std::mem::take(&mut m.undo_next) && r.is_ok()
+        };
+        match r {
+            Ok(file) => {
+                {
+                    let mut m = self.m.borrow_mut();
+                    let index = m.list.position(id).unwrap_or(0);
+                    let listing = m.listing;
+                    m.edits.remove(&file.original);
+                    m.trashed.push(Undo { file, index, listing });
+                    m.list.remove(id);
+                }
+                self.files_changed();
+                if undo {
+                    self.untrash();
+                } else {
+                    self.message(tr().trashed, false);
+                }
+            }
+            Err(e) => self.message(&e, false),
+        }
+    }
+
+    fn untrash(&'static self) {
+        let last = {
+            let mut m = self.m.borrow_mut();
+            if !m.trashing.is_empty() {
+                m.undo_next = true;
+                return;
+            }
+            m.trashed.pop()
+        };
+        let Some(u) = last else {
+            return self.hud(tr().nothing_to_restore);
+        };
+        in_background(move || {
+            let r = files::restore(&u.file);
+            let still_there = u.file.is_in_place();
+            on_main(move |a| match r {
+                Ok(()) => a.restored(u),
+                Err(e) => {
+                    // Another attempt makes sense, but only after the older files.
+                    if still_there {
+                        a.m.borrow_mut().trashed.insert(0, u);
+                    }
+                    a.message(&e, false);
+                }
+            });
+        });
+    }
+
+    fn restored(&'static self, u: Undo) {
+        let path = u.file.original;
+        self.hud(tr().restored);
+        let (fixed, here, generation) = {
+            let m = self.m.borrow();
+            (m.fixed, m.folder.as_deref() == path.parent(), m.listing)
+        };
+        if fixed && generation == u.listing {
+            {
+                let mut m = self.m.borrow_mut();
+                let mut files: Vec<FoundFile> = m.list.entries().iter().map(|e| e.file.clone()).collect();
+                let i = u.index.min(files.len());
+                files.insert(i, found(&path));
+                m.list.update(files);
+                m.list.select(i);
+            }
+            return self.files_changed();
+        }
+        if !fixed && here {
+            self.show_file(path);
+        }
+    }
+
+    /// Reads the folder again and goes to a file that was just added to it.
+    fn show_file(&'static self, path: PathBuf) {
+        let generation = self.m.borrow().listing;
+        let dir = path.parent().unwrap_or(Path::new("/")).to_path_buf();
+        in_background(move || {
+            let l = read_folder(&dir, &FinderOrder, Some(&path));
+            on_main(move |a| {
+                if a.m.borrow().listing != generation {
+                    return;
+                }
+                if let Ok(l) = l {
+                    {
+                        let mut m = a.m.borrow_mut();
+                        m.list.update(l.files);
+                        if let Some(i) = l.opened {
+                            m.list.select(i);
+                        }
+                    }
+                    a.files_changed();
+                }
+            });
+        });
+    }
+
+    fn copy(&'static self) {
+        let Some(u) = self.m.borrow().list.current().and_then(|c| files::url(c.path())) else {
+            return;
+        };
+        let board = NSPasteboard::generalPasteboard();
+        board.clearContents();
+        let u: Retained<ProtocolObject<dyn NSPasteboardWriting>> = ProtocolObject::from_retained(u);
+        let ok = board.writeObjects(&NSArray::from_retained_slice(&[u]));
+        self.hud(if ok { tr().copied } else { tr().copy_failed });
+    }
+
+    fn choose(&'static self) {
+        let p = NSOpenPanel::openPanel(self.mtm);
+        p.setCanChooseFiles(true);
+        p.setCanChooseDirectories(true);
+        p.setAllowsMultipleSelection(true);
+        p.setPrompt(Some(&ns(tr().open)));
+        let panel = p.clone();
+        p.beginWithCompletionHandler(&RcBlock::new(move |r: NSModalResponse| {
+            if r == NSModalResponseOK {
+                let files: Vec<PathBuf> = panel.URLs().iter().filter_map(|u| files::path(&u)).collect();
+                with(|a| a.open(files));
+            }
+        }));
+    }
+
+    fn configure(&'static self, f: impl Fn(&mut Config)) {
+        // The user may have edited the file meanwhile. Those values apply after a restart,
+        // but this change must not throw them away.
+        let on_disk = match std::fs::read_to_string(&self.settings) {
+            Ok(t) => Some(Config::parse(&t)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => return self.message(tr().settings_failed, false),
+        };
+        let cfg = {
+            let mut m = self.m.borrow_mut();
+            f(&mut m.cfg);
+            m.cfg.clone()
+        };
+        self.loader.set_config(&cfg);
+        self.apply_blur();
+        let mut file = on_disk.unwrap_or_else(|| cfg.clone());
+        f(&mut file);
+        if !self.save(&file) {
+            self.message(tr().settings_failed, false);
+        }
+    }
+
+    fn save(&self, cfg: &Config) -> bool {
+        let new = self.settings.with_extension("tmp");
+        self.settings
+            .parent()
+            .is_none_or(|d| std::fs::create_dir_all(d).is_ok())
+            && std::fs::write(&new, cfg.to_text()).is_ok()
+            && std::fs::rename(&new, &self.settings).is_ok()
+    }
+
+    fn show_settings_file(&'static self) {
+        if !self.settings.exists() {
+            let cfg = self.cfg(Config::clone);
+            self.save(&cfg);
+        }
+        if let Some(u) = files::url(&self.settings) {
+            NSWorkspace::sharedWorkspace()
+                .activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&[u]));
+        }
+    }
+
+    /// Check marks and availability of menu items.
+    fn validate(&self, i: &NSMenuItem) -> bool {
+        use Command::*;
+        let Some(c) = Command::from_tag(i.tag()) else {
+            return true;
+        };
+        let m = self.m.borrow();
+        // Shortcuts work in the whole application. In the Open panel they belong to its text.
+        let mine = !m.visible || self.ui.window.isKeyWindow();
+        let any = m.visible && !m.list.is_empty() && mine;
+        let pin = |e| Some(m.panels.is_pinned(e));
+        let on = match c {
+            Fit => Some(m.view.mode() == Mode::Fit),
+            Fill => Some(m.view.mode() == Mode::Fill),
+            Lock => Some(m.view.locked()),
+            PinTop => pin(Edge::Top),
+            PinLeft => pin(Edge::Left),
+            PinRight => pin(Edge::Right),
+            PinBottom => pin(Edge::Bottom),
+            WheelBrowses => Some(!m.cfg.wheel_zooms),
+            WheelZooms => Some(m.cfg.wheel_zooms),
+            DeviceAuto => Some(m.cfg.scroll_device == ScrollDevice::Auto),
+            DeviceMouse => Some(m.cfg.scroll_device == ScrollDevice::Mouse),
+            DeviceTrackpad => Some(m.cfg.scroll_device == ScrollDevice::Trackpad),
+            Memory2 => Some(m.cfg.memory_cap_gib == 2.0),
+            Memory4 => Some(m.cfg.memory_cap_gib == 4.0),
+            Memory8 => Some(m.cfg.memory_cap_gib == 8.0),
+            Blur => Some(m.cfg.panel_blur),
+            PhotoText => Some(m.cfg.photo_text),
+            Window => Some(m.windowed),
+            Grid => Some(m.grid),
+            _ => None,
+        };
+        let enabled = match c {
+            Undo => mine && !(m.trashed.is_empty() && m.trashing.is_empty()),
+            Open | WheelBrowses | WheelZooms | DeviceAuto | DeviceMouse | DeviceTrackpad | Memory2
+            | Memory4 | Memory8 | Blur | PhotoText | SettingsFile => true,
+            Window | Grid => m.visible && mine,
+            Save | Revert => any && m.list.current().is_some_and(|c| !m.edit(c.id).is_empty()),
+            Leave => m.visible || !mine,
+            _ => any,
+        };
+        drop(m);
+        i.setState(if on == Some(true) {
+            NSControlStateValueOn
+        } else {
+            NSControlStateValueOff
+        });
+        enabled
+    }
+
+    // ---- Keys -----------------------------------------------------------------------------------
+
+    pub fn key_equivalent(&'static self, e: &NSEvent) -> bool {
+        let mods = e.modifierFlags() & NSEventModifierFlags::DeviceIndependentFlagsMask;
+        let extra = NSEventModifierFlags::Control | NSEventModifierFlags::Option;
+        if !mods.contains(NSEventModifierFlags::Command) || mods.intersects(extra) {
+            return false;
+        }
+        let c = match e.keyCode() {
+            29 => Command::Full,
+            25 => Command::Fit,
+            24 | 69 => Command::ZoomIn,
+            27 | 78 => Command::ZoomOut,
+            _ => return false,
+        };
+        self.run(c, e.timestamp());
+        true
+    }
+
+    pub fn key_down(&'static self, e: &NSEvent) {
+        let t = e.timestamp();
+        let repeat = e.isARepeat();
+        let mods = e.modifierFlags();
+        if mods.intersects(NSEventModifierFlags::Command | NSEventModifierFlags::Control) {
+            return;
+        }
+        if self.is_cropping() {
+            return self.crop_key(e);
+        }
+        if self.m.borrow().grid && self.grid_key(e) {
+            return;
+        }
+        let shift = mods.contains(NSEventModifierFlags::Shift);
+        let once = |c| {
+            if !repeat {
+                self.run(c, t);
+            }
+        };
+        let pan = |x: f64, y: f64| {
+            let mut m = self.m.borrow_mut();
+            if m.shown.is_none()
+                || !if x != 0.0 {
+                    m.view.can_pan_x()
+                } else {
+                    m.view.can_pan()
+                }
+            {
+                return false;
+            }
+            let (s, k) = (m.view.screen(), m.cfg.key_pan);
+            m.view.pan(x * s.w * k, y * s.h * k);
+            true
+        };
+        use Command::*;
+        match e.keyCode() {
+            123 | 124 => {
+                let next = e.keyCode() == 124;
+                if pan(if next { -1.0 } else { 1.0 }, 0.0) {
+                    self.view_changed(t);
+                } else {
+                    self.step(next, repeat, t);
+                }
+            }
+            125 | 126 => {
+                if pan(0.0, if e.keyCode() == 125 { -1.0 } else { 1.0 }) {
+                    self.view_changed(t);
+                }
+            }
+            49 => self.step(!shift, repeat, t),
+            121 => self.step(true, repeat, t),
+            116 => self.step(false, repeat, t),
+            51 | 117 => once(Trash),
+            115 => once(First),
+            119 => once(Last),
+            53 => {
+                if !repeat {
+                    self.escape();
+                }
+            }
+            36 | 76 => once(Window),
+            // By position, a Czech keyboard has letters here.
+            18 => once(PinTop),
+            19 => once(PinLeft),
+            20 => once(PinRight),
+            21 => once(PinBottom),
+            29 => once(AllPanels),
+            24 | 69 => self.run(ZoomIn, t),
+            27 | 78 => self.run(ZoomOut, t),
+            _ => {
+                let c = e
+                    .charactersIgnoringModifiers()
+                    .map(|s| s.to_string().to_lowercase())
+                    .unwrap_or_default();
+                match c.as_str() {
+                    "+" => self.run(ZoomIn, t),
+                    "-" => self.run(ZoomOut, t),
+                    "a" => once(Full),
+                    "b" => once(Fit),
+                    "v" => once(Fill),
+                    "k" => once(Lock),
+                    "d" => once(PhotoText),
+                    "l" => once(if shift { RotateRight } else { RotateLeft }),
+                    "c" => once(Crop),
+                    "r" => once(Resize),
+                    "s" => once(Save),
+                    "z" => once(Revert),
+                    "p" => once(Play),
+                    "g" => once(Grid),
+                    "i" => once(PinRight),
+                    "f" => once(Leave),
+                    "?" | "h" => once(Help),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    pub fn key_up(&'static self, _e: &NSEvent) {
+        if self.m.borrow().holding {
+            self.end_holding();
+            self.arm();
+        }
+    }
+
+    fn escape(&'static self) {
+        if !self.ui.help.view.isHidden() {
+            return self.ui.help.view.setHidden(true);
+        }
+        let holding = self.m.borrow().pointer.is_holding();
+        if holding {
+            let a = self.m.borrow_mut().pointer.cancel();
+            return self.act(a, 0.0);
+        }
+        if self.is_playing() {
+            return self.stop_video();
+        }
+        let closed = {
+            let mut m = self.m.borrow_mut();
+            // In an ordinary window the thumbnails are a part of it.
+            if m.windowed {
+                m.panels.close_hot()
+            } else {
+                m.panels.close_all()
+            }
+        };
+        if closed {
+            return self.sync_panels();
+        }
+        if cfg!(feature = "selftest") {
+            return self.leave();
+        }
+        NSApplication::sharedApplication(self.mtm).terminate(None);
+    }
+
+    // ---- Mouse ------------------------------------------------------------------------------------
+
+    fn at(&self, e: &NSEvent) -> Point {
+        ui::point(self.ui.stage.convertPoint_fromView(e.locationInWindow(), None))
+    }
+
+    /// A place in the stage as pixels of the image area.
+    fn image_pixels(&self, p: Point) -> Point {
+        let top = self.m.borrow().display.as_ref().map_or(0.0, |d| d.image_top);
+        self.pixels(Point::new(p.x, p.y - top))
+    }
+
+    fn pixels(&self, p: Point) -> Point {
+        let k = self.m.borrow().display.as_ref().map_or(1.0, |d| d.scale);
+        Point::new(p.x * k, p.y * k)
+    }
+
+    pub fn mouse_moved(&'static self, e: &NSEvent) {
+        self.pointer_at(e.timestamp(), self.at(e), NSEvent::pressedMouseButtons() != 0);
+        self.ui
+            .top
+            .strip
+            .set_hover(self.ui.top.slide.open.get().then(|| e.locationInWindow()));
+    }
+
+    pub fn pointer_at(&'static self, t: f64, p: Point, button: bool) {
+        if self.m.borrow().grid || self.is_cropping() {
+            self.m.borrow_mut().cursor = p;
+            return self.crop_cursor(p);
+        }
+        let frame = self.hot_frame();
+        let changed = {
+            let mut m = self.m.borrow_mut();
+            let m = &mut *m;
+            m.cursor = p;
+            m.panels.mouse_moved(t, p, button, frame, &m.cfg)
+        };
+        if changed {
+            self.sync_panels();
+        } else {
+            self.sync_cursor();
+            self.arm();
+        }
+    }
+
+    pub fn mouse_left(&'static self) {
+        {
+            let mut m = self.m.borrow_mut();
+            m.panels.mouse_left(now());
+            m.cursor = Point::new(-1.0, -1.0);
+        }
+        self.ui.top.strip.set_hover(None);
+        self.arm();
+    }
+
+    pub fn mouse_down(&'static self, e: &NSEvent) {
+        let p = self.at(e);
+        self.pointer_at(e.timestamp(), p, true);
+        if !self.ui.help.view.isHidden() {
+            return self.ui.help.view.setHidden(true);
+        }
+        if self.is_cropping() {
+            return self.crop_down(p);
+        }
+        if self.m.borrow().grid {
+            // The bar and gaps between the views; the photo is covered.
+            return;
+        }
+        let hot = self.m.borrow_mut().panels.close_hot();
+        if hot {
+            // This click only put the panel away.
+            return self.sync_panels();
+        }
+        if self.m.borrow().shown.is_none() {
+            return;
+        }
+        let at = self.image_pixels(p);
+        {
+            let mut m = self.m.borrow_mut();
+            let whole = !m.view.is_zoomed();
+            let slop = m.cfg.click_slop * m.display.as_ref().map_or(1.0, |d| d.scale);
+            m.pointer.down(e.timestamp(), at, whole, slop);
+        }
+        self.arm();
+    }
+
+    pub fn mouse_dragged(&'static self, e: &NSEvent) {
+        let p = self.at(e);
+        if self.is_cropping() {
+            return self.crop_drag(p);
+        }
+        let at = self.image_pixels(p);
+        let act = {
+            let mut m = self.m.borrow_mut();
+            let m = &mut *m;
+            m.cursor = p;
+            m.pointer.moved(e.timestamp(), at, &m.cfg)
+        };
+        self.act(act, e.timestamp());
+        self.sync_cursor();
+    }
+
+    pub fn mouse_up(&'static self, e: &NSEvent) {
+        if self.is_cropping() {
+            self.crop_up();
+            return self.crop_cursor(self.at(e));
+        }
+        let act = {
+            let mut m = self.m.borrow_mut();
+            let m = &mut *m;
+            m.pointer.up(e.timestamp(), &m.cfg)
+        };
+        self.act(act, e.timestamp());
+        self.pointer_at(e.timestamp(), self.at(e), false);
+    }
+
+    fn act(&'static self, a: pointer::Act, event: f64) {
+        match a {
+            pointer::Act::None => {}
+            pointer::Act::Click(p) => {
+                let z = {
+                    let mut m = self.m.borrow_mut();
+                    m.view.toggle_detail(p);
+                    percent(m.view.zoom())
+                };
+                self.view_changed(event);
+                self.hud(&z);
+            }
+            pointer::Act::Hold(p) => {
+                self.m.borrow_mut().view.loupe(p);
+                self.view_moving(event);
+            }
+            pointer::Act::HoldEnd => {
+                self.m.borrow_mut().view.fit();
+                self.view_changed(event);
+            }
+            pointer::Act::Pan { dx, dy } => {
+                self.m.borrow_mut().view.pan(dx, dy);
+                self.view_moving(event);
+            }
+        }
+    }
+
+    pub fn right_down(&'static self, e: &NSEvent) {
+        self.pointer_at(e.timestamp(), self.at(e), true);
+        self.m.borrow_mut().zoomed_with_right = false;
+    }
+
+    pub fn right_up(&'static self, e: &NSEvent) {
+        let zoomed = std::mem::replace(&mut self.m.borrow_mut().zoomed_with_right, false);
+        if !zoomed {
+            let menu = menu::context_menu(self.mtm);
+            let p = self.ui.stage.convertPoint_fromView(e.locationInWindow(), None);
+            menu.popUpMenuPositioningItem_atLocation_inView(None, p, Some(&self.ui.stage));
+        }
+        self.pointer_at(now(), self.at(e), false);
+    }
+
+    pub fn other_down(&'static self, e: &NSEvent) {
+        match e.buttonNumber() {
+            3 => self.run(Command::Prev, e.timestamp()),
+            4 => self.run(Command::Next, e.timestamp()),
+            _ => {}
+        }
+    }
+
+    pub fn scroll(&'static self, e: &NSEvent) {
+        let right = NSEvent::pressedMouseButtons() & 2 != 0;
+        let mods = e
+            .modifierFlags()
+            .intersects(NSEventModifierFlags::Command | NSEventModifierFlags::Control);
+        let none = NSEventPhase::None;
+        let s = ScrollEvent {
+            dx: e.scrollingDeltaX(),
+            dy: e.scrollingDeltaY(),
+            precise: e.hasPreciseScrollingDeltas(),
+            gesture: e.phase() != none || e.momentumPhase() != none,
+            began: e.phase() == NSEventPhase::Began,
+            momentum: e.momentumPhase() != none,
+            inverted: e.isDirectionInvertedFromDevice(),
+            modifier: right || mods,
+            time: e.timestamp(),
+        };
+        self.scrolled(s, right, self.at(e), e.timestamp());
+    }
+
+    pub fn scrolled(&'static self, s: ScrollEvent, right: bool, p: Point, t: f64) {
+        let at = self.image_pixels(p);
+        let act = {
+            let mut m = self.m.borrow_mut();
+            let m = &mut *m;
+            if m.grid || m.list.is_empty() || m.pointer.is_holding() {
+                return;
+            }
+            let can_pan = m.shown.is_some() && m.view.can_pan();
+            m.zoomed_with_right |= right;
+            let act = m.scroller.handle(s, can_pan, &m.cfg);
+            match act {
+                // Another image would throw the rectangle away.
+                scroll::Act::Step(n) if m.crop.is_some() => {
+                    if s.gesture {
+                        scroll::Act::None
+                    } else {
+                        scroll::Act::Notch(-n)
+                    }
+                }
+                a => a,
+            }
+        };
+        match act {
+            scroll::Act::None => {}
+            scroll::Act::Step(n) => {
+                let fast = t - std::mem::replace(&mut self.m.borrow_mut().wheel_at, t) < 0.12;
+                // Unlike a held key, every notch is a decision and none may be dropped.
+                self.advance(n > 0, fast, t);
+            }
+            scroll::Act::Pan { dx, dy } => {
+                let d = self.pixels(Point::new(dx, dy));
+                self.m.borrow_mut().view.pan(d.x, d.y);
+                self.view_moving(t);
+            }
+            scroll::Act::Notch(n) => self.zoom_at(t, true, |v| v.zoom_step(n, at)),
+            scroll::Act::Zoom(f) => self.zoom_at(t, false, |v| v.zoom_by(f, at)),
+        }
+    }
+
+    fn zoom_at(&'static self, t: f64, single: bool, f: impl FnOnce(&mut Viewport)) {
+        let z = {
+            let mut m = self.m.borrow_mut();
+            if m.shown.is_none() {
+                return;
+            }
+            f(&mut m.view);
+            percent(m.view.zoom())
+        };
+        if single {
+            self.view_changed(t)
+        } else {
+            self.view_moving(t)
+        }
+        self.hud(&z);
+    }
+
+    pub fn magnify(&'static self, e: &NSEvent) {
+        let (at, f) = (self.image_pixels(self.at(e)), 1.0 + e.magnification());
+        if f > 0.1 && !self.m.borrow().grid {
+            self.zoom_at(e.timestamp(), false, |v| v.zoom_by(f, at));
+        }
+    }
+
+    pub fn smart_magnify(&'static self, e: &NSEvent) {
+        if self.m.borrow().grid {
+            return;
+        }
+        let at = self.image_pixels(self.at(e));
+        self.zoom_at(e.timestamp(), true, |v| v.toggle_detail(at));
+    }
+
+    fn slider_moved(&'static self, v: f64) {
+        self.zoom_at(0.0, false, |view| {
+            let (z, c) = (view.zoom_for_slider(v), view.screen().center());
+            view.zoom_to(z, c);
+        });
+    }
+
+    /// Navigator: moves the given place of the image to the middle.
+    pub fn look_at(&'static self, u: f64, v: f64) {
+        {
+            let mut m = self.m.borrow_mut();
+            let (r, c) = (m.view.image_rect(), m.view.screen().center());
+            m.view.pan(
+                c.x - (r.x + u.clamp(0.0, 1.0) * r.w),
+                c.y - (r.y + v.clamp(0.0, 1.0) * r.h),
+            );
+        }
+        self.view_moving(0.0);
+    }
+}
+
+/// Called on a background thread, the first access may ask for permission.
+fn watch_folder(dir: &Path) -> Option<notify::RecommendedWatcher> {
+    let waiting = Arc::new(AtomicBool::new(false));
+    files::watch(dir, move || {
+        if !waiting.swap(true, Ordering::AcqRel) {
+            let w = waiting.clone();
+            on_main(move |a| {
+                w.store(false, Ordering::Release);
+                a.folder_event();
+            });
+        }
+    })
+}
+
+fn found(p: &Path) -> FoundFile {
+    let m = std::fs::metadata(p).ok();
+    FoundFile {
+        path: p.to_path_buf(),
+        modified: m.as_ref().and_then(|m| m.modified().ok()),
+        size: m.map_or(0, |m| m.len()),
+    }
+}
+
+fn reduce_motion() -> bool {
+    NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
+}
+
+// ---- Application delegate ------------------------------------------------------------------------
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "SvifDelegate"]
+    pub struct Delegate;
+
+    unsafe impl NSObjectProtocol for Delegate {}
+
+    unsafe impl NSApplicationDelegate for Delegate {
+        /// Comes before the launch is finished when the application was started by a file.
+        #[unsafe(method(application:openURLs:))]
+        fn open_urls(&self, _a: &NSApplication, urls: &NSArray<NSURL>) {
+            let paths: Vec<PathBuf> = urls.iter().filter_map(|u| files::path(&u)).collect();
+            start(self.mtm());
+            with(|a| a.open(paths));
+        }
+
+        #[unsafe(method(applicationDidFinishLaunching:))]
+        fn launched(&self, _n: &NSNotification) {
+            start(self.mtm());
+            let paths = arguments();
+            with(|a| {
+                #[cfg(feature = "selftest")]
+                if crate::selftest::start(a) {
+                    return;
+                }
+                if !paths.is_empty() {
+                    a.open(paths);
+                } else {
+                    a.come_back();
+                }
+            });
+        }
+
+        #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
+        fn reopen(&self, _a: &NSApplication, _v: bool) -> bool {
+            with(|a| a.come_back());
+            false
+        }
+
+        #[unsafe(method(applicationDidBecomeActive:))]
+        fn active(&self, _n: &NSNotification) {
+            // Opening a file activates first and hands the file over a moment later.
+            with(|a| a.apply_blur());
+            after(0.1, |a| if a.m.borrow().visible { a.relist() } else { a.come_back() });
+        }
+
+        #[unsafe(method(applicationDidResignActive:))]
+        fn inactive(&self, _n: &NSNotification) {
+            with(|a| a.cancel_input());
+        }
+
+        #[unsafe(method(applicationDidChangeScreenParameters:))]
+        fn screens(&self, _n: &NSNotification) {
+            with(|a| a.screens_changed());
+        }
+
+        #[unsafe(method(applicationSupportsSecureRestorableState:))]
+        fn restorable(&self, _a: &NSApplication) -> bool {
+            true
+        }
+
+        #[unsafe(method(applicationShouldTerminate:))]
+        fn should_terminate(&self, _a: &NSApplication) -> NSApplicationTerminateReply {
+            if with(|a| a.may_quit()).unwrap_or(true) {
+                NSApplicationTerminateReply::TerminateNow
+            } else {
+                NSApplicationTerminateReply::TerminateCancel
+            }
+        }
+
+        #[unsafe(method(applicationWillTerminate:))]
+        fn terminating(&self, _n: &NSNotification) {
+            with(|a| a.stop_video());
+            NSApplication::sharedApplication(self.mtm()).setPresentationOptions(NSApplicationPresentationOptions::empty());
+        }
+    }
+
+    impl Delegate {
+        #[unsafe(method(svifCommand:))]
+        fn command(&self, sender: &AnyObject) {
+            let tag: isize = unsafe { msg_send![sender, tag] };
+            if let Some(c) = Command::from_tag(tag) {
+                with(|a| {
+                    a.run(c, 0.0);
+                    // The system flipped the button by itself, put it back in line.
+                    a.sync_panels();
+                    a.sync_bottom();
+                });
+            }
+        }
+
+        #[unsafe(method(svifZoom:))]
+        fn zoom(&self, sender: &NSSlider) {
+            let v = sender.doubleValue();
+            with(|a| a.slider_moved(v));
+        }
+
+        #[unsafe(method(svifGridSize:))]
+        fn grid_size(&self, sender: &NSSlider) {
+            let v = sender.doubleValue();
+            with(|a| a.set_grid_size(v));
+        }
+
+        #[unsafe(method(svifCropSize:))]
+        fn crop_size(&self, sender: &NSMenuItem) {
+            with(|a| a.crop_size(sender.tag()));
+        }
+
+        #[unsafe(method(svifLanguage:))]
+        fn language(&self, sender: &NSMenuItem) {
+            menu::choose_language(sender.tag());
+            with(|a| a.message(tr().language_later, false));
+        }
+
+        #[unsafe(method(validateMenuItem:))]
+        fn validate(&self, i: &NSMenuItem) -> bool {
+            if i.action() == Some(sel!(svifLanguage:)) {
+                menu::mark_language(i);
+                true
+            } else {
+                with(|a| a.validate(i)).unwrap_or(true)
+            }
+        }
+    }
+);
+
+/// Receiver of all commands.
+pub fn target(mtm: MainThreadMarker) -> &'static AnyObject {
+    DELEGATE.with(|d| {
+        let d = d.get_or_init(|| unsafe { msg_send![Delegate::alloc(mtm), init] });
+        // It lives in a thread local of the main thread and is never replaced.
+        unsafe { &*(Retained::as_ptr(d) as *const AnyObject) }
+    })
+}
+
+fn start(mtm: MainThreadMarker) {
+    if APP.with(|a| a.get().is_some()) {
+        return;
+    }
+    let Some(gpu) = Gpu::new() else {
+        let a = NSAlert::new(mtm);
+        a.setMessageText(&ns(tr().needs_metal));
+        a.runModal();
+        std::process::exit(1);
+    };
+    let app = Box::leak(Box::new(App::new(mtm, gpu)));
+    APP.with(|a| {
+        let _ = a.set(app);
+    });
+}
+
+/// What the self test needs to see.
+#[cfg(feature = "selftest")]
+impl App {
+    pub fn probe(&self) -> Probe {
+        let m = self.m.borrow();
+        Probe {
+            shown: m.shown.as_ref().map(|s| s.key),
+            current: m.list.current().map(|c| c.id),
+            name: m.list.current().map(|c| c.name()).unwrap_or_default(),
+            index: m.list.index(),
+            len: m.list.len(),
+            visible: m.visible,
+            failed: m.failed,
+            refined: m.refined.is_some(),
+            zoom: m.view.zoom(),
+            open: Edge::ALL.map(|e| m.panels.is_open(e)),
+            window: self.ui.window.windowNumber(),
+            windowed: m.windowed,
+            grid: m.grid,
+            size: m.view.image(),
+            text: !self.ui.text.view.isHidden(),
+            frame: ui::from_ns(self.ui.window.frame()),
+            display: m.display.as_ref().map(|d| (d.frame, d.scale, d.safe_top)),
+            panel: self.slides().map(|s| s.1.frame()),
+            used: self.loader.used(),
+        }
+    }
+    pub fn strip(&self) -> &crate::ui::top::StripView {
+        &self.ui.top.strip
+    }
+    pub fn resize_for_test(&self, w: f64, h: f64) {
+        self.ui.window.setContentSize(NSSize::new(w, h));
+    }
+    pub fn empty(&self) -> bool {
+        !self.ui.empty.view.isHidden()
+    }
+    pub fn samples(&self) -> Vec<crate::canvas::Sample> {
+        std::mem::take(
+            &mut *self
+                .canvas
+                .samples
+                .as_ref()
+                .expect("on in this build")
+                .lock()
+                .unwrap(),
+        )
+    }
+}
+
+#[cfg(feature = "selftest")]
+#[derive(Debug, Clone)]
+pub struct Probe {
+    pub shown: Option<Key>,
+    pub current: Option<FileId>,
+    pub name: String,
+    pub index: usize,
+    pub len: usize,
+    pub visible: bool,
+    pub failed: bool,
+    pub refined: bool,
+    pub zoom: f64,
+    pub open: [bool; 4],
+    pub window: isize,
+    pub windowed: bool,
+    pub grid: bool,
+    pub size: Size,
+    pub text: bool,
+    pub frame: Rect,
+    pub display: Option<(Rect, f64, f64)>,
+    pub panel: [Rect; 4],
+    pub used: u64,
+}
+
+/// Files given on the command line. The system only delivers those from Finder.
+fn arguments() -> Vec<PathBuf> {
+    std::env::args_os()
+        .skip(1)
+        .map(PathBuf::from)
+        .filter(|p| p.exists())
+        .collect()
+}
+
+pub fn run() {
+    let mtm = MainThreadMarker::new().expect("main runs on the main thread");
+    menu::use_language();
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+    #[cfg(feature = "selftest")]
+    if crate::selftest::hidden() {
+        app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    }
+    app.setAppearance(NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }).as_deref());
+    target(mtm);
+    DELEGATE.with(|d| app.setDelegate(d.get().map(|d| ProtocolObject::from_ref(&**d))));
+    app.setMainMenu(Some(&menu::main_menu(mtm)));
+    app.run();
+}

@@ -1,0 +1,25 @@
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/mac"]
+
+[workspace.package]
+version = "0.3.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/xnovakm4/svif"
+publish = false
+
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true
+
+# Same optimizations without the slow link step; used for the on-screen self test.
+[profile.selftest]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true

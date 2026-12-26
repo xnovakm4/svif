@@ -1,0 +1,280 @@
+# English. This file defines all texts, other languages are compared with it.
+# How to add a language: docs/translating.md
+
+language = English
+
+## Numbers and dates
+decimal_separator = .
+percent = {n}%
+# Available: {d} {m} {y}, with two digits {dd} {mm}
+date = {y}-{mm}-{dd}
+position = {index} of {count}
+
+## Common
+cancel = Cancel
+open = Open
+open_what = Open an image or a folder
+close = Close
+loading = Loading…
+still_loading = The image is still loading
+wrong_name = The file name is not valid
+
+## Commands: menus, buttons and their tooltips
+rotate_left = Rotate Left
+rotate_right = Rotate Right
+crop = Crop
+resize = Resize
+save_copy = Save a Copy
+revert = Discard Changes
+play = Play Video in the Photo
+to_trash = Move to Trash
+restore = Restore from Trash
+copy = Copy
+reveal = Show in Finder
+show_in_window = Show in a Window
+browser = Thumbnails and Folders
+details = Details over the Photo
+actual_size = Actual Size
+whole_image = Whole Image
+fill = Fill the Screen
+lock_zoom = Lock Zoom
+zoom = Zoom
+zoom_in = Zoom In
+zoom_out = Zoom Out
+next = Next
+previous = Previous
+first = First
+last = Last
+pin = Pin
+controls = Controls
+allow = Allow
+allow_what = Open the privacy settings
+
+## Menus
+menu_file = File
+menu_edit = Edit
+menu_view = View
+menu_go = Go
+menu_help = Help
+about = About Svif
+hide = Hide Svif
+hide_others = Hide Others
+quit = Quit Svif
+install = Install
+update = Check for Updates
+file_types = Open Files with Svif
+panel_thumbs = Thumbnails Panel
+panel_edit = Editing Panel
+panel_info = Information Panel
+panel_controls = Controls Panel
+
+## Settings
+settings = Settings
+wheel_browses = Wheel Browses
+wheel_zooms = Wheel Zooms
+device_auto = Recognize the Device
+device_mouse = Always a Mouse
+device_trackpad = Always a Trackpad
+memory = Memory {n} GB
+blur = Blur behind the Panels
+settings_file = Show the Settings File
+settings_failed = The settings cannot be saved
+language_menu = Language
+language_auto = As in the System
+language_later = The language changes the next time Svif starts
+
+## Panels and the browser
+thumbnails = Thumbnails
+thumbnail_size = Size of thumbnails
+folders = Folders
+navigator = Navigator
+image = Image
+histogram = Histogram
+photo_in_window = Photo in Window
+full_screen = Full Screen
+choose_folder = Choose a folder on the left
+no_images = There are no images in this folder
+drop_here = Drop an image or a folder here
+drop_note = Svif also opens everything next to it.
+
+## Information about the photo
+vector = vector drawing
+exposure = Exposure
+aperture = Aperture
+focal_length = Focal length
+taken = Taken
+camera = Camera
+lens = Lens
+equivalent = Equivalent
+compensation = Compensation
+colors = Colors
+file_size = Size
+has_video = video, P plays it
+
+## Messages
+no_access = Svif has no access to this folder
+folder_gone = The folder is not available any more
+folder_unreadable = The folder cannot be read
+too_big = The image does not fit into the memory limit
+unreadable = The image cannot be read
+fill_on = Fill
+zoom_locked = Zoom locked
+zoom_unlocked = Zoom unlocked
+copied = Copied
+copy_failed = It could not be copied
+needs_metal = Svif needs graphics with Metal support
+
+## Trash
+trash_question = Move “{name}” to the Trash?
+trash_note = Cmd+Z brings the file back while Svif is running.
+trashed = In the Trash, Cmd+Z brings it back
+nothing_to_restore = There is nothing to bring back
+restored = Restored
+trash_impossible = The file cannot be moved to the Trash
+trash_no_trash = This disk has no Trash, the file stays where it was
+trash_locked = The file is locked or you do not have permission
+file_gone = The file does not exist any more
+trash_failed = It could not be moved to the Trash: {error}
+trash_finder_only = The file is in the Trash, but only Finder can bring it back
+not_in_trash = The file is not in the Trash any more
+place_taken = Another file is in the original place, this one stays in the Trash
+restore_impossible = It could not be brought back
+restore_failed = It could not be brought back: {error}
+restore_no_folder = The original folder does not exist any more, the file stays in the Trash
+restore_stays = It could not be brought back, the file stays in the Trash ({error})
+
+## Changing the photo
+unsaved = Not saved: {changes}   S saves, Z discards
+turned_right = turned right
+turned_around = turned by 180°
+turned_left = turned left
+cropped = crop {w} × {h}
+resized = size {w} × {h}
+reverted = Changes discarded
+crop_free = Free
+crop_free_tip = Free crop
+crop_ratio = Ratio {ratio}
+crop_size = Size
+crop_size_tip = Exact number of pixels
+crop_swap = Turn
+crop_swap_tip = Portrait or landscape
+crop_shape_first = Choose a ratio or a size first
+size_now = Now {w} × {h} pixels
+size_apply = Resize
+size_custom = Custom size
+size_half = Half
+size_quarter = Quarter
+size_keep = Keep proportions
+size_wrong = This size cannot be used
+width = Width
+height = Height
+photo_changed = The photo has changed meanwhile, please try again
+no_video = There is no video in this photo
+video_failed = The video cannot be played
+
+## Saving
+save = Save
+save_title = Save a changed copy
+save_changes = Save changes: {changes}
+nothing_to_save = There is nothing to save, the photo has no changes
+already_saving = This file is just being saved, choose another name
+saving = Saving…
+saved_as = Saved as {name}
+save_format = It can be saved as jpg, png, heic or tif
+original_unreadable = The original file cannot be read
+file_changed = The file has changed meanwhile, please edit it again
+edit_failed = The change could not be made
+cannot_write = It could not be written here
+save_failed = It could not be saved ({error})
+
+## Quitting
+still_saving = Still saving, try it again in a moment
+quit_one = One photo has unsaved changes
+quit_more = Unsaved changes, number of photos: {count}
+quit_note = The original files stay as they are.
+quit_discard = Discard and Quit
+quit_stay = Stay
+
+## Installing and updating
+install_only_app = Only the finished Svif.app can be installed
+installed_already = Svif is already installed
+install_running = Svif is running twice
+install_running_note = Quit the other Svif and try it again.
+install_question = Install Svif?
+install_note = It will be copied to {folder}. The default image viewer does not change.
+install_note_replace = It will be copied to {folder} and replace the older version. The default image viewer does not change.
+install_failed = Svif was not installed
+install_error = The installation failed: {error}
+install_other = {path} is another application, nothing was replaced
+install_wrong_place = The place is not valid
+installed = Svif is installed
+installed_note = After switching to the installed version you can choose in the Svif menu which files it opens.
+switch = Switch
+later = Later
+start_failed = The installed Svif did not start
+update_checking = Looking for a newer version…
+update_none = You have the latest version {version}
+update_no_answer = GitHub does not answer, try it later
+update_no_release = There is no release on GitHub yet
+update_found = Svif {version} is available
+update_note = You have version {version}. The new one will be downloaded from GitHub and installed to {path}.
+update_apply = Update
+update_loading = Downloading the new version…
+update_failed = The update failed
+download_failed = The download failed
+download_broken = The downloaded file is damaged
+download_wrong = The downloaded file is not right, nothing was changed
+
+## Which files Svif opens
+types_install_first = Install Svif first
+types_install_note = Files can be assigned only to an installed application. Choose “Install…” in the Svif menu.
+types_question = Which files should Svif open?
+types_note = This is for a double click in Finder. Preview takes over the types you turn off. macOS may ask about each type.
+types_apply = Apply
+types_raw = Camera RAW
+types_done = The files are assigned
+types_partly = Done, but macOS did not change some types ({count})
+
+## Help: what to do and what happens
+help_edge = Cursor to an edge
+help_edge_what = shows a panel
+help_pin = pin a panel
+help_all = hide or show all
+help_arrows = browse, pan when zoomed in
+help_space = Space, PgDn, PgUp
+help_space_what = always next, previous
+help_ends = first, last
+help_wheel = Wheel
+help_wheel_what = browse
+help_wheel_zoom = Cmd or right button + wheel
+help_zoom = zoom
+help_click = Click
+help_click_what = whole image / 100%
+help_hold = Hold
+help_hold_what = 100% for a while
+help_drag = Drag
+help_drag_what = pan
+help_steps = zoom in, out
+help_sizes = 100%, whole, fill
+help_lock = lock zoom
+help_rotate = rotate left, right
+help_crop = crop
+help_resize = resize
+help_save = save a changed copy
+help_revert = discard changes
+help_play = play the video in the photo
+help_info = information
+help_trash = to the Trash, bring back
+help_copy = copy, show in Finder
+help_details = details over the photo
+help_window = full screen / window
+help_browser = thumbnails and folders
+help_hide = hide Svif
+help_quit = close a panel, then quit Svif
+
+## Questions asked by macOS. The names are given by the system.
+NSDesktopFolderUsageDescription = Svif shows images from the Desktop and browses among them.
+NSDocumentsFolderUsageDescription = Svif shows images from Documents and browses among them.
+NSDownloadsFolderUsageDescription = Svif shows images from Downloads and browses among them.
+NSRemovableVolumesUsageDescription = Svif shows images from connected disks and browses among them.
+NSNetworkVolumesUsageDescription = Svif shows images from network disks and browses among them.

@@ -1,0 +1,94 @@
+//! Everything the user can ask for. Menus, buttons and keys all end here.
+
+macro_rules! commands {
+    ($($name:ident),* $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum Command { $($name),* }
+        impl Command {
+            const ALL: &[Command] = &[$(Command::$name),*];
+        }
+    };
+}
+
+commands!(
+    Prev,
+    Next,
+    First,
+    Last,
+    ZoomIn,
+    ZoomOut,
+    Full,
+    Fit,
+    Fill,
+    Lock,
+    RotateLeft,
+    RotateRight,
+    Trash,
+    Undo,
+    Copy,
+    Reveal,
+    Open,
+    Leave,
+    Window,
+    PhotoText,
+    Grid,
+    Crop,
+    CropFree,
+    Crop11,
+    Crop43,
+    Crop34,
+    Crop32,
+    Crop23,
+    Crop169,
+    Crop916,
+    CropSizes,
+    CropSwap,
+    CropApply,
+    CropCancel,
+    Resize,
+    Save,
+    Revert,
+    Play,
+    PinTop,
+    PinLeft,
+    PinRight,
+    PinBottom,
+    AllPanels,
+    Help,
+    Allow,
+    WheelBrowses,
+    WheelZooms,
+    DeviceAuto,
+    DeviceMouse,
+    DeviceTrackpad,
+    Memory2,
+    Memory4,
+    Memory8,
+    Blur,
+    SettingsFile,
+    Install,
+    Update,
+    FileTypes,
+);
+
+impl Command {
+    /// Zero is the default tag of everything, so tags start at one.
+    pub fn tag(self) -> isize {
+        self as isize + 1
+    }
+    pub fn from_tag(t: isize) -> Option<Command> {
+        Self::ALL.get(usize::try_from(t - 1).ok()?).copied()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn tags_round_trip() {
+        for c in Command::ALL {
+            assert_eq!(Command::from_tag(c.tag()), Some(*c));
+        }
+        assert_eq!((Command::from_tag(0), Command::from_tag(999)), (None, None));
+    }
+}

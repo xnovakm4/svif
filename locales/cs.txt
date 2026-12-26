@@ -1,0 +1,278 @@
+# Czech
+
+language = Čeština
+
+## Numbers and dates
+decimal_separator = ,
+percent = {n} %
+date = {d}. {m}. {y}
+position = {index} z {count}
+
+## Common
+cancel = Zrušit
+open = Otevřít
+open_what = Otevřít obrázek nebo složku
+close = Zavřít
+loading = Načítám…
+still_loading = Obrázek se ještě načítá
+wrong_name = Neplatný název souboru
+
+## Commands
+rotate_left = Otočit doleva
+rotate_right = Otočit doprava
+crop = Oříznout
+resize = Změnit velikost
+save_copy = Uložit kopii
+revert = Zahodit úpravy
+play = Přehrát video z fotky
+to_trash = Přesunout do koše
+restore = Vrátit z koše
+copy = Kopírovat
+reveal = Ukázat ve Finderu
+show_in_window = Zobrazit v okně
+browser = Náhledy a složky
+details = Údaje přes fotku
+actual_size = Skutečná velikost
+whole_image = Celý obrázek
+fill = Vyplnit obrazovku
+lock_zoom = Uzamknout zoom
+zoom = Zoom
+zoom_in = Přiblížit
+zoom_out = Oddálit
+next = Další
+previous = Předchozí
+first = První
+last = Poslední
+pin = Připnout
+controls = Ovládání
+allow = Povolit
+allow_what = Otevřít nastavení soukromí
+
+## Menus
+menu_file = Soubor
+menu_edit = Úpravy
+menu_view = Zobrazení
+menu_go = Přejít
+menu_help = Nápověda
+about = O aplikaci Svif
+hide = Skrýt Svif
+hide_others = Skrýt ostatní
+quit = Ukončit Svif
+install = Nainstalovat
+update = Zkontrolovat aktualizace
+file_types = Otevírat soubory ve Svifu
+panel_thumbs = Panel náhledů
+panel_edit = Panel úprav
+panel_info = Panel informací
+panel_controls = Panel ovládání
+
+## Settings
+settings = Nastavení
+wheel_browses = Kolečko listuje
+wheel_zooms = Kolečko zoomuje
+device_auto = Zařízení poznat samo
+device_mouse = Vždy jako myš
+device_trackpad = Vždy jako trackpad
+memory = Paměť {n} GB
+blur = Rozostření pod panely
+settings_file = Ukázat soubor s nastavením
+settings_failed = Nastavení nejde uložit
+language_menu = Jazyk
+language_auto = Podle systému
+language_later = Jazyk se změní při příštím spuštění Svifu
+
+## Panels and the browser
+thumbnails = Náhledy
+thumbnail_size = Velikost náhledů
+folders = Složky
+navigator = Navigátor
+image = Obrázek
+histogram = Histogram
+photo_in_window = Fotka v okně
+full_screen = Celá obrazovka
+choose_folder = Vyber vlevo složku
+no_images = Ve složce nejsou žádné obrázky
+drop_here = Přetáhni sem obrázek nebo složku
+drop_note = Svif otevře i všechno ostatní vedle něj.
+
+## Information about the photo
+vector = vektorová kresba
+exposure = Čas
+aperture = Clona
+focal_length = Ohnisko
+taken = Pořízeno
+camera = Fotoaparát
+lens = Objektiv
+equivalent = Ekvivalent
+compensation = Korekce
+colors = Barvy
+file_size = Velikost
+has_video = video, přehraje P
+
+## Messages
+no_access = Svif nemá přístup k této složce
+folder_gone = Složka už není dostupná
+folder_unreadable = Složku nejde přečíst
+too_big = Obrázek se nevejde do nastavené paměti
+unreadable = Obrázek nejde přečíst
+fill_on = Vyplnit
+zoom_locked = Zoom uzamčen
+zoom_unlocked = Zoom odemčen
+copied = Zkopírováno
+copy_failed = Zkopírovat to nešlo
+needs_metal = Svif potřebuje grafiku s podporou Metal
+
+## Trash
+trash_question = Přesunout „{name}“ do koše?
+trash_note = Cmd+Z soubor vrátí, dokud Svif běží.
+trashed = V koši, Cmd+Z vrátí
+nothing_to_restore = Není co vrátit
+restored = Vráceno
+trash_impossible = Soubor nejde přesunout do koše
+trash_no_trash = Tento disk nemá koš, soubor zůstal na místě
+trash_locked = Soubor je zamčený nebo k němu chybí oprávnění
+file_gone = Soubor už neexistuje
+trash_failed = Do koše to nešlo: {error}
+trash_finder_only = Soubor je v koši, ale vrátit půjde jen ve Finderu
+not_in_trash = Soubor už v koši není
+place_taken = Na původním místě už je jiný soubor, tenhle zůstal v koši
+restore_impossible = Vrátit to nešlo
+restore_failed = Vrátit to nešlo: {error}
+restore_no_folder = Původní složka už neexistuje, soubor zůstal v koši
+restore_stays = Vrátit to nešlo, soubor zůstal v koši ({error})
+
+## Changing the photo
+unsaved = Neuloženo: {changes}   S uloží, Z zahodí
+turned_right = otočeno doprava
+turned_around = otočeno o 180°
+turned_left = otočeno doleva
+cropped = ořez {w} × {h}
+resized = velikost {w} × {h}
+reverted = Úpravy zahozeny
+crop_free = Volně
+crop_free_tip = Volný výřez
+crop_ratio = Poměr {ratio}
+crop_size = Rozměr
+crop_size_tip = Přesný počet pixelů
+crop_swap = Otočit
+crop_swap_tip = Na výšku nebo na šířku
+crop_shape_first = Nejdřív vyber poměr nebo rozměr
+size_now = Teď {w} × {h} pixelů
+size_apply = Změnit
+size_custom = Vlastní velikost
+size_half = Polovina
+size_quarter = Čtvrtina
+size_keep = Zachovat poměr stran
+size_wrong = Tuhle velikost nejde použít
+width = Šířka
+height = Výška
+photo_changed = Fotka se mezitím změnila, zkus to znovu
+no_video = V téhle fotce video není
+video_failed = Video nejde přehrát
+
+## Saving
+save = Uložit
+save_title = Uložit upravenou kopii
+save_changes = Uložit úpravy: {changes}
+nothing_to_save = Není co uložit, fotka je beze změny
+already_saving = Do tohoto souboru se právě ukládá, zvol jiný název
+saving = Ukládám…
+saved_as = Uloženo jako {name}
+save_format = Uložit jde jako jpg, png, heic nebo tif
+original_unreadable = Původní soubor nejde přečíst
+file_changed = Soubor se mezitím změnil, uprav ho znovu
+edit_failed = Úpravu se nepodařilo provést
+cannot_write = Sem se nepodařilo zapisovat
+save_failed = Uložit to nešlo ({error})
+
+## Quitting
+still_saving = Ještě ukládám, zkus to za chvilku
+quit_one = Jedna fotka má neuložené úpravy
+quit_more = Neuložené úpravy, počet fotek: {count}
+quit_note = Původní soubory zůstávají beze změny.
+quit_discard = Zahodit a ukončit
+quit_stay = Zůstat
+
+## Installing and updating
+install_only_app = Instalovat jde jen sestavená aplikace Svif.app
+installed_already = Svif už je nainstalovaný
+install_running = Svif běží ještě jednou
+install_running_note = Ukonči druhý Svif a zkus to znovu.
+install_question = Nainstalovat Svif?
+install_note = Zkopíruje se do složky {folder}. Výchozí prohlížeč obrázků se tím nezmění.
+install_note_replace = Zkopíruje se do složky {folder} a nahradí starší verzi. Výchozí prohlížeč obrázků se tím nezmění.
+install_failed = Svif se nenainstaloval
+install_error = Instalace se nepovedla: {error}
+install_other = {path} je jiná aplikace, nic jsem nepřepsal
+install_wrong_place = Neplatné umístění
+installed = Svif je nainstalovaný
+installed_note = Po přepnutí do nainstalované verze jde v menu Svif vybrat, které soubory má otevírat.
+switch = Přepnout
+later = Později
+start_failed = Nainstalovaný Svif se nespustil
+update_checking = Hledám novější verzi…
+update_none = Máš nejnovější verzi {version}
+update_no_answer = GitHub neodpovídá, zkus to později
+update_no_release = Na GitHubu zatím žádná verze není
+update_found = Je k dispozici Svif {version}
+update_note = Teď máš verzi {version}. Nová se stáhne z GitHubu a nainstaluje do {path}.
+update_apply = Aktualizovat
+update_loading = Stahuji novou verzi…
+update_failed = Aktualizace se nepovedla
+download_failed = Stažení se nepovedlo
+download_broken = Stažený soubor je poškozený
+download_wrong = Stažený soubor není v pořádku, nic jsem nezměnil
+
+## Which files Svif opens
+types_install_first = Nejdřív Svif nainstaluj
+types_install_note = Soubory jde přiřadit jen nainstalované aplikaci. V menu Svif zvol „Nainstalovat…“.
+types_question = Které soubory má otevírat Svif?
+types_note = Platí pro dvojklik ve Finderu. Odškrtnuté typy převezme Náhled. macOS se může u každého typu ještě zeptat.
+types_apply = Nastavit
+types_raw = RAW z fotoaparátů
+types_done = Přiřazení souborů je nastavené
+types_partly = Hotovo, ale některé typy macOS nezměnil ({count})
+
+## Help
+help_edge = Kurzor k okraji
+help_edge_what = vyjede panel
+help_pin = připnout panel
+help_all = skrýt nebo ukázat vše
+help_arrows = listovat, při přiblížení posun
+help_space = Mezerník, PgDn, PgUp
+help_space_what = vždy další, předchozí
+help_ends = první, poslední
+help_wheel = Kolečko
+help_wheel_what = listovat
+help_wheel_zoom = Cmd nebo pravé tlačítko + kolečko
+help_zoom = zoom
+help_click = Klik
+help_click_what = celý obrázek / 100 %
+help_hold = Podržení
+help_hold_what = dočasně 100 %
+help_drag = Tažení
+help_drag_what = posun
+help_steps = přiblížit, oddálit
+help_sizes = 100 %, celý, vyplnit
+help_lock = uzamknout zoom
+help_rotate = otočit doleva, doprava
+help_crop = oříznout
+help_resize = změnit velikost
+help_save = uložit upravenou kopii
+help_revert = zahodit úpravy
+help_play = přehrát video uložené ve fotce
+help_info = informace
+help_trash = do koše, vrátit
+help_copy = kopírovat, ukázat ve Finderu
+help_details = údaje přes fotku
+help_window = celá obrazovka / okno
+help_browser = náhledy a složky
+help_hide = schovat Svif
+help_quit = zavřít panel, pak ukončit Svif
+
+## Questions asked by macOS
+NSDesktopFolderUsageDescription = Svif ukazuje obrázky z plochy a listuje mezi nimi.
+NSDocumentsFolderUsageDescription = Svif ukazuje obrázky z Dokumentů a listuje mezi nimi.
+NSDownloadsFolderUsageDescription = Svif ukazuje obrázky ze Stažených souborů a listuje mezi nimi.
+NSRemovableVolumesUsageDescription = Svif ukazuje obrázky z připojených disků a listuje mezi nimi.
+NSNetworkVolumesUsageDescription = Svif ukazuje obrázky ze síťových disků a listuje mezi nimi.

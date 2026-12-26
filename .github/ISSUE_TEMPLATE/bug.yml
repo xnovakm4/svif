@@ -1,0 +1,28 @@
+name: Something does not work
+description: A crash, a wrong image, a key that does nothing
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How to repeat it
+      description: If it happens with one file only, attach it when you can. Mind that photos contain the place and date.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version of Svif and macOS
+      placeholder: Svif 0.3.0, macOS 26.6
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: Mac, displays, mouse or trackpad

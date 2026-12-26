@@ -1,0 +1,18 @@
+//! Platform independent logic of Svif. Nothing in here knows about Apple frameworks.
+
+pub mod config;
+pub mod draw;
+pub mod edges;
+pub mod edit;
+pub mod geom;
+pub mod grid;
+pub mod info;
+pub mod lang;
+pub mod list;
+pub mod motion;
+pub mod orientation;
+pub mod pointer;
+pub mod scroll;
+pub mod store;
+pub mod strip;
+pub mod viewport;

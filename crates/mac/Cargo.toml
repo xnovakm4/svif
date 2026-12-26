@@ -1,0 +1,32 @@
+[package]
+name = "svif"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+# On-screen self test driven by synthetic input. Never part of the shipped build.
+selftest = []
+
+[dependencies]
+svif-core = { path = "../core" }
+objc2 = "0.6.5"
+block2 = "0.6.2"
+dispatch2 = "0.3.1"
+libc = "0.2"
+objc2-app-kit = { version = "0.3.2", features = ["objc2-uniform-type-identifiers"] }
+objc2-foundation = "0.3.2"
+objc2-quartz-core = "0.3.2"
+objc2-metal = "0.3.2"
+objc2-metal-performance-shaders = "0.3.2"
+objc2-core-foundation = "0.3.2"
+objc2-core-graphics = "0.3.2"
+objc2-image-io = "0.3.2"
+notify = "9.0.1"
+zune-png = "0.5.4"
+objc2-av-foundation = "0.3.2"
+resvg = { version = "0.51", default-features = false, features = ["svgz", "text", "system-fonts", "memmap-fonts", "raster-images"] }
+objc2-uniform-type-identifiers = "0.3.2"
+flate2 = "1.1"
