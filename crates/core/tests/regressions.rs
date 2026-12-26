@@ -300,6 +300,7 @@ fn files(n: &[&str]) -> Vec<FoundFile> {
             path: PathBuf::from(format!("/a/{n}")),
             modified: None,
             size: 1,
+            inode: 0,
         })
         .collect()
 }

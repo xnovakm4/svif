@@ -614,29 +614,16 @@ impl App {
             self.loader.set_shown(None);
         }
         self.loader.resume();
-        if paths.len() > 1 {
-            let files: Vec<FoundFile> = paths
-                .iter()
-                .map(|p| found(&files::normalize(p)))
-                .filter(|f| !f.path.is_dir())
-                .collect();
-            let remembered = self.memory().map(|d| memory::load_exact(&d, &files));
-            let remembered = remembered.unwrap_or_default();
-            {
-                let mut m = self.m.borrow_mut();
-                // Everything chosen has to be seen.
-                m.kind = Kind::All;
-                m.folder = files.first().and_then(|f| f.path.parent()).map(Path::to_path_buf);
-                m.list.reset(vec![], 0);
-                m.adopt_all(files, Some(0));
-                m.adopt_remembered(remembered);
-                m.listed = true;
-            }
-            self.files_changed();
-        } else {
+        {
             let first = files::normalize(first);
             let (dir, file) = if first.is_dir() {
-                (std::fs::canonicalize(&first).unwrap_or(first), None)
+                let parent = first.parent().filter(|_| paths.len() > 1);
+                let dir = match parent {
+                    // Only photos count when more is opened together.
+                    Some(p) => p.to_path_buf(),
+                    None => std::fs::canonicalize(&first).unwrap_or(first),
+                };
+                (dir, None)
             } else {
                 (
                     first.parent().unwrap_or(Path::new("/")).to_path_buf(),
@@ -656,7 +643,11 @@ impl App {
             }
             // The image itself does not wait for the listing, which may ask for permission.
             self.files_changed();
-            self.read_listing(generation, dir, file);
+            if paths.len() > 1 {
+                self.read_chosen(generation, paths);
+            } else {
+                self.read_listing(generation, dir, file);
+            }
         }
         self.sync_arrangement();
         let dir = {
@@ -667,6 +658,42 @@ impl App {
             self.tree().reveal(&d);
         }
         self.appear();
+    }
+
+    /// Photos opened together. The first one is already on its way to the screen.
+    fn read_chosen(&self, generation: u64, paths: Vec<PathBuf>) {
+        let memory = self.memory();
+        in_background(move || {
+            let all = paths.iter().map(|p| files::normalize(p)).filter(|p| !p.is_dir());
+            let mut files: Vec<FoundFile> = all.map(|p| found(&p)).collect();
+            // Some of them may have been renamed since they were changed.
+            let remembered = remember(memory, Some(&files));
+            on_main(move |a| {
+                let opened;
+                {
+                    let mut m = a.m.borrow_mut();
+                    let first = files.first().map(|f| f.path.clone());
+                    // Thrown away since then.
+                    let gone = |f: &FoundFile| {
+                        let mut all = m.trashed.iter().filter(|u| u.listing == generation);
+                        all.any(|u| u.file.original == f.path)
+                    };
+                    files.retain(|f| !gone(f));
+                    opened = files
+                        .first()
+                        .is_some_and(|f| Some(&f.path) == first.as_ref())
+                        .then_some(0);
+                    if m.listing == generation
+                        && let Some(f) = files.first()
+                    {
+                        m.folder = f.path.parent().map(Path::to_path_buf);
+                        // Everything chosen has to be seen.
+                        m.kind = Kind::All;
+                    }
+                }
+                a.listed(generation, Ok(Listing { files, opened }), None, remembered);
+            });
+        });
     }
 
     fn read_listing(&self, generation: u64, dir: PathBuf, file: Option<PathBuf>) {
@@ -709,6 +736,7 @@ impl App {
         *self.watcher.borrow_mut() = w;
         match l {
             Ok(l) => {
+                let before = self.edit_here();
                 {
                     let mut m = self.m.borrow_mut();
                     if let Some(d) = m.folder.clone() {
@@ -721,6 +749,7 @@ impl App {
                 self.remember_folder();
                 self.sync_arrangement();
                 self.files_changed();
+                self.place_if_changed(before);
                 if wanted {
                     self.appear();
                 }
@@ -816,6 +845,7 @@ impl App {
             // The images already loaded stay, so there is something to look at.
             Err(e) => return self.folder_error(&e),
         };
+        let before = self.edit_here();
         {
             let mut m = self.m.borrow_mut();
             m.keep_unusual(&mut l.files);
@@ -829,6 +859,21 @@ impl App {
             m.adopt_remembered(remembered);
         }
         self.files_changed();
+        self.place_if_changed(before);
+    }
+
+    /// The photo on screen and its changes.
+    fn edit_here(&self) -> Option<(FileId, Edit)> {
+        let m = self.m.borrow();
+        m.list.current().map(|c| (c.id, m.edit(c.id)))
+    }
+
+    /// Its remembered changes were found only after it was shown.
+    fn place_if_changed(&'static self, before: Option<(FileId, Edit)>) {
+        let now = self.edit_here();
+        if now != before && now.map(|n| n.0) == before.map(|b| b.0) {
+            self.place_again();
+        }
     }
 
     /// Hands a new list to everybody.
@@ -2418,15 +2463,11 @@ impl App {
         {
             return;
         }
-        let Some((id, path)) = self
-            .m
-            .borrow()
-            .list
-            .current()
-            .map(|c| (c.id, c.file.path.clone()))
-        else {
+        let current = self.m.borrow().list.current().map(|c| (c.id, c.file.clone()));
+        let Some((id, file)) = current else {
             return;
         };
+        let path = file.path.clone();
         // The previous image stays on screen until the next one is ready. Never delete a
         // file the user has not seen.
         let seen = {
@@ -2437,7 +2478,7 @@ impl App {
             return self.hud(tr().still_loading);
         }
         if cfg!(feature = "selftest") {
-            return self.trash_now(id, path);
+            return self.trash_now(id, file);
         }
         let a = NSAlert::new(self.mtm);
         a.setMessageText(&ns(&fill(tr().trash_question, &[("name", &file_name(&path))])));
@@ -2447,18 +2488,32 @@ impl App {
             .setKeyEquivalent(ns_string!("\u{1b}"));
         self.sheet(&a, move |i| {
             if i == 0 {
-                with(|a| a.trash_now(id, path.clone()));
+                with(|a| a.trash_now(id, file.clone()));
             }
         });
     }
 
-    fn trash_now(&'static self, id: FileId, path: PathBuf) {
+    pub(super) fn trash_now(&'static self, id: FileId, file: FoundFile) {
         // The folder may have changed while the question was open.
         if self.m.borrow().list.position(id).is_none() || !self.m.borrow_mut().trashing.insert(id) {
             return;
         }
+        let seen = memory::stamp(&file);
         in_background(move || {
-            let r = files::trash(&path);
+            // Not another photo that has come under the same name since then.
+            let now = memory::stamp_of(&file.path);
+            let path = file.path;
+            let same =
+                now.is_none_or(|s| s.same_content(&seen) && (s.inode == seen.inode || seen.inode == 0));
+            let r = if same {
+                files::trash(&path)
+            } else {
+                on_main({
+                    let path = path.clone();
+                    move |a| a.look_again(path)
+                });
+                Err(tr().file_changed.into())
+            };
             on_main(move |a| a.trash_done(id, r));
         });
     }
@@ -2534,7 +2589,9 @@ impl App {
             {
                 let mut m = self.m.borrow_mut();
                 let i = u.index.min(m.all.len());
-                m.all.insert(i, found(&path));
+                if !m.all.iter().any(|f| f.path == path) {
+                    m.all.insert(i, found(&path));
+                }
                 m.arrange();
                 m.go_to(&path);
             }
@@ -3343,12 +3400,7 @@ fn watch_folder(dir: &Path) -> Option<notify::RecommendedWatcher> {
 }
 
 fn found(p: &Path) -> FoundFile {
-    let m = std::fs::metadata(p).ok();
-    FoundFile {
-        path: p.to_path_buf(),
-        modified: m.as_ref().and_then(|m| m.modified().ok()),
-        size: m.map_or(0, |m| m.len()),
-    }
+    FoundFile::read(p)
 }
 
 fn reduce_motion() -> bool {

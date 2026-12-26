@@ -187,11 +187,32 @@ pub fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
     if e.raw_os_error() != Some(libc::ENOTSUP) {
         return Err(e);
     }
-    // Disks without this call, for example exFAT.
-    if to.symlink_metadata().is_ok() {
+    // Disks without this call, for example some network ones.
+    rename_reserved(from, to)
+}
+
+/// First takes the name with an empty file, which fails when somebody else has it, and only that
+/// file is replaced.
+fn rename_reserved(from: &Path, to: &Path) -> std::io::Result<()> {
+    from.symlink_metadata()?;
+    let mine = {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(to)?;
+        identity(to)
+    };
+    let is_mine =
+        || mine.is_some() && identity(to) == mine && to.symlink_metadata().is_ok_and(|m| m.len() == 0);
+    if !is_mine() {
+        // Somebody has just written there.
         return Err(std::io::ErrorKind::AlreadyExists.into());
     }
-    std::fs::rename(from, to)
+    let r = std::fs::rename(from, to);
+    if r.is_err() && is_mine() {
+        let _ = std::fs::remove_file(to);
+    }
+    r
 }
 
 /// Puts a file back. Never overwrites another one.
@@ -200,30 +221,14 @@ pub fn restore(t: &Trashed) -> Result<(), String> {
         return Err(tr().not_in_trash.into());
     }
     let taken = || tr().place_taken.to_string();
-    let c = |p: &Path| CString::new(p.as_os_str().as_bytes()).map_err(|_| tr().wrong_name.to_string());
-    let (from, to) = (c(&t.place)?, c(&t.original)?);
-    if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } == 0 {
+    use std::io::ErrorKind::{AlreadyExists, NotFound};
+    let Err(e) = rename_new(&t.place, &t.original) else {
         return Ok(());
-    }
-    let e = std::io::Error::last_os_error();
-    match e.raw_os_error() {
-        Some(libc::EEXIST) => Err(taken()),
-        // Disks without this call, for example exFAT.
-        Some(libc::ENOTSUP) => {
-            let (Some(a), Some(b)) = (url(&t.place), url(&t.original)) else {
-                return Err(tr().restore_impossible.into());
-            };
-            NSFileManager::defaultManager()
-                .moveItemAtURL_toURL_error(&a, &b)
-                .map_err(|e| match e.code() {
-                    516 => taken(),
-                    _ => fill(tr().restore_failed, &[("error", &e.localizedDescription())]),
-                })
-        }
-        Some(libc::ENOENT) if !t.original.parent().is_some_and(Path::exists) => {
-            Err(tr().restore_no_folder.into())
-        }
-        Some(libc::ENOENT) => Err(tr().not_in_trash.into()),
+    };
+    match e.kind() {
+        AlreadyExists => Err(taken()),
+        NotFound if !t.original.parent().is_some_and(Path::exists) => Err(tr().restore_no_folder.into()),
+        NotFound => Err(tr().not_in_trash.into()),
         _ => Err(fill(tr().restore_stays, &[("error", &e)])),
     }
 }
@@ -310,6 +315,46 @@ mod tests {
                 .unwrap_err()
                 .contains("folder does not exist")
         );
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    /// Disks that cannot rename without replacing.
+    #[test]
+    fn a_taken_name_is_never_replaced() {
+        let d = dir("reserved");
+        let (a, b) = (d.join("a"), d.join("b"));
+        std::fs::write(&a, b"copy").unwrap();
+        std::fs::write(&b, b"older").unwrap();
+        for f in [rename_new, rename_reserved] {
+            let e = f(&a, &b).unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
+        }
+        assert_eq!(
+            (std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap()),
+            (b"copy".to_vec(), b"older".to_vec())
+        );
+        // A broken link has a name as well. Not all disks know links.
+        if std::os::unix::fs::symlink(d.join("nowhere"), d.join("link")).is_ok() {
+            assert!(rename_reserved(&a, &d.join("link")).is_err() && a.exists());
+        }
+        assert!(rename_reserved(&d.join("gone"), &d.join("c")).is_err() && !d.join("c").exists());
+        assert!(rename_reserved(&a, &d.join("no folder/c")).is_err() && a.exists());
+        // Of many at once exactly one gets the name.
+        let all: Vec<_> = (0..16).map(|i| d.join(format!("part {i}"))).collect();
+        all.iter()
+            .for_each(|p| std::fs::write(p, p.to_str().unwrap()).unwrap());
+        let c = d.join("c");
+        let won: Vec<bool> = std::thread::scope(|s| {
+            let t: Vec<_> = all
+                .iter()
+                .map(|p| s.spawn(|| rename_reserved(p, &c).is_ok()))
+                .collect();
+            t.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        assert_eq!(won.iter().filter(|w| **w).count(), 1);
+        let winner = &all[won.iter().position(|w| *w).unwrap()];
+        assert_eq!(std::fs::read_to_string(&c).unwrap(), winner.to_str().unwrap());
+        assert_eq!(all.iter().filter(|p| p.exists()).count(), 15);
         std::fs::remove_dir_all(d).unwrap();
     }
 

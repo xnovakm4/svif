@@ -1796,6 +1796,7 @@ fn memory(s: &mut Vec<Step>, file: PathBuf) {
         check(a.unsaved_for_test() == 2, "two photos are changed");
         std::fs::create_dir_all(&to).unwrap();
         a.save_all_for_test(to.clone());
+        check(!a.quit_for_test(), "quitting waits for the copies");
         0.1
     }));
     s.push(until("all copies are written", 15.0, |a| {
@@ -1818,6 +1819,61 @@ fn memory(s: &mut Vec<Step>, file: PathBuf) {
         0.3
     }));
     s.push(settle(4.0));
+    // Photos opened together. One of them was renamed since it was changed.
+    let again = dir.join("again.jpg");
+    s.push(Box::new(|a| {
+        a.run(FlipDown, 0.0);
+        check(!a.edit_for_test().is_empty(), "the photo is changed again");
+        1.6
+    }));
+    let to = again.clone();
+    s.push(Box::new(move |a| {
+        let other = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path());
+        let mut other = other.filter(|p| svif_core::list::is_image(p) && *p != renamed);
+        let other = other.next().expect("another photo");
+        std::fs::rename(&renamed, &to).unwrap();
+        a.forget_for_test();
+        a.open(vec![to.clone(), other]);
+        0.1
+    }));
+    s.push(until(
+        "a renamed photo is recognized among chosen ones",
+        10.0,
+        |a| a.probe().len == 2 && a.probe().name == "again.jpg" && !a.edit_for_test().is_empty(),
+    ));
+    s.push(settle(4.0));
+    // Nobody watches them, so the change is found out only when a copy is to be made.
+    let late = again.with_file_name("late.png");
+    let to = late.clone();
+    s.push(Box::new(move |a| {
+        let bytes = std::fs::read(&again).unwrap();
+        std::fs::write(&again, bytes).unwrap();
+        check(!a.edit_for_test().is_empty(), "the change is not known yet");
+        a.save_for_test("late.png");
+        0.1
+    }));
+    s.push(until(
+        "a photo changed meanwhile keeps its changes aside",
+        10.0,
+        |a| a.message_for_test().is_some() && a.edit_for_test().is_empty(),
+    ));
+    s.push(Box::new(move |a| {
+        check(!to.exists(), "and no copy is made of it");
+        a.run(UseEdits, 0.0);
+        check(!a.edit_for_test().is_empty(), "the user can still use them");
+        a.save_for_test("late.png");
+        0.1
+    }));
+    s.push(Box::new(move |a| {
+        let done = late.exists();
+        if !done && WAITED.get() < 10.0 {
+            WAITED.set(WAITED.get() + 0.1);
+            return -0.1;
+        }
+        WAITED.set(0.0);
+        check(done && a.probe().len >= 2, "and save them");
+        0.3
+    }));
 }
 
 /// Retouching, drawing and the canvas. The folder gets one new file, `kresba.png`.

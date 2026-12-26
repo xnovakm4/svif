@@ -15,6 +15,9 @@ pub struct Batch {
     count: usize,
     done: usize,
     failed: Vec<String>,
+    /// How many the user did not want to wait for.
+    left: usize,
+    then_quit: bool,
 }
 
 impl App {
@@ -81,13 +84,15 @@ impl App {
                 dir,
                 done: 0,
                 failed: vec![],
+                left: 0,
+                then_quit: false,
             });
         }
         self.save_next();
     }
 
     fn save_next(&'static self) {
-        let (from, edit, dir, n, count) = {
+        let (w, dir, n, count) = {
             let mut m = self.m.borrow_mut();
             let m = &mut *m;
             let Some(b) = &mut m.batch else { return };
@@ -99,34 +104,37 @@ impl App {
             // The file has to get the same sources of healing as the screen.
             if edit.is_healing() && m.retouching {
                 b.todo.push_front(from);
-                (PathBuf::new(), edit, None, 0, 0)
+                (None, None, 0, 0)
             } else {
                 let dir = b.dir.clone().or_else(|| from.parent().map(Path::to_path_buf));
-                (from, edit, dir, b.count - b.todo.len(), b.count)
+                let (n, count) = (b.count - b.todo.len(), b.count);
+                (Some(m.work(&from, edit)), dir, n, count)
             }
         };
-        let Some(dir) = dir else {
+        let (Some(w), Some(dir)) = (w, dir) else {
             return self.once_healed(|a| a.save_next());
         };
         self.message(
             &fill(tr().save_all_progress, &[("n", &n), ("count", &count)]),
             false,
         );
-        let gpu = self.canvas.gpu.clone();
+        let press = self.press();
         let memory = self.memory();
         in_background(move || {
-            let r = crate::save::save_new(&gpu, &from, &edit, &dir);
+            let r = crate::save::save_new(&press, &w, &dir);
             if let (Some(m), Ok(to)) = (&memory, &r) {
                 crate::memory::displace(m, to);
             }
             on_main(move |a| {
                 if let Ok(to) = &r {
-                    a.saved_in_batch(&from, &edit, to);
+                    a.saved_in_batch(&w.from, &w.edit, to);
+                } else {
+                    a.look_again(w.from.clone());
                 }
                 if let Some(b) = &mut a.m.borrow_mut().batch {
                     match r {
                         Ok(_) => b.done += 1,
-                        Err(e) => b.failed.push(format!("{}: {e}", file_name(&from))),
+                        Err(e) => b.failed.push(format!("{}: {e}", file_name(&w.from))),
                     }
                 }
                 a.save_next();
@@ -139,9 +147,17 @@ impl App {
             return;
         };
         self.refresh_strip();
-        let done = fill(tr().save_all_done, &[("count", &b.done)]);
+        let done = if b.left == 0 {
+            fill(tr().save_all_done, &[("count", &b.done)])
+        } else {
+            fill(tr().save_all_stopped, &[("count", &b.done), ("left", &b.left)])
+        };
         if b.failed.is_empty() {
-            return self.message(&done, false);
+            self.message(&done, false);
+            if b.then_quit {
+                NSApplication::sharedApplication(self.mtm).terminate(None);
+            }
+            return;
         }
         self.ui.hud.hide(false);
         let mut text = format!("{done}\n\n{}", b.failed[..b.failed.len().min(LISTED)].join("\n"));
@@ -151,11 +167,50 @@ impl App {
         self.note(tr().save_all_failed, &text);
     }
 
-    /// The photo being saved is finished, the others keep their changes.
-    pub(super) fn stop_batch(&self) {
-        if let Some(b) = &mut self.m.borrow_mut().batch {
-            b.todo.clear();
+    /// The user wants to leave while copies are being saved. What was asked for is not dropped
+    /// without a word, but nobody has to wait for all of it either.
+    pub(super) fn finish_batch(&'static self) -> bool {
+        if cfg!(feature = "selftest") {
+            self.message(tr().still_saving, false);
+            return false;
         }
+        // The new answer counts, and copies go on while the question is open.
+        if let Some(b) = &mut self.m.borrow_mut().batch {
+            b.then_quit = false;
+        }
+        self.cancel_input();
+        let a = NSAlert::new(self.mtm);
+        a.setMessageText(&ns(tr().quit_saving));
+        if self.memory().is_some() {
+            a.setInformativeText(&ns(tr().quit_saving_note));
+        }
+        a.addButtonWithTitle(&ns(tr().quit_after));
+        a.addButtonWithTitle(&ns(tr().quit_stop));
+        a.addButtonWithTitle(&ns(tr().quit_stay))
+            .setKeyEquivalent(ns_string!("\u{1b}"));
+        let i = a.runModal() - NSAlertFirstButtonReturn;
+        if i > 1 {
+            return false;
+        }
+        {
+            let mut m = self.m.borrow_mut();
+            if let Some(b) = &mut m.batch {
+                b.then_quit = true;
+                if i == 1 {
+                    // The photo being saved is finished, the others keep their changes.
+                    b.left += b.todo.len();
+                    b.todo.clear();
+                }
+                return false;
+            }
+        }
+        // It ended while the question was open. A list of failed copies waits to be read.
+        self.ui.window.attachedSheet().is_none() && self.may_quit()
+    }
+
+    #[cfg(feature = "selftest")]
+    pub fn quit_for_test(&'static self) -> bool {
+        self.may_quit()
     }
 
     #[cfg(feature = "selftest")]

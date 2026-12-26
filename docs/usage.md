@@ -72,6 +72,7 @@ remembered, the filter lasts until Svif quits.
 The bar below shows details of what is marked: the size, date, camera and exposure of a photo, or the number of images
 and folders inside a folder. When some photos of the folder have changes that are not saved, it also says how many, and
 **Save All** saves copies of all of them, next to the photos or to a folder you choose. Existing files are never replaced.
+When you quit meanwhile, Svif offers to finish the copies first or to stop after the present one.
 
 ## Editing
 
@@ -147,7 +148,8 @@ change the photo anew instead, the earlier steps stay in its history. Changes ar
 `~/Library/Application Support/Svif/edits`, and other computers and programs do not see them, so save a copy of what
 matters.
 
-Settings → **Remember Unsaved Changes** turns this off. Svif then asks about unsaved changes before it quits.
+Settings → **Remember Unsaved Changes** turns this off. Svif then asks about unsaved changes before it quits. A photo that was
+only turned or flipped does not count, that is often done just to look at it.
 
 ## Slideshow, printing and other applications
 

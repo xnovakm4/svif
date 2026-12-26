@@ -191,8 +191,6 @@ trash_failed = It could not be moved to the Trash: {error}
 trash_finder_only = The file is in the Trash, but only Finder can bring it back
 not_in_trash = The file is not in the Trash any more
 place_taken = Another file is in the original place, this one stays in the Trash
-restore_impossible = It could not be brought back
-restore_failed = It could not be brought back: {error}
 restore_no_folder = The original folder does not exist any more, the file stays in the Trash
 restore_stays = It could not be brought back, the file stays in the Trash ({error})
 
@@ -320,7 +318,8 @@ saving = Saving…
 saved_as = Saved as {name}
 save_format = It can be saved as jpg, png, heic or tif
 original_unreadable = The original file cannot be read
-file_changed = The file has changed meanwhile, please edit it again
+file_changed = Another program has changed the photo meanwhile. Check it and try again
+target_changed = The file to be replaced has changed meanwhile, nothing was saved
 edit_failed = The change could not be made
 cannot_write = It could not be written here
 save_failed = It could not be saved ({error})
@@ -332,6 +331,10 @@ quit_more = Unsaved changes, number of photos: {count}
 quit_note = The original files stay as they are.
 quit_discard = Discard and Quit
 quit_stay = Stay
+quit_saving = Copies are still being saved
+quit_saving_note = Photos that were not saved keep their changes.
+quit_after = Finish and Quit
+quit_stop = Stop and Quit
 
 ## Installing and updating
 install_only_app = Only the finished Svif.app can be installed
@@ -454,6 +457,7 @@ save_all_apply = Save Copies
 save_all_folder = Choose a Folder
 save_all_progress = Saving {n} of {count}…
 save_all_done = Copies saved: {count}
+save_all_stopped = Copies saved: {count}. Not saved: {left}
 save_all_failed = Some copies were not saved
 save_all_nothing = No photo here is changed
 

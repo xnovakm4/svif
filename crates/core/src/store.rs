@@ -45,6 +45,8 @@ pub struct Store<T> {
     ranks: HashMap<Key, usize>,
     items: HashMap<Key, Item<T>>,
     inflight: HashMap<Key, u64>,
+    /// Used elsewhere for a while.
+    lent: u64,
     denied: HashSet<Key>,
     /// Keys that will never produce anything: broken files, too big, or a fit tier that would
     /// equal the full one.
@@ -94,6 +96,7 @@ impl<T: Clone> Store<T> {
             ranks: HashMap::new(),
             items: HashMap::new(),
             inflight: HashMap::new(),
+            lent: 0,
             denied: HashSet::new(),
             dead: HashSet::new(),
             too_big: HashSet::new(),
@@ -102,7 +105,8 @@ impl<T: Clone> Store<T> {
     }
 
     pub fn used(&self) -> u64 {
-        self.items.values().map(|i| i.bytes).sum::<u64>() + self.inflight.values().sum::<u64>()
+        let items: u64 = self.items.values().map(|i| i.bytes).sum();
+        items + self.inflight.values().sum::<u64>() + self.lent
     }
     pub fn cap(&self) -> u64 {
         self.cap
@@ -318,7 +322,9 @@ impl<T: Clone> Store<T> {
             .filter(|v| v.0 > mine)
             .collect();
         let booked = self.inflight.get(&job.key).copied().unwrap_or(0);
-        let used = self.used() - booked;
+        // The photo on screen does not wait for what is made elsewhere.
+        let here = self.ids.get(self.current) == Some(&job.key.0);
+        let used = self.used() - booked - if here { self.lent } else { 0 };
         let free: u64 = victims.iter().map(|v| v.2).sum();
         if used - free + bytes > self.cap {
             self.inflight.remove(&job.key);
@@ -334,6 +340,15 @@ impl<T: Clone> Store<T> {
         }
         self.inflight.insert(job.key, bytes);
         Reserve::Granted
+    }
+
+    /// Memory used by others for a while. What is less valuable leaves. At least a half stays, so
+    /// that the photo on screen is not stopped.
+    #[must_use]
+    pub fn lend(&mut self, bytes: u64) -> Vec<T> {
+        self.lent = bytes.min(self.cap / 2);
+        self.denied.clear();
+        self.shrink_to(self.cap)
     }
 
     /// Stores a result. Gives it back when it is stale.
@@ -437,6 +452,27 @@ mod tests {
         assert_eq!(plan(&[7], 0, Forward, false), [(7, Fit), (7, Full)]);
         let p = plan(&[7, 8], 1, Forward, false);
         assert_eq!(p, [(8, Fit), (8, Full), (7, Full), (7, Fit)]);
+    }
+
+    #[test]
+    fn lent_memory_comes_back() {
+        let mut s = store(1000, 20, 5);
+        drain(&mut s, 200);
+        s.set_shown(Some((5, Full)));
+        let full = s.used();
+        // More than a half is never lent, and the image on screen stays.
+        assert!(!s.lend(5000).is_empty() && s.used() <= 1000);
+        assert!(s.best(5).is_some());
+        drain(&mut s, 200);
+        assert!(s.used() <= 1000);
+        // The next one to look at gets its place in any case.
+        let mut t = store(1000, 20, 5);
+        let _ = t.lend(5000);
+        let j = t.next_job(true).unwrap();
+        assert_eq!(t.reserve(&j, 900, &mut vec![]), Reserve::Granted);
+        assert!(s.lend(0).is_empty());
+        drain(&mut s, 200);
+        assert!(s.used() >= full);
     }
 
     #[test]

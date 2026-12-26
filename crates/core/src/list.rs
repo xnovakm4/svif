@@ -22,6 +22,31 @@ pub struct FoundFile {
     pub path: PathBuf,
     pub modified: Option<SystemTime>,
     pub size: u64,
+    /// The number of the file on its disk, zero is unknown. It stays when the file is renamed,
+    /// but some disks give out new ones, so a difference alone does not mean another file.
+    pub inode: u64,
+}
+
+impl FoundFile {
+    pub fn new(path: PathBuf, m: Option<&std::fs::Metadata>) -> FoundFile {
+        use std::os::unix::fs::MetadataExt;
+        FoundFile {
+            path,
+            modified: m.and_then(|m| m.modified().ok()),
+            size: m.map_or(0, |m| m.len()),
+            inode: m.map_or(0, |m| m.ino()),
+        }
+    }
+
+    /// Asks the disk. Links are followed.
+    pub fn read(path: &Path) -> FoundFile {
+        FoundFile::new(path.to_path_buf(), std::fs::metadata(path).ok().as_ref())
+    }
+
+    /// Nothing was written to it, as far as can be seen without its number.
+    pub fn same_version(&self, o: &FoundFile) -> bool {
+        (&self.path, self.modified, self.size) == (&o.path, o.modified, o.size)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -192,14 +217,7 @@ pub fn read_folder(dir: &Path, order: &dyn NameOrder, opened: Option<&Path>) -> 
         // Follows symbolic links, unlike DirEntry::metadata.
         let Ok(m) = std::fs::metadata(&path) else { continue };
         if m.is_file() {
-            v.push((
-                file_name(&path),
-                FoundFile {
-                    modified: m.modified().ok(),
-                    size: m.len(),
-                    path,
-                },
-            ));
+            v.push((file_name(&path), FoundFile::new(path, Some(&m))));
         }
     }
     // Plain name order first, so that the result does not depend on the file system.
@@ -327,14 +345,30 @@ impl FileList {
         let old_current = self.current;
         let known: HashMap<&Path, (usize, &Entry)> =
             old.iter().enumerate().map(|(i, e)| (e.path(), (i, e))).collect();
+        // Photos of the same size and time may have exchanged their names.
+        let at = |v: Vec<&FoundFile>| -> HashMap<u64, FoundFile> {
+            let v = v.into_iter().filter(|f| f.inode != 0);
+            v.map(|f| (f.inode, f.clone())).collect()
+        };
+        let before = at(old.iter().map(|e| &e.file).collect());
+        let after = at(files.iter().collect());
+        let elsewhere = |m: &HashMap<u64, FoundFile>, n: u64, f: &FoundFile| {
+            m.get(&n)
+                .is_some_and(|q| q.path != f.path && (q.size, q.modified) == (f.size, f.modified))
+        };
+        let same = |e: &Entry, f: &FoundFile| {
+            let numbers = e.file.inode != f.inode && e.file.inode != 0 && f.inode != 0;
+            e.file.same_version(f)
+                && !(numbers && (elsewhere(&after, e.file.inode, f) || elsewhere(&before, f.inode, f)))
+        };
         let mut place: HashMap<usize, usize> = HashMap::new();
         for (i, f) in files.into_iter().enumerate() {
             let id = match known.get(f.path.as_path()) {
                 Some((j, e)) => {
                     place.insert(*j, i);
-                    if e.file == f { Some(e.id) } else { None }
+                    same(e, &f).then_some(e.id)
                 }
-                None => self.away.remove(&f.path).filter(|e| e.file == f).map(|e| e.id),
+                None => self.away.remove(&f.path).filter(|e| same(e, &f)).map(|e| e.id),
             };
             let id = id.unwrap_or_else(|| {
                 self.next_id += 1;
@@ -411,6 +445,7 @@ mod tests {
                 path: PathBuf::from(format!("/a/{n}")),
                 modified: None,
                 size: 1,
+                inode: 0,
             })
             .collect()
     }
@@ -558,6 +593,7 @@ mod tests {
             path: PathBuf::from("/f").join(name),
             modified: Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(day * 86400)),
             size,
+            inode: 0,
         }
     }
 
@@ -595,6 +631,37 @@ mod tests {
         assert_eq!(names(only(Kind::All, " svg  D ")), "d");
         assert_eq!(names(only(Kind::Raw, "b")), "");
         assert!(!only(Kind::All, "  ").is_partial() && only(Kind::Raw, "").is_partial());
+    }
+
+    #[test]
+    fn exchanged_names_are_noticed() {
+        let f = |name: &str, inode| FoundFile {
+            inode,
+            ..file(name, 1, 1)
+        };
+        let ids = |l: &FileList| l.entries().iter().map(|e| e.id).collect::<Vec<_>>();
+        let mut l = FileList::default();
+        l.reset(vec![f("a.jpg", 1), f("b.jpg", 2), f("c.jpg", 3)], 0);
+        let first = ids(&l);
+        // Numbers given out again by the disk, or a file put back from a backup.
+        l.update(vec![f("a.jpg", 11), f("b.jpg", 12), f("c.jpg", 0)]);
+        assert_eq!(ids(&l), first);
+        l.update(vec![f("a.jpg", 12), f("b.jpg", 11), f("c.jpg", 3)]);
+        let second = ids(&l);
+        assert!(second[0] != first[0] && second[1] != first[1] && second[2] == first[2]);
+        // The same numbers for photos that are quite different.
+        let mut n = FileList::default();
+        let other = |inode| FoundFile {
+            size: 9,
+            ..f("b.jpg", inode)
+        };
+        n.reset(vec![f("a.jpg", 1), other(2)], 0);
+        let kept = ids(&n);
+        n.update(vec![f("a.jpg", 2), other(1)]);
+        assert_eq!(ids(&n), kept);
+        // Another file came under the name of one that was renamed.
+        l.update(vec![f("a.jpg", 20), f("b.jpg", 11), f("d.jpg", 12)]);
+        assert!(ids(&l)[0] != second[0] && ids(&l)[1] == second[1]);
     }
 
     #[test]

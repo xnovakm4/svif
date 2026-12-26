@@ -22,6 +22,11 @@ fi
 head=$(git rev-parse HEAD)
 scripts/check.sh
 scripts/bundle.sh
+# Installed copies refuse an update that somebody else signed, or nobody.
+if ! codesign --verify --strict --deep -R="$(<scripts/publisher.txt)" dist/Svif.app; then
+  print -u2 "The application is not signed with the certificate of releases, see CONTRIBUTING.md."
+  exit 1
+fi
 if [[ -n $(git status --porcelain) || $(git rev-parse HEAD) != $head ]]; then
   print -u2 "The files changed during the checks. Run it again."
   exit 1

@@ -1,6 +1,7 @@
 //! What leaves the viewer: slideshow, the image on the clipboard, printing, other applications.
 
 use super::*;
+use crate::save::Work;
 use crate::ui::widgets::more;
 use objc2::{AnyThread, DefinedClass};
 use objc2_core_foundation::{CFMutableData, CFRetained};
@@ -140,34 +141,46 @@ impl App {
 
     // ---- Clipboard and printing -----------------------------------------------------------------
 
-    fn current_edit(&self) -> Option<(PathBuf, Edit)> {
+    /// The photo on screen as it is at this moment.
+    fn current_work(&self) -> Option<Work> {
         let m = self.m.borrow();
         let c = m.list.current()?;
-        Some((c.file.path.clone(), m.edit(c.id)))
+        Some(m.work(&c.file.path, m.edit(c.id)))
     }
 
     /// The picture itself with its changes, for pasting into a letter or another editor.
     pub(super) fn copy_image(&'static self) {
-        let Some((path, edit)) = self.current_edit() else {
+        let Some(w) = self.current_work() else {
             return;
         };
         self.message(tr().copying, false);
-        if edit.is_healing() && self.m.borrow().retouching {
-            return self.once_healed(Self::copy_image);
-        }
-        let gpu = self.canvas.gpu.clone();
         // Whatever is copied meanwhile, here or elsewhere, is newer and stays.
         let count = NSPasteboard::generalPasteboard().changeCount();
         let turn = self.copies.get() + 1;
         self.copies.set(turn);
+        self.copy_work(w, turn, count);
+    }
+
+    fn copy_work(&'static self, w: Work, turn: u32, count: isize) {
+        let newer =
+            move |a: &App| a.copies.get() != turn || NSPasteboard::generalPasteboard().changeCount() != count;
+        if self.heals(&w) {
+            return self.once_healed(move |a| a.copy_work(w, turn, count));
+        }
+        if newer(self) {
+            return;
+        }
+        let w = self.healed(w);
+        let press = self.press();
         in_background(move || {
-            let r = crate::save::tiff(&gpu, &path, &edit).map(Sent);
+            let r = crate::save::tiff(&press, &w).map(Sent);
             on_main(move |a| match r {
-                Ok(_)
-                    if a.copies.get() != turn || NSPasteboard::generalPasteboard().changeCount() != count => {
-                }
+                Ok(_) if newer(a) => {}
                 Ok(d) => a.put_image(d.take()),
-                Err(e) => a.message(&e, false),
+                Err(e) => {
+                    a.message(&e, false);
+                    a.look_again(w.from);
+                }
             });
         });
     }
@@ -192,19 +205,26 @@ impl App {
     }
 
     pub(super) fn print(&'static self) {
-        let Some((path, edit)) = self.current_edit() else {
-            return;
-        };
-        self.message(tr().printing, false);
-        if edit.is_healing() && self.m.borrow().retouching {
-            return self.once_healed(Self::print);
+        if let Some(w) = self.current_work() {
+            self.message(tr().printing, false);
+            self.print_work(w);
         }
-        let gpu = self.canvas.gpu.clone();
+    }
+
+    fn print_work(&'static self, w: Work) {
+        if self.heals(&w) {
+            return self.once_healed(move |a| a.print_work(w));
+        }
+        let w = self.healed(w);
+        let press = self.press();
         in_background(move || {
-            let r = crate::save::picture(&gpu, &path, &edit).map(Sent);
+            let r = crate::save::picture(&press, &w).map(Sent);
             on_main(move |a| match r {
-                Ok(i) => a.print_image(&i.take(), &file_name(&path)),
-                Err(e) => a.message(&e, false),
+                Ok(i) => a.print_image(&i.take(), &file_name(&w.from)),
+                Err(e) => {
+                    a.message(&e, false);
+                    a.look_again(w.from);
+                }
             });
         });
     }
@@ -285,7 +305,7 @@ impl App {
 
     /// A menu at the cursor.
     pub(super) fn ask_application(&'static self) {
-        let Some((path, _)) = self.current_edit() else {
+        let Some(path) = self.current_work().map(|w| w.from) else {
             return;
         };
         self.cancel_input();
@@ -341,7 +361,7 @@ impl App {
     }
 
     fn open_in(&'static self, app: &Path) {
-        let Some((path, edit)) = self.current_edit() else {
+        let Some(Work { from: path, edit, .. }) = self.current_work() else {
             return;
         };
         let (Some(file), Some(app)) = (files::url(&path), files::url(app)) else {

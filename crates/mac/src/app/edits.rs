@@ -1,6 +1,8 @@
 //! Changing the photo: turning, cropping, resizing and saving a copy. And its short video.
 
 use super::*;
+use crate::memory;
+use crate::save::Work;
 use crate::ui::crop::{SHAPES, SIZE_TAG};
 use crate::ui::panel::place_turned;
 use crate::ui::resize::Form;
@@ -9,6 +11,7 @@ use objc2::Message;
 use objc2_av_foundation::*;
 use objc2_quartz_core::{CALayer, CATransaction};
 use svif_core::edit::{self, Cropper, Edit, Grip, Shape};
+use svif_core::history::Stamp;
 use svif_core::lang::{fill, tr};
 use svif_core::motion::Motion;
 
@@ -425,32 +428,45 @@ impl App {
     // ---- Save ---------------------------------------------------------------------------------
 
     pub(super) fn ask_save(&'static self) {
-        let (path, edit) = {
+        let w = {
             let m = self.m.borrow();
             let Some(c) = m.list.current() else { return };
-            (c.file.path.clone(), m.edit(c.id))
+            m.work(&c.file.path, m.edit(c.id))
         };
-        if edit.is_empty() {
+        if w.edit.is_empty() {
             return self.hud(tr().nothing_to_save);
         }
         self.cancel_input();
         self.stop_video();
-        let dir = path.parent().unwrap_or(Path::new("/")).to_path_buf();
-        let name = edit::copy_name(&file_name(&path), |n| {
-            let p = dir.join(n);
-            p.exists() || self.m.borrow().saving.contains(&p)
+        let saving = self.m.borrow().saving.clone();
+        // The disk may be slow.
+        in_background(move || {
+            let dir = w.from.parent().unwrap_or(Path::new("/"));
+            let name = edit::copy_name(&file_name(&w.from), |n| {
+                let p = dir.join(n);
+                p.symlink_metadata().is_ok() || saving.contains(&p)
+            });
+            on_main(move |a| {
+                let here = |m: &Model| m.list.current().is_some_and(|c| c.file.path == w.from);
+                if here(&a.m.borrow()) && a.ui.window.attachedSheet().is_none() {
+                    a.choose_name(w, &name);
+                }
+            });
         });
+    }
+
+    fn choose_name(&'static self, w: Work, name: &str) {
         let p = NSSavePanel::savePanel(self.mtm);
         p.setTitle(Some(&ns(tr().save_title)));
         p.setMessage(Some(&ns(&fill(
             tr().save_changes,
-            &[("changes", &edit.describe().unwrap_or_default())],
+            &[("changes", &w.edit.describe().unwrap_or_default())],
         ))));
         p.setPrompt(Some(&ns(tr().save)));
-        p.setNameFieldStringValue(&NSString::from_str(&name));
+        p.setNameFieldStringValue(&NSString::from_str(name));
         p.setExtensionHidden(false);
         p.setCanCreateDirectories(true);
-        if let Some(u) = files::url(&dir) {
+        if let Some(u) = w.from.parent().and_then(files::url) {
             p.setDirectoryURL(Some(&u));
         }
         let panel = p.clone();
@@ -459,48 +475,41 @@ impl App {
                 return;
             }
             if let Some(to) = panel.URL().and_then(|u| files::path(&u)) {
-                // Then the panel asked whether to replace it.
-                let replace = to.symlink_metadata().is_ok();
-                with(|a| a.save_healed(path.clone(), edit.clone(), to, replace));
+                // When there is something, the panel asked whether to replace it.
+                let old = crate::memory::stamp_of(&to);
+                with(|a| a.save_copy(w.clone(), to, old));
             }
         });
         p.beginSheetModalForWindow_completionHandler(&self.ui.window, &done);
     }
 
-    /// The file has to get the same sources of healing as the screen.
-    fn save_healed(&'static self, from: PathBuf, edit: Edit, to: PathBuf, replace: bool) {
-        let (edit, wait) = {
-            let m = self.m.borrow();
-            let edit = m.edits.get(&from).cloned().unwrap_or(edit);
-            let wait = edit.is_healing() && m.retouching;
-            (edit, wait)
-        };
-        if wait {
-            self.message(tr().saving, false);
-            return self.once_healed(move |a| a.save_healed(from, edit, to, replace));
+    /// `replace` is the file that the user agreed to replace.
+    pub(super) fn save_copy(&'static self, w: Work, to: PathBuf, replace: Option<Stamp>) {
+        self.message(tr().saving, false);
+        if self.heals(&w) {
+            return self.once_healed(move |a| a.save_copy(w, to, replace));
         }
-        self.save_copy(from, edit, to, replace);
-    }
-
-    pub(super) fn save_copy(&'static self, from: PathBuf, edit: Edit, to: PathBuf, replace: bool) {
+        let w = self.healed(w);
         let to = files::normalize(&to);
         if self.m.borrow().saving.contains(&to) {
             return self.message(tr().already_saving, false);
         }
-        self.message(tr().saving, false);
         self.m.borrow_mut().saving.push(to.clone());
-        let gpu = self.canvas.gpu.clone();
+        let press = self.press();
         let memory = self.memory();
         in_background(move || {
-            let r = crate::save::save_as(&gpu, &from, &edit, &to, replace);
-            if let (false, Some(dir), Ok(real)) = (replace, &memory, &r) {
+            let r = crate::save::save_as(&press, &w, &to, replace);
+            if let (None, Some(dir), Ok(real)) = (replace, &memory, &r) {
                 memory::displace(dir, real);
             }
             on_main(move |a| {
                 a.m.borrow_mut().saving.retain(|p| *p != to);
                 match r {
-                    Ok(real) => a.saved(from, edit, real),
-                    Err(e) => a.message(&e, false),
+                    Ok(real) => a.saved(w.from, w.edit, real),
+                    Err(e) => {
+                        a.message(&e, false);
+                        a.look_again(w.from);
+                    }
                 }
             });
         });
@@ -599,6 +608,9 @@ impl App {
         // Unfinished work counts as well.
         self.end_typing(true);
         self.studio_up();
+        if self.m.borrow().batch.is_some() {
+            return self.finish_batch();
+        }
         let (n, first, saving) = {
             let m = self.m.borrow();
             // A filter may be hiding it.
@@ -606,10 +618,9 @@ impl App {
             let first = all
                 .find(|p| m.edits.get(*p).is_some_and(Edit::is_precious))
                 .cloned();
-            (m.precious(), first, !m.saving.is_empty() || m.batch.is_some())
+            (m.precious(), first, !m.saving.is_empty())
         };
         if saving {
-            self.stop_batch();
             self.message(tr().still_saving, false);
             return false;
         }
@@ -856,13 +867,14 @@ impl App {
 
     #[cfg(feature = "selftest")]
     pub fn save_for_test(&'static self, name: &str) {
-        let (from, e) = {
+        let w = {
             let m = self.m.borrow();
             let c = m.list.current().expect("an image");
-            (c.file.path.clone(), m.edit(c.id))
+            m.work(&c.file.path, m.edit(c.id))
         };
-        let to = from.with_file_name(name);
-        self.save_copy(from, e, to, true);
+        let to = w.from.with_file_name(name);
+        let old = memory::stamp_of(&to);
+        self.save_copy(w, to, old);
     }
 
     #[cfg(feature = "selftest")]

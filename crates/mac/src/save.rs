@@ -3,22 +3,56 @@
 use crate::decode::{Source, dict, get, get_dict};
 use crate::develop::Pixels;
 use crate::gpu::Gpu;
+use crate::loader::Loader;
+use crate::memory::stamp_of;
 use objc2_core_foundation::*;
 use objc2_core_graphics::*;
 use objc2_image_io::*;
 use objc2_metal::MTLBuffer;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::Duration;
 use svif_core::edit::{Edit, Recipe, copy_name, format};
 use svif_core::geom::{Affine, Rect, Size};
+use svif_core::history::Stamp;
 use svif_core::lang::{fill, tr};
 use svif_core::list::file_name;
 use svif_core::orientation::Orientation;
 use svif_core::retouch::{Painter, Stroke, Surface};
 
 const QUALITY: f64 = 0.93;
+
+/// What finished pictures are made with.
+pub struct Press {
+    pub gpu: Arc<Gpu>,
+    /// Gives back memory while a picture is being made.
+    pub loader: Option<Arc<Loader>>,
+}
+
+/// A photo and what to do with it.
+#[derive(Clone)]
+pub struct Work {
+    pub from: PathBuf,
+    /// The version of the file that the user saw. None when it is not known.
+    pub seen: Option<Stamp>,
+    pub edit: Edit,
+}
+
+impl Work {
+    /// Another program may write the file at any time.
+    fn check(&self) -> Result<(), String> {
+        let Some(s) = self.seen else { return Ok(()) };
+        let now = stamp_of(&self.from).ok_or(tr().original_unreadable)?;
+        let same = now.same_content(&s) && (s.inode == 0 || now.inode == 0 || s.inode == now.inode);
+        if same {
+            Ok(())
+        } else {
+            Err(tr().file_changed.into())
+        }
+    }
+}
 
 /// Where Core Graphics has to put the stored image, which it draws as a unit square with y up.
 fn placement(o: Orientation, whole: Size, part: Rect, out: Size) -> CGAffineTransform {
@@ -195,31 +229,89 @@ fn render(gpu: &Gpu, s: &Source, edit: &Edit, deep: bool, alpha: bool) -> Option
     CGBitmapContextCreateImage(Some(&c))
 }
 
-fn open(from: &Path, edit: &Edit) -> Result<Source, String> {
-    let s = Source::open(from).ok_or(tr().original_unreadable)?;
-    if !edit.suits(s.orientation.apply(s.size)) {
+fn open(w: &Work) -> Result<Source, String> {
+    w.check()?;
+    let s = Source::open(&w.from).ok_or(tr().original_unreadable)?;
+    if !w.edit.suits(s.orientation.apply(s.size)) {
         return Err(tr().file_changed.into());
     }
     Ok(s)
 }
 
+/// Memory needed at the peak: the original, its copies with changes and the result.
+fn peak_bytes(s: &Source, edit: &Edit) -> u64 {
+    let out = edit.result(s.orientation.apply(s.size));
+    let file = s.size.w * s.size.h;
+    let changed = edit.recipe(s.orientation).is_some() || !edit.strokes.is_empty();
+    let copies = match changed {
+        true if file <= DEEP_PIXELS => 24.0,
+        true => 12.0,
+        false => 0.0,
+    };
+    (file * (4.0 + copies) + out.w * out.h * 8.0) as u64
+}
+
+/// Only the holder gives the turn back.
+struct Turn;
+static TURN: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+
+impl Turn {
+    /// None after a long wait. Whoever has it may hang on a disk that is gone, and nobody else
+    /// should wait for that disk.
+    fn take(wait: Duration) -> Option<Turn> {
+        let taken = TURN.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let r = TURN.1.wait_timeout_while(taken, wait, |t| *t);
+        let (mut taken, late) = r.unwrap_or_else(PoisonError::into_inner);
+        if late.timed_out() {
+            return None;
+        }
+        *taken = true;
+        Some(Turn)
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        *TURN.0.lock().unwrap_or_else(PoisonError::into_inner) = false;
+        TURN.1.notify_one();
+    }
+}
+
+/// How long to wait for another picture.
+const PATIENCE: Duration = Duration::from_secs(20);
+
+/// One picture at a time, whoever asks for it, and what is only prepared makes room for it.
+fn alone<T>(p: &Press, w: &Work, f: impl FnOnce(&Source) -> Result<T, String>) -> Result<T, String> {
+    let turn = Turn::take(PATIENCE);
+    let s = open(w)?;
+    // Goes before the turn, so there is always one at most.
+    let loader = p.loader.as_ref().filter(|_| turn.is_some());
+    let _room = loader.map(|l| l.make_room(peak_bytes(&s, &w.edit)));
+    let done = f(&s)?;
+    // The file is read bit by bit, so it has to be the same until the end.
+    w.check()?;
+    Ok(done)
+}
+
 /// The photo with its changes, for printing. Worker threads only.
-pub fn picture(gpu: &Gpu, from: &Path, edit: &Edit) -> Result<CFRetained<CGImage>, String> {
-    let s = open(from, edit)?;
-    render(gpu, &s, edit, false, false).ok_or(tr().edit_failed.into())
+pub fn picture(p: &Press, w: &Work) -> Result<CFRetained<CGImage>, String> {
+    alone(p, w, |s| {
+        render(&p.gpu, s, &w.edit, false, false).ok_or(tr().edit_failed.into())
+    })
 }
 
 /// The same as a file in memory, for the clipboard. Other applications expect tiff there.
-pub fn tiff(gpu: &Gpu, from: &Path, edit: &Edit) -> Result<CFRetained<CFMutableData>, String> {
-    let s = open(from, edit)?;
-    let image = render(gpu, &s, edit, false, true).ok_or(tr().edit_failed)?;
-    let write = || unsafe {
-        let data = CFMutableData::new(None, 0)?;
-        let d = CGImageDestination::with_data(&data, &CFString::from_str("public.tiff"), 1, None)?;
-        d.add_image(&image, None);
-        d.finalize().then_some(data)
-    };
-    write().ok_or(tr().edit_failed.into())
+pub fn tiff(p: &Press, w: &Work) -> Result<CFRetained<CFMutableData>, String> {
+    alone(p, w, |s| {
+        let image = render(&p.gpu, s, &w.edit, false, true).ok_or(tr().edit_failed)?;
+        let write = || unsafe {
+            let data = CFMutableData::new(None, 0)?;
+            let d = CGImageDestination::with_data(&data, &CFString::from_str("public.tiff"), 1, None)?;
+            d.add_image(&image, None);
+            d.finalize().then_some(data)
+        };
+        write().ok_or(tr().edit_failed.into())
+    })
 }
 
 fn with(d: Option<&CFDictionary>, kv: &[(&CFString, &CFType)]) -> Option<CFRetained<CFDictionary>> {
@@ -280,30 +372,31 @@ fn metadata(s: &Source, out: Size) -> Option<CFRetained<CFDictionary>> {
     }
 }
 
-/// The finished file appears at once, an interrupted save leaves the old one alone.
-/// The error is meant for the user. Worker threads only.
-pub fn save(gpu: &Gpu, from: &Path, edit: &Edit, to: &Path) -> Result<(), String> {
-    let part = write(gpu, from, edit, to)?;
-    finish(&part, std::fs::rename(&part, to))
-}
-
-/// Replaces a file only when the user agreed. Otherwise somebody may have taken the name since
-/// it was chosen, and the copy gets the next one. Returns the real place.
-pub fn save_as(gpu: &Gpu, from: &Path, edit: &Edit, to: &Path, replace: bool) -> Result<PathBuf, String> {
-    if replace {
-        return save(gpu, from, edit, to).map(|()| to.to_path_buf());
+/// The finished file appears at once, an interrupted save leaves the old one alone. Returns the
+/// real place, the error is meant for the user. Worker threads only.
+///
+/// A file is replaced only when the user agreed, and only the one they saw: `replace` is what was
+/// there then. Otherwise somebody may have taken the name since it was chosen, and the copy gets
+/// the next one.
+pub fn save_as(p: &Press, w: &Work, to: &Path, replace: Option<Stamp>) -> Result<PathBuf, String> {
+    let part = write(p, w, to)?;
+    if let (Some(old), Some(now)) = (replace, stamp_of(to)) {
+        if !now.same_content(&old) || now.inode != old.inode {
+            let _ = std::fs::remove_file(&part);
+            return Err(tr().target_changed.into());
+        }
+        return finish(&part, std::fs::rename(&part, to)).map(|()| to.to_path_buf());
     }
-    let part = write(gpu, from, edit, to)?;
     let name = file_name(to).replacen("_edit.", ".", 1);
     let dir = to.parent().unwrap_or(Path::new("/"));
     place(&part, to.to_path_buf(), |taken| free(&name, dir, taken))
 }
 
 /// Under the first free name in the folder, nothing is ever replaced.
-pub fn save_new(gpu: &Gpu, from: &Path, edit: &Edit, dir: &Path) -> Result<PathBuf, String> {
-    let name = file_name(from);
+pub fn save_new(p: &Press, w: &Work, dir: &Path) -> Result<PathBuf, String> {
+    let name = file_name(&w.from);
     let to = free(&name, dir, &HashSet::new());
-    let part = write(gpu, from, edit, &to)?;
+    let part = write(p, w, &to)?;
     place(&part, to, |taken| free(&name, dir, taken))
 }
 
@@ -341,33 +434,34 @@ fn finish(part: &Path, r: std::io::Result<()>) -> Result<(), String> {
 }
 
 /// The whole file next to its place, only its name is not final.
-fn write(gpu: &Gpu, from: &Path, edit: &Edit, to: &Path) -> Result<PathBuf, String> {
+fn write(p: &Press, w: &Work, to: &Path) -> Result<PathBuf, String> {
     let ext = to
         .extension()
         .map(|e| e.to_string_lossy().into_owned())
         .unwrap_or_default();
     let kind = format(&ext).ok_or(tr().save_format)?;
-    let s = open(from, edit)?;
-    let shown = s.orientation.apply(s.size);
-    let deep = matches!(kind, "public.png" | "public.tiff");
-    let image = render(gpu, &s, edit, deep, kind != "public.jpeg").ok_or(tr().edit_failed)?;
     let name = to.file_name().ok_or(tr().wrong_name)?.to_string_lossy();
     static COUNT: AtomicU64 = AtomicU64::new(0);
     let n = COUNT.fetch_add(1, Ordering::Relaxed);
     let part = to.with_file_name(format!(".{name}.svif-{}-{n}", std::process::id()));
-    let written = || -> Option<()> {
-        let url = CFURL::from_file_path(&part)?;
-        unsafe {
-            let d = CGImageDestination::with_url(&url, &CFString::from_str(kind), 1, None)?;
-            d.add_image(&image, metadata(&s, edit.result(shown)).as_deref());
-            d.finalize().then_some(())
-        }
-    };
-    if written().is_none() {
+    let r = alone(p, w, |s| {
+        let shown = s.orientation.apply(s.size);
+        let deep = matches!(kind, "public.png" | "public.tiff");
+        let image = render(&p.gpu, s, &w.edit, deep, kind != "public.jpeg").ok_or(tr().edit_failed)?;
+        let written = || -> Option<()> {
+            let url = CFURL::from_file_path(&part)?;
+            unsafe {
+                let d = CGImageDestination::with_url(&url, &CFString::from_str(kind), 1, None)?;
+                d.add_image(&image, metadata(s, w.edit.result(shown)).as_deref());
+                d.finalize().then_some(())
+            }
+        };
+        written().ok_or(tr().cannot_write.into())
+    });
+    if r.is_err() {
         let _ = std::fs::remove_file(&part);
-        return Err(tr().cannot_write.into());
     }
-    Ok(part)
+    r.map(|()| part)
 }
 
 #[cfg(test)]
@@ -375,6 +469,87 @@ mod tests {
     use super::*;
     use crate::decode::display_p3;
     use crate::thumbs::load_info;
+
+    fn press(gpu: &Arc<Gpu>) -> Press {
+        Press {
+            gpu: gpu.clone(),
+            loader: None,
+        }
+    }
+    fn work(from: &Path, edit: &Edit) -> Work {
+        Work {
+            from: from.to_path_buf(),
+            seen: stamp_of(from),
+            edit: edit.clone(),
+        }
+    }
+    fn save(gpu: &Arc<Gpu>, from: &Path, e: &Edit, to: &Path) -> Result<(), String> {
+        save_as(gpu, from, e, to, true).map(|p| assert_eq!(p, to))
+    }
+    fn save_as(gpu: &Arc<Gpu>, from: &Path, e: &Edit, to: &Path, replace: bool) -> Result<PathBuf, String> {
+        let old = stamp_of(to).filter(|_| replace);
+        super::save_as(&press(gpu), &work(from, e), to, old)
+    }
+    fn save_new(gpu: &Arc<Gpu>, from: &Path, e: &Edit, dir: &Path) -> Result<PathBuf, String> {
+        super::save_new(&press(gpu), &work(from, e), dir)
+    }
+    fn picture(gpu: &Arc<Gpu>, from: &Path, e: &Edit) -> Result<CFRetained<CGImage>, String> {
+        super::picture(&press(gpu), &work(from, e))
+    }
+    fn tiff(gpu: &Arc<Gpu>, from: &Path, e: &Edit) -> Result<CFRetained<CFMutableData>, String> {
+        super::tiff(&press(gpu), &work(from, e))
+    }
+
+    #[test]
+    fn nobody_waits_forever_for_a_turn() {
+        let one = Turn::take(PATIENCE);
+        assert!(one.is_some());
+        assert!(Turn::take(Duration::from_millis(20)).is_none());
+        std::thread::scope(|s| {
+            let next = s.spawn(|| Turn::take(PATIENCE).is_some());
+            drop(one);
+            assert!(next.join().unwrap());
+        });
+    }
+
+    /// Another program writes the photo or the file to be replaced, with the same size of image.
+    #[test]
+    fn only_what_was_seen_is_used() {
+        let gpu = Gpu::new().unwrap();
+        let d = std::env::temp_dir().join(format!("svif-seen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let (from, other, to) = (d.join("a.png"), d.join("other.png"), d.join("to.png"));
+        sample(&from, "public.png", 1);
+        let e = Edit {
+            turn: 1,
+            ..Edit::default()
+        };
+        let (p, w) = (press(&gpu), work(&from, &e));
+        super::save_as(&p, &w, &to, None).unwrap();
+        let old = stamp_of(&to);
+
+        sample(&other, "public.png", 3);
+        std::fs::rename(&other, &from).unwrap();
+        let changed = || Err(tr().file_changed.to_string());
+        assert_eq!(super::save_as(&p, &w, &to, old), changed());
+        assert_eq!(super::save_new(&p, &w, &d), changed());
+        assert!(super::picture(&p, &w).is_err() && super::tiff(&p, &w).is_err());
+        assert_eq!(stamp_of(&to), old);
+
+        // The user agreed to replace another file than the one that is there now.
+        let w = work(&from, &e);
+        std::fs::write(&to, b"something new").unwrap();
+        assert_eq!(
+            super::save_as(&p, &w, &to, old),
+            Err(tr().target_changed.to_string())
+        );
+        assert_eq!(std::fs::read(&to).unwrap(), b"something new");
+        assert_eq!(super::save_as(&p, &w, &to, stamp_of(&to)), Ok(to.clone()));
+        let names = std::fs::read_dir(&d).unwrap().flatten().map(|e| e.file_name());
+        assert!(names.into_iter().all(|n| !n.to_string_lossy().starts_with('.')));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     /// Red left upper, green right upper, blue left lower, white right lower quarter.
     fn sample(path: &Path, kind: &str, orientation: i32) {

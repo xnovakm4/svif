@@ -44,8 +44,14 @@ pub fn stamp(f: &FoundFile) -> Stamp {
     Stamp {
         size: f.size,
         modified: nanoseconds(f.modified),
-        inode: 0,
+        inode: f.inode,
     }
+}
+
+/// What is at this place now. None when there is nothing to read.
+pub fn stamp_of(p: &Path) -> Option<Stamp> {
+    let m = std::fs::metadata(p).ok()?;
+    Some(stamp(&FoundFile::new(p.to_path_buf(), Some(&m))))
 }
 
 fn nanoseconds(t: Option<SystemTime>) -> u64 {
@@ -55,13 +61,8 @@ fn nanoseconds(t: Option<SystemTime>) -> u64 {
 
 /// The number of the file on its disk, when it is still the one with this stamp.
 pub fn inode(p: &Path, s: Stamp) -> Option<u64> {
-    let m = std::fs::metadata(p).ok()?;
-    let now = Stamp {
-        size: m.len(),
-        modified: nanoseconds(m.modified().ok()),
-        inode: 0,
-    };
-    now.same_content(&s).then(|| m.ino())
+    let now = stamp_of(p)?;
+    now.same_content(&s).then_some(now.inode)
 }
 
 fn name(p: &Path) -> String {
@@ -118,7 +119,7 @@ pub fn write(dir: &Path, jobs: &[Job], serial: u64) -> bool {
             && let Some(h) = head(&file)
             && h.stamp.inode != 0
             && h.stamp.inode != p.stamp.inode
-            && !h.stamp.same_content(&p.stamp)
+            && (p.stamp.inode != 0 || !h.stamp.same_content(&p.stamp))
             && !written.iter().any(|s| s.same_file(&h.stamp))
         {
             let _ = std::fs::rename(&file, dir.join(second_name(h.stamp)));
@@ -242,6 +243,21 @@ pub fn load(dir: &Path, files: &[FoundFile]) -> Vec<Remembered> {
     let (mut out, mut changed): (Vec<_>, Vec<_>) = load_exact(dir, &known)
         .into_iter()
         .partition(|r| r.fit == Fit::Same);
+    // Size and time may be equal by chance, for example after photos exchanged their names. The
+    // number of the file then tells whose record it is. When no other photo asks for it, the file
+    // was only copied back to its place or the disk gives out new numbers.
+    let numbers: HashMap<&Path, u64> = files.iter().map(|f| (f.path.as_path(), f.inode)).collect();
+    let unsure = |r: &Remembered| {
+        let (a, b) = (
+            r.past.stamp.inode,
+            numbers.get(r.path.as_path()).copied().unwrap_or(0),
+        );
+        a != 0 && b != 0 && a != b
+    };
+    let i = out.iter().map(unsure).collect::<Vec<_>>();
+    for i in (0..i.len()).rev().filter(|n| i[*n]) {
+        changed.push(out.remove(i));
+    }
     let mut same = HashSet::new();
     for r in &out {
         records.remove(&name(&r.path));
@@ -359,17 +375,11 @@ mod tests {
 
     fn found(p: &Path) -> FoundFile {
         let m = std::fs::metadata(p).unwrap();
-        FoundFile {
-            path: p.to_path_buf(),
-            modified: m.modified().ok(),
-            size: m.len(),
-        }
+        FoundFile::new(p.to_path_buf(), Some(&m))
     }
 
     fn past(f: &FoundFile) -> Past {
-        let mut s = stamp(f);
-        s.inode = inode(&f.path, s).unwrap();
-        let mut p = Past::new(s);
+        let mut p = Past::new(stamp(f));
         p.push(
             Edit {
                 turn: 1,
@@ -448,6 +458,70 @@ mod tests {
             assert_eq!(r.fit, Fit::Moved(files[i].path.clone()));
             assert_eq!(r.path, at(i as i32 + 2).path);
         }
+    }
+
+    /// Two photos of the same size and time.
+    fn twins(place: &Place) -> [FoundFile; 2] {
+        let t = SystemTime::now() - Duration::from_secs(1000);
+        ["a.jpg", "b.jpg"].map(|n| {
+            let f = place.photo(n, n);
+            let o = std::fs::File::options().write(true).open(&f.path).unwrap();
+            o.set_modified(t).unwrap();
+            found(&f.path)
+        })
+    }
+
+    #[test]
+    fn photos_that_look_the_same_keep_their_own_changes() {
+        let place = Place::new("twins");
+        let dir = place.dir();
+        let [a, b] = twins(&place);
+        assert!(a.size == b.size && a.modified == b.modified && a.inode != b.inode);
+        let (pa, mut pb) = (past(&a), past(&b));
+        pb.go(0);
+        let jobs = [
+            (a.path.clone(), Some(pa.clone())),
+            (b.path.clone(), Some(pb.clone())),
+        ];
+        assert!(write(&dir, &jobs, 1));
+        let x = a.path.with_file_name("x");
+        let exchange = || {
+            std::fs::rename(&a.path, &x).unwrap();
+            std::fs::rename(&b.path, &a.path).unwrap();
+            std::fs::rename(&x, &b.path).unwrap();
+        };
+        exchange();
+        let l = load(&dir, &[found(&a.path), found(&b.path)]);
+        assert_eq!(l.len(), 2);
+        assert_eq!(
+            (&l[0].path, &l[0].past, &l[0].fit),
+            (&a.path, &pb, &Fit::Moved(b.path.clone()))
+        );
+        assert_eq!(
+            (&l[1].path, &l[1].past, &l[1].fit),
+            (&b.path, &pa, &Fit::Moved(a.path.clone()))
+        );
+        // Written again under the new names, nothing is left over.
+        let jobs = [
+            (a.path.clone(), Some(pb.clone())),
+            (b.path.clone(), Some(pa.clone())),
+        ];
+        assert!(write(&dir, &jobs, 2));
+        assert_eq!(records(&dir).len(), 2);
+        let l = load(&dir, &[found(&a.path), found(&b.path)]);
+        assert!(l.iter().all(|r| r.fit == Fit::Same) && l[0].past == pb && l[1].past == pa);
+
+        // One is renamed and a file that looks the same takes its place.
+        std::fs::rename(&a.path, &x).unwrap();
+        std::fs::copy(&x, &a.path).unwrap();
+        let o = std::fs::File::options().write(true).open(&a.path).unwrap();
+        o.set_modified(a.modified.unwrap()).unwrap();
+        let l = load(&dir, &[found(&a.path), found(&x)]);
+        assert_eq!((l.len(), &l[0].path, &l[0].past), (1, &x, &pb));
+        // The other one is somewhere else. Without it the photo keeps the record of its name, as
+        // after a return from a backup.
+        let l = load(&dir, &[found(&a.path)]);
+        assert_eq!((l.len(), &l[0].fit), (1, &Fit::Same));
     }
 
     #[test]

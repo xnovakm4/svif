@@ -21,5 +21,6 @@ step "Application"
 # Not into dist: Finder would offer a second Svif next to the installed one.
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-SVIF_DIST=$tmp scripts/bundle.sh
+# Nobody uses this one, so macOS does not have to ask for the key of the certificate.
+SVIF_DIST=$tmp SVIF_SIGN_IDENTITY=none scripts/bundle.sh
 print -P "%BAll checks passed.%b"

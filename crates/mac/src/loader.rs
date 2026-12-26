@@ -42,6 +42,15 @@ pub struct Loader {
     notify: Notify,
 }
 
+/// Memory for a picture made elsewhere.
+pub struct Room(Arc<Loader>);
+
+impl Drop for Room {
+    fn drop(&mut self) {
+        self.0.lend(0);
+    }
+}
+
 enum Outcome {
     Done(Job, Picture),
     Failed(Job),
@@ -155,6 +164,18 @@ impl Loader {
     pub fn resume(&self) {
         self.lock().paused = false;
         self.wake.notify_all();
+    }
+
+    /// Until the result is dropped. One at a time.
+    pub fn make_room(self: &Arc<Self>, bytes: u64) -> Room {
+        self.lend(bytes);
+        Room(self.clone())
+    }
+
+    fn lend(&self, bytes: u64) {
+        let mut s = self.lock();
+        let out = s.store.lend(bytes);
+        self.release(s, out);
     }
 
     #[cfg(any(test, feature = "selftest"))]

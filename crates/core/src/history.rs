@@ -28,6 +28,11 @@ impl Stamp {
         self.size == o.size && (self.modified == o.modified || self.modified == 0 || o.modified == 0)
     }
 
+    /// The same content, and nothing speaks against the same file.
+    pub fn may_be(&self, o: &Stamp) -> bool {
+        self.same_content(o) && (self.inode == 0 || o.inode == 0 || self.inode == o.inode)
+    }
+
     /// The same file, although its name is different.
     pub fn same_file(&self, o: &Stamp) -> bool {
         *self == *o && self.inode != 0 && self.modified != 0

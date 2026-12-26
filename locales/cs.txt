@@ -189,8 +189,6 @@ trash_failed = Do koše to nešlo: {error}
 trash_finder_only = Soubor je v koši, ale vrátit půjde jen ve Finderu
 not_in_trash = Soubor už v koši není
 place_taken = Na původním místě už je jiný soubor, tenhle zůstal v koši
-restore_impossible = Vrátit to nešlo
-restore_failed = Vrátit to nešlo: {error}
 restore_no_folder = Původní složka už neexistuje, soubor zůstal v koši
 restore_stays = Vrátit to nešlo, soubor zůstal v koši ({error})
 
@@ -318,7 +316,8 @@ saving = Ukládám…
 saved_as = Uloženo jako {name}
 save_format = Uložit jde jako jpg, png, heic nebo tif
 original_unreadable = Původní soubor nejde přečíst
-file_changed = Soubor se mezitím změnil, uprav ho znovu
+file_changed = Fotku mezitím změnil jiný program, zkontroluj ji a zkus to znovu
+target_changed = Soubor, který se měl přepsat, se mezitím změnil, nic jsem neuložil
 edit_failed = Úpravu se nepodařilo provést
 cannot_write = Sem se nepodařilo zapisovat
 save_failed = Uložit to nešlo ({error})
@@ -330,6 +329,10 @@ quit_more = Neuložené úpravy, počet fotek: {count}
 quit_note = Původní soubory zůstávají beze změny.
 quit_discard = Zahodit a ukončit
 quit_stay = Zůstat
+quit_saving = Ještě se ukládají kopie
+quit_saving_note = Fotky, které se neuloží, si úpravy ponechají.
+quit_after = Dokončit a ukončit
+quit_stop = Přestat a ukončit
 
 ## Installing and updating
 install_only_app = Instalovat jde jen sestavená aplikace Svif.app
@@ -452,6 +455,7 @@ save_all_apply = Uložit kopie
 save_all_folder = Vybrat složku
 save_all_progress = Ukládám {n} z {count}…
 save_all_done = Uložené kopie: {count}
+save_all_stopped = Uložené kopie: {count}. Neuložené: {left}
 save_all_failed = Některé kopie se neuložily
 save_all_nothing = Žádná fotka tady není upravená
 

@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- Photos of the same size and time keep their own changes after they exchange their names.
+- A copy, print or clipboard picture is made only from the version of the photo that you saw. When another program has
+  changed it meanwhile, your changes stay and you decide.
+- Photos renamed since you changed them are recognized also when you open several of them at once.
+- Quitting during Save All does not drop the remaining copies without asking.
+- Copying and printing always use the photo they were started with, also when it is still being retouched.
+- Moving to the Trash checks that the file is still the one you were asked about.
+- Updates have to be signed with the certificate of Svif.
+- Opening many photos at once does not wait for a slow disk, and saving and printing share the memory with browsing.
+
 ## 0.6.2
 
 - Svif is signed with a certificate of its own, the same for all following versions. macOS may ask for access to folders

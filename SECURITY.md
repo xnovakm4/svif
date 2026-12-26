@@ -8,5 +8,6 @@ Please report it privately with **Report a vulnerability** on the
 problem helps the most. Only the latest release gets fixes.
 
 Svif asks GitHub for new versions over HTTPS, once a day unless it is turned off. Updates are downloaded from GitHub
-Releases only after you agree. The application is not notarized by
-Apple and has an ad-hoc signature, so the signature does not prove who made it.
+Releases only after you agree, and versions after 0.6.2 install only an update that is signed with the same certificate as
+all releases. The certificate is not from Apple and the application is not notarized, so macOS cannot tell who made it when
+you download it for the first time.

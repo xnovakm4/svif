@@ -2,7 +2,8 @@
 
 use super::*;
 use crate::memory::{self, Fit, Remembered};
-use svif_core::history::{Past, Pushed};
+use crate::save::{Press, Work};
+use svif_core::history::{Past, Pushed, Stamp};
 use svif_core::lang::tr;
 use svif_core::retouch::Stroke;
 
@@ -37,7 +38,7 @@ impl Model {
             .entry(path.clone())
             .or_insert_with(|| Past::new(stamp));
         // What the user sees now is what the change was made for.
-        if file.is_some() && !past.stamp.same_content(&stamp) {
+        if file.is_some() && (stamp.inode != 0 || !past.stamp.same_content(&stamp)) {
             past.stamp = stamp;
         }
         let pushed = past.push(after, gesture);
@@ -67,6 +68,38 @@ impl Model {
         }
         self.undone.clear();
         self.adopt_present(path);
+    }
+
+    /// The version of the file that its changes were made for, or that is on screen.
+    fn seen(&self, path: &Path) -> Option<Stamp> {
+        let listed = match self.list.current().filter(|c| c.file.path == path) {
+            Some(c) => Some(&c.file),
+            None => self.all.iter().find(|f| f.path == path),
+        };
+        let listed = listed.map(memory::stamp);
+        let made_for = self
+            .history
+            .get(path)
+            .filter(|_| self.edits.contains_key(path))
+            .map(|p| p.stamp)
+            .filter(|s| (s.size, s.modified) != (0, 0));
+        match (made_for, listed) {
+            // Its number may be older, see `memory::load`.
+            (Some(s), l) => Some(Stamp {
+                inode: l.map_or(0, |l| l.inode),
+                ..s
+            }),
+            (None, l) => l,
+        }
+    }
+
+    /// What to make a picture from. Has to be asked for at once, the user may go elsewhere.
+    pub(super) fn work(&self, from: &Path, edit: Edit) -> Work {
+        Work {
+            from: from.to_path_buf(),
+            seen: self.seen(from),
+            edit,
+        }
     }
 
     /// `edits` hold the present state of the history.
@@ -224,12 +257,29 @@ impl Model {
         // Not what is just being cropped, painted or changed by a slider.
         let busy = !self.is_free() || self.dragging;
         let busy = self.list.current().filter(|_| busy).map(|c| c.path());
+        // Photos of the same size and time may have exchanged their names.
+        // A disk may give out its numbers again, so the number alone does not tell.
+        let known = self.all.iter().map(|f| (&f.path, memory::stamp(f)));
+        let known = known.chain(self.history.iter().map(|(path, p)| (path, p.stamp)));
+        let mut owners: HashMap<u64, Vec<(&PathBuf, Stamp)>> = HashMap::new();
+        for k in known.filter(|k| k.1.inode != 0) {
+            owners.entry(k.1.inode).or_default().push(k);
+        }
+        let elsewhere = |inode: u64, path: &PathBuf, now: &Stamp| {
+            let mut all = owners.get(&inode).into_iter().flatten();
+            all.any(|(p, s)| *p != path && s.same_content(now))
+        };
         let stale: Vec<PathBuf> = self
             .all
             .iter()
+            .filter(|f| busy != Some(&f.path))
             .filter(|f| {
-                let p = self.history.get(&f.path);
-                p.is_some_and(|p| !p.stamp.same_content(&memory::stamp(f))) && busy != Some(&f.path)
+                self.history.get(&f.path).is_some_and(|p| {
+                    let now = memory::stamp(f);
+                    let another =
+                        elsewhere(p.stamp.inode, &f.path, &now) || elsewhere(now.inode, &f.path, &now);
+                    !p.stamp.same_content(&now) || !p.stamp.may_be(&now) && another
+                })
             })
             .map(|f| f.path.clone())
             .collect();
@@ -260,10 +310,7 @@ impl Model {
                     }
                     // Another photo may already have the old name, when the record was read
                     // again before the disk got the new ones.
-                    let own = |p: &Past| {
-                        let (a, b) = (p.stamp, past.stamp);
-                        a.same_content(&b) && (a.inode == 0 || b.inode == 0 || a.inode == b.inode)
-                    };
+                    let own = |p: &Past| p.stamp.may_be(&past.stamp);
                     let live = self.history.get(&old).is_some_and(own);
                     let aside = self.outdated.get(&old).is_some_and(own);
                     if live {
@@ -292,11 +339,13 @@ impl Model {
         for (path, past) in found {
             // Changed before its steps were found. The present state stays.
             if let Some(newer) = self.history.get_mut(&path)
-                && newer.stamp.same_content(&past.stamp)
+                && newer.stamp.may_be(&past.stamp)
             {
                 newer.follow(past);
                 continue;
             }
+            // What was there belongs to another photo that looks the same.
+            self.forget_steps(&path);
             self.outdated.remove(&path);
             self.known.insert(path.clone());
             if past.now().is_empty() {
@@ -593,7 +642,7 @@ impl App {
     }
 
     /// The changes of the photo on screen may be others than those it is shown with.
-    fn place_again(&'static self) {
+    pub(super) fn place_again(&'static self) {
         if self.m.borrow().is_free() {
             self.m.borrow_mut().shown = None;
             self.show_current(0.0);
@@ -650,7 +699,50 @@ impl App {
             fit: Fit::Moved(paths[0].clone()),
         }]);
         let good = good && m.history.get(&moved) == Some(&past(2)) && !m.outdated.contains_key(&paths[0]);
+        // A photo took the name of one that looks the same and was opened under it.
+        let twin = |inode: u64, turn: u8| {
+            let mut p = Past::new(Stamp {
+                size: 5,
+                modified: 5,
+                inode,
+            });
+            p.push(
+                Edit {
+                    turn,
+                    ..Edit::default()
+                },
+                0,
+            );
+            p
+        };
+        m.return_history(paths[0].clone(), Some(twin(8, 1)));
+        m.adopt_remembered(vec![Remembered {
+            path: paths[0].clone(),
+            past: twin(9, 2),
+            fit: Fit::Moved(paths[1].clone()),
+        }]);
+        let good = good && m.history.get(&paths[0]) == Some(&twin(9, 2));
+        // Without records at least nobody gets the changes of the other one.
+        let files = std::mem::take(&mut m.all);
+        m.return_history(paths[1].clone(), Some(twin(8, 1)));
+        for (p, inode) in [(&paths[0], 8), (&paths[1], 9)] {
+            let modified = Some(std::time::UNIX_EPOCH + std::time::Duration::from_nanos(5));
+            m.all.push(FoundFile {
+                path: p.clone(),
+                modified,
+                size: 5,
+                inode,
+            });
+        }
+        let aside = m.set_outdated_aside();
+        let good = good && aside && paths[..2].iter().all(|p| !m.edits.contains_key(p));
+        // The disk only gave out its numbers again, the other photo is quite different.
+        m.return_history(paths[0].clone(), Some(twin(9, 1)));
+        m.all[1].size = 6;
+        let good = good && !m.set_outdated_aside() && m.edits.contains_key(&paths[0]);
+        m.all = files;
         for p in paths.iter().chain([&moved]) {
+            m.outdated.remove(p);
             m.take_history(p);
             m.unwritten.remove(p);
         }
@@ -665,6 +757,50 @@ impl App {
     }
 
     // ---- The file was changed by another program ------------------------------------------------
+
+    pub(super) fn press(&self) -> Press {
+        Press {
+            gpu: self.canvas.gpu.clone(),
+            loader: Some(self.loader.clone()),
+        }
+    }
+
+    /// The same changes, with sources of healing that were found since then.
+    pub(super) fn healed(&self, mut w: Work) -> Work {
+        let m = self.m.borrow();
+        let states = m.history.get(&w.from).map(Past::states).unwrap_or_default();
+        if let Some(e) = states.iter().rev().find(|e| e.same_work(&w.edit)) {
+            w.edit = e.clone();
+        }
+        w
+    }
+
+    /// Whether the file has to wait for the same sources of healing as the screen.
+    pub(super) fn heals(&self, w: &Work) -> bool {
+        w.edit.is_healing() && self.m.borrow().retouching
+    }
+
+    /// Something could not be done with the photo, maybe because it is another one now. Folders
+    /// are watched, but that takes a moment, and photos opened together are not.
+    pub(super) fn look_again(&'static self, path: PathBuf) {
+        in_background(move || {
+            let now = found(&path);
+            on_main(move |a| {
+                {
+                    let mut m = a.m.borrow_mut();
+                    let m = &mut *m;
+                    let mut old = m.all.iter_mut().filter(|f| f.path == path);
+                    let Some(f) = old.next().filter(|f| **f != now && now.modified.is_some()) else {
+                        return;
+                    };
+                    *f = now;
+                    m.arrange();
+                }
+                a.files_changed();
+                a.check_files();
+            });
+        });
+    }
 
     pub(super) fn tell_outdated(&'static self) {
         let tell = {

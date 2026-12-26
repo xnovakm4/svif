@@ -244,6 +244,21 @@ fn ask_github() -> Result<String, String> {
         .ok_or(tr().update_no_release.into())
 }
 
+/// Nothing in the bundle is changed and it is signed with the certificate that releases have. The
+/// signature alone would not say anything, everybody can make one.
+fn is_genuine(app: &Path) -> bool {
+    let os = std::ffi::OsStr::new;
+    let publisher = format!("-R={}", include_str!("../../../../scripts/publisher.txt").trim());
+    let args = [
+        os("--verify"),
+        os("--strict"),
+        os("--deep"),
+        os(&publisher),
+        app.as_os_str(),
+    ];
+    run("/usr/bin/codesign", &args).is_some()
+}
+
 /// Downloads a release to an empty folder and checks that it is a whole Svif of that version.
 fn download(tag: &str, dir: &Path) -> Result<PathBuf, String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -273,14 +288,10 @@ fn download(tag: &str, dir: &Path) -> Result<PathBuf, String> {
     )
     .ok_or(tr().download_broken)?;
     let app = out.join("Svif.app");
-    let whole = run(
-        "/usr/bin/codesign",
-        &[os("--verify"), os("--strict"), os("--deep"), app.as_os_str()],
-    );
     if identifier(&app).as_deref() != Some(ID)
         || version_of(&app).is_none()
         || version_of(&app) != version(tag)
-        || whole.is_none()
+        || !is_genuine(&app)
     {
         return Err(tr().download_wrong.into());
     }
@@ -563,6 +574,17 @@ impl App {
             let Some(u) = files::url(&to).filter(|_| i == 0) else {
                 return;
             };
+            // It would only quit after them.
+            let busy = with(|a| {
+                let busy = a.m.borrow().batch.is_some();
+                if busy {
+                    a.message(tr().still_saving, false);
+                }
+                busy
+            });
+            if busy != Some(false) {
+                return;
+            }
             // Unsaved changes would stay behind in this process.
             let ready = with(|a| a.may_quit()).unwrap_or(false);
             if !ready {
@@ -712,7 +734,7 @@ mod tests {
         std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
         std::fs::write(app.join("Contents/MacOS/svif"), text).unwrap();
         let plist = format!(
-            "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>{id}</string></dict></plist>"
+            "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>CFBundleExecutable</key><string>svif</string><key>CFBundleIdentifier</key><string>{id}</string></dict></plist>"
         );
         std::fs::write(app.join("Contents/Info.plist"), plist).unwrap();
     }
@@ -741,6 +763,38 @@ mod tests {
         );
         assert_eq!(text(&foreign), "other");
         std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn only_releases_are_genuine() {
+        let d = std::env::temp_dir().join(format!("svif-genuine-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let app = d.join("Svif.app");
+        make(&app, ID, "one");
+        let os = std::ffi::OsStr::new;
+        let sign = [
+            os("--force"),
+            os("--sign"),
+            os("-"),
+            os("--identifier"),
+            os(ID),
+            app.as_os_str(),
+        ];
+        run("/usr/bin/codesign", &sign).unwrap();
+        // Whole, with the right name, and still not from us.
+        assert!(
+            run(
+                "/usr/bin/codesign",
+                &[os("--verify"), os("--strict"), app.as_os_str()]
+            )
+            .is_some()
+        );
+        assert!(!is_genuine(&app));
+        std::fs::remove_dir_all(d).unwrap();
+        // A real one, `SVIF_RELEASE=…/Svif.app cargo test genuine`.
+        if let Some(p) = std::env::var_os("SVIF_RELEASE") {
+            assert!(is_genuine(Path::new(&p)));
+        }
     }
 
     #[test]

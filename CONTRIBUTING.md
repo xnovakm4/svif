@@ -54,6 +54,10 @@ Without a certificate the application gets an ad-hoc signature. macOS may then a
 each build. To avoid it, create a code signing certificate named `Svif Local Signing` in Keychain Access, the
 script finds it.
 
+Releases are signed with the certificate in `scripts/publisher.txt`. `scripts/release.sh` stops without it, and installed
+copies refuse updates signed by anybody else. Without its key nobody can publish an update that they accept, so it has to be
+backed up. A fork needs its own certificate, and its hash in that file.
+
 ## Releasing
 
 1. Raise `version` in `Cargo.toml` and describe the changes in `CHANGELOG.md`.
