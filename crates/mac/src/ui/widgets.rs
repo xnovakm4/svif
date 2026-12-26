@@ -14,6 +14,8 @@ pub enum Look {
     Text,
     /// The filled button, used only where there is nothing else to do.
     Accent,
+    /// A line of a list, the text starts at the left.
+    Row,
     /// Somebody else draws it.
     Bare,
     /// A colour to choose.
@@ -142,7 +144,7 @@ impl Button {
             Look::Accent => Some(accent()),
             Look::Bare => None,
             Look::Icon if on => Some(ink()),
-            Look::Text if on => Some(grey(255.0, 0.26)),
+            Look::Text | Look::Row if on => Some(grey(255.0, 0.26)),
             _ if pressed => Some(grey(255.0, 0.17)),
             _ if v.hover.get() => Some(grey(255.0, 0.09)),
             _ => None,
@@ -167,6 +169,9 @@ impl Button {
             let p = dot(r);
             p.setLineWidth(if on { 2.0 } else { 1.0 });
             p.stroke();
+        } else if v.look == Look::Row {
+            let weight = if on { Weight::Semibold } else { Weight::Regular };
+            draw_left(&self.title(), &font(13.0, weight), &ink(), 10.0, b);
         } else if v.look == Look::Bare {
         } else if v.icon.is_empty() {
             let (font, color) = match v.look {
@@ -250,6 +255,25 @@ pub fn draw_centered(s: &str, font: &NSFont, color: &NSColor, b: NSRect) {
             ((b.size.height - z.height) / 2.0).round(),
         );
         s.drawAtPoint_withAttributes(p, Some(&a));
+    }
+}
+
+/// One line that ends with three dots when it does not fit.
+fn draw_left(s: &NSString, font: &NSFont, color: &NSColor, x: f64, b: NSRect) {
+    let style = NSMutableParagraphStyle::new();
+    style.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+    unsafe {
+        let a = NSDictionary::<NSString, AnyObject>::from_slices::<NSString>(
+            &[
+                NSFontAttributeName,
+                NSForegroundColorAttributeName,
+                NSParagraphStyleAttributeName,
+            ],
+            &[font as &AnyObject, color as &AnyObject, &*style as &AnyObject],
+        );
+        let h = s.sizeWithAttributes(Some(&a)).height;
+        let y = ((b.size.height - h) / 2.0).round();
+        s.drawInRect_withAttributes(rect(x, y, b.size.width - 2.0 * x, h), Some(&a));
     }
 }
 

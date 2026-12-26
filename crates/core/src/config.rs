@@ -2,6 +2,7 @@
 
 use crate::list::SortBy;
 use std::fmt::Write;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScrollDevice {
@@ -28,6 +29,98 @@ impl Value for SortBy {
             Self::Type => "type",
         }
         .into()
+    }
+}
+
+/// Where the browser opens when Svif starts without a photo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartIn {
+    /// The folder that was open the last time.
+    Last,
+    Pictures,
+    /// `start_folder`
+    Folder,
+    /// The empty screen that waits for a file.
+    Nothing,
+}
+
+impl StartIn {
+    /// Folders to try, the first one that exists is used.
+    pub fn folders(self, last: Option<PathBuf>, chosen: &Path, home: &Path) -> Vec<PathBuf> {
+        let first = match self {
+            Self::Nothing => return vec![],
+            Self::Last => last,
+            Self::Pictures => None,
+            Self::Folder => Some(chosen.to_path_buf()),
+        };
+        // A relative path would depend on who started Svif.
+        first
+            .filter(|p| p.is_absolute())
+            .into_iter()
+            .chain([home.join("Pictures"), home.to_path_buf()])
+            .collect()
+    }
+}
+
+impl Value for StartIn {
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "last" => Some(Self::Last),
+            "pictures" => Some(Self::Pictures),
+            "folder" => Some(Self::Folder),
+            "nothing" => Some(Self::Nothing),
+            _ => None,
+        }
+    }
+    fn show(&self) -> String {
+        match self {
+            Self::Last => "last",
+            Self::Pictures => "pictures",
+            Self::Folder => "folder",
+            Self::Nothing => "nothing",
+        }
+        .into()
+    }
+}
+
+/// Only what would break a line of the file is written as %23.
+impl Value for PathBuf {
+    fn parse(s: &str) -> Option<Self> {
+        use std::os::unix::ffi::OsStringExt;
+        let mut out = vec![];
+        let mut b = s.as_bytes();
+        while let Some((c, rest)) = b.split_first() {
+            let code = rest.get(..2).filter(|_| *c == b'%');
+            let code = code.and_then(|h| u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok());
+            out.push(code.unwrap_or(*c));
+            b = if code.is_some() { &rest[2..] } else { rest };
+        }
+        Some(std::ffi::OsString::from_vec(out).into())
+    }
+    fn show(&self) -> String {
+        use std::os::unix::ffi::OsStrExt;
+        let mut s = String::new();
+        for part in self.as_os_str().as_bytes().utf8_chunks() {
+            for c in part.valid().chars() {
+                if c == '#' || c == '%' || c.is_control() || c.is_whitespace() && c != ' ' {
+                    let mut b = [0; 4];
+                    for b in c.encode_utf8(&mut b).bytes() {
+                        let _ = write!(s, "%{b:02x}");
+                    }
+                } else {
+                    s.push(c);
+                }
+            }
+            for b in part.invalid() {
+                let _ = write!(s, "%{b:02x}");
+            }
+        }
+        // Spaces around a value are cut off.
+        if s.ends_with(' ') {
+            s.truncate(s.len() - 1);
+            s.push_str("%20");
+        }
+        s
     }
 }
 
@@ -131,6 +224,13 @@ config! {
     sort_descending: bool = false;
     /// Look for a new version once a day. Nothing is installed without asking.
     update_check: bool = true;
+    /// Keep changes that were not saved, with all their steps, for the next start. When off,
+    /// Svif asks about them before it quits.
+    remember_edits: bool = true;
+    /// What a start without a photo opens: last, pictures, folder or nothing.
+    start_in: StartIn = StartIn::Last;
+    /// The folder for `start_in = folder`.
+    start_folder: PathBuf = PathBuf::new();
     /// Blur the image behind the panels.
     panel_blur: bool = true;
     /// Trigger zone at an edge where the cursor stops.
@@ -213,5 +313,45 @@ mod tests {
             Config::default()
         );
         assert_eq!(Config::parse("zoom_step = 0").zoom_step, 1.01);
+    }
+
+    #[test]
+    fn folders_survive_the_file() {
+        use std::os::unix::ffi::OsStrExt;
+        let odd = std::ffi::OsStr::from_bytes(b"/a/\xff\xfe b");
+        for p in [
+            Path::new("/Users/me/Léto = 100 % #1 "),
+            Path::new("/a%20b\n# c = d\t"),
+            Path::new("/%"),
+            Path::new(odd),
+        ] {
+            let c = Config {
+                start_in: StartIn::Folder,
+                start_folder: p.into(),
+                ..Config::default()
+            };
+            assert_eq!(Config::parse(&c.to_text()), c);
+        }
+        // Written by hand.
+        let c = Config::parse("start_folder = /Volumes/My Photos/100%");
+        assert_eq!(c.start_folder, Path::new("/Volumes/My Photos/100%"));
+    }
+
+    #[test]
+    fn a_start_always_has_somewhere_to_go() {
+        let (home, last) = (Path::new("/home"), Some(PathBuf::from("/last")));
+        let go = |s: StartIn, last: Option<PathBuf>, chosen: &str| s.folders(last, Path::new(chosen), home);
+        assert_eq!(
+            go(StartIn::Last, last.clone(), "/x"),
+            ["/last", "/home/Pictures", "/home"].map(PathBuf::from)
+        );
+        assert_eq!(go(StartIn::Last, None, "/x").len(), 2);
+        assert_eq!(
+            go(StartIn::Pictures, last.clone(), "/x")[0],
+            Path::new("/home/Pictures")
+        );
+        assert_eq!(go(StartIn::Folder, last.clone(), "/x")[0], Path::new("/x"));
+        assert_eq!(go(StartIn::Folder, None, "").len(), 2);
+        assert!(go(StartIn::Nothing, last, "/x").is_empty());
     }
 }

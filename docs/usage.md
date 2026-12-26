@@ -5,6 +5,10 @@
 Use Open With in Finder, press Cmd+O, or drop an image or a folder on Svif. One image opens with its whole folder,
 several images opened together make their own list.
 
+Started without a photo, Svif opens the browser in the folder where you were the last time. Settings → **Open When Started
+Without a Photo** can change it to Pictures, to a folder you choose, or to nothing, an empty screen that waits for a file. When the
+folder is not available, for example on a disconnected disk, Pictures opens instead.
+
 ## Browsing
 
 | Input | Action |
@@ -66,12 +70,14 @@ Esc also clears the search. Browsing in full screen goes through the same photos
 remembered, the filter lasts until Svif quits.
 
 The bar below shows details of what is marked: the size, date, camera and exposure of a photo, or the number of images
-and folders inside a folder.
+and folders inside a folder. When some photos of the folder have changes that are not saved, it also says how many, and
+**Save All** saves copies of all of them, next to the photos or to a folder you choose. Existing files are never replaced.
 
 ## Editing
 
 Svif never changes the original, unless you choose its name when saving. Changes that are not saved are
-listed in orange over the photo.
+listed in orange over the photo, and the photo has an orange dot in the thumbnails. They are remembered, so you can go on
+to other photos or quit, and the photo is as you left it the next time. See [History](#history).
 
 | Key | Action |
 |---|---|
@@ -85,7 +91,9 @@ listed in orange over the photo.
 | E | light and colors |
 | Shift+E | improve automatically |
 | Cmd+Z, Shift+Cmd+Z | undo, redo |
+| U | history, all steps of the photo |
 | S | save a copy, `photo_edit.jpg` is offered |
+| Shift+S, Shift+Cmd+S | save copies of all changed photos of the folder |
 | Z | discard changes |
 
 While cropping, keys 1 to 8 choose the ratio (1 is free) and 9 opens a menu of common sizes, such as
@@ -121,8 +129,25 @@ A click on a number puts its slider back. In the curve a click adds a point and 
 straighten, lines help to find the horizon, and the photo is cut so that no corner stays empty. Look at sharpness and noise at
 100% (A), they are hardly visible in a reduced photo.
 
-You can browse with the panel open, every photo keeps its own changes until you quit. Undo goes back through all of them,
-including files moved to the Trash, and returns to the photo it belongs to. After you save a copy, its steps are gone.
+You can browse with the panel open, every photo keeps its own changes.
+
+### History
+
+U shows all steps of the photo on screen. A click goes back to any of them, and forward again until you change something
+else. Svif keeps the last 500 steps of every photo.
+
+Undo first goes back through what you did since the start of Svif, in all photos of the folder and including files moved to
+the Trash, and returns to the photo it belongs to. Then it goes on with the earlier steps of the photo on screen.
+
+After you save a copy or discard the changes, the photo is as it was, but its steps stay in the history for 90 days.
+
+Changes belong to a file. Svif knows it after it was renamed or moved on the same disk, but a copy of the file starts without
+them. When another program changes the photo, your changes are not used until you agree. When you
+change the photo anew instead, the earlier steps stay in its history. Changes are lost with
+`~/Library/Application Support/Svif/edits`, and other computers and programs do not see them, so save a copy of what
+matters.
+
+Settings → **Remember Unsaved Changes** turns this off. Svif then asks about unsaved changes before it quits.
 
 ## Slideshow, printing and other applications
 
@@ -175,3 +200,7 @@ Svif goes to the network only for its own updates:
 
 The request says nothing about you, your photos or your version of Svif. As with any web page, GitHub sees the IP address of
 your network. What Svif remembers about its updates is in `~/Library/Application Support/Svif/updates.txt`.
+
+The last folder is in `folder.txt` in the same place, unless you choose another start. Changes that you have not saved, with their steps, are in `~/Library/Application Support/Svif/edits`. These files contain
+the paths of the photos and the texts you wrote into them, and stay on your Mac. Delete the folder while Svif is not running
+to forget all of them.

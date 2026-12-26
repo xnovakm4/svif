@@ -7,12 +7,14 @@ use objc2_core_foundation::*;
 use objc2_core_graphics::*;
 use objc2_image_io::*;
 use objc2_metal::MTLBuffer;
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use svif_core::edit::{Edit, Recipe, format};
+use svif_core::edit::{Edit, Recipe, copy_name, format};
 use svif_core::geom::{Affine, Rect, Size};
 use svif_core::lang::{fill, tr};
+use svif_core::list::file_name;
 use svif_core::orientation::Orientation;
 use svif_core::retouch::{Painter, Stroke, Surface};
 
@@ -281,6 +283,65 @@ fn metadata(s: &Source, out: Size) -> Option<CFRetained<CFDictionary>> {
 /// The finished file appears at once, an interrupted save leaves the old one alone.
 /// The error is meant for the user. Worker threads only.
 pub fn save(gpu: &Gpu, from: &Path, edit: &Edit, to: &Path) -> Result<(), String> {
+    let part = write(gpu, from, edit, to)?;
+    finish(&part, std::fs::rename(&part, to))
+}
+
+/// Replaces a file only when the user agreed. Otherwise somebody may have taken the name since
+/// it was chosen, and the copy gets the next one. Returns the real place.
+pub fn save_as(gpu: &Gpu, from: &Path, edit: &Edit, to: &Path, replace: bool) -> Result<PathBuf, String> {
+    if replace {
+        return save(gpu, from, edit, to).map(|()| to.to_path_buf());
+    }
+    let part = write(gpu, from, edit, to)?;
+    let name = file_name(to).replacen("_edit.", ".", 1);
+    let dir = to.parent().unwrap_or(Path::new("/"));
+    place(&part, to.to_path_buf(), |taken| free(&name, dir, taken))
+}
+
+/// Under the first free name in the folder, nothing is ever replaced.
+pub fn save_new(gpu: &Gpu, from: &Path, edit: &Edit, dir: &Path) -> Result<PathBuf, String> {
+    let name = file_name(from);
+    let to = free(&name, dir, &HashSet::new());
+    let part = write(gpu, from, edit, &to)?;
+    place(&part, to, |taken| free(&name, dir, taken))
+}
+
+fn free(name: &str, dir: &Path, taken: &HashSet<PathBuf>) -> PathBuf {
+    dir.join(copy_name(name, |n| {
+        let p = dir.join(n);
+        // Also a broken link has a name.
+        p.symlink_metadata().is_ok() || taken.contains(&p)
+    }))
+}
+
+fn place(
+    part: &Path,
+    mut to: PathBuf,
+    next: impl Fn(&HashSet<PathBuf>) -> PathBuf,
+) -> Result<PathBuf, String> {
+    let mut taken = HashSet::new();
+    loop {
+        match crate::files::rename_new(part, &to) {
+            // Somebody was faster.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && taken.len() < 100 => {
+                taken.insert(to);
+                to = next(&taken);
+            }
+            r => return finish(part, r).map(|()| to),
+        }
+    }
+}
+
+fn finish(part: &Path, r: std::io::Result<()>) -> Result<(), String> {
+    r.map_err(|e| {
+        let _ = std::fs::remove_file(part);
+        fill(tr().save_failed, &[("error", &e)])
+    })
+}
+
+/// The whole file next to its place, only its name is not final.
+fn write(gpu: &Gpu, from: &Path, edit: &Edit, to: &Path) -> Result<PathBuf, String> {
     let ext = to
         .extension()
         .map(|e| e.to_string_lossy().into_owned())
@@ -306,10 +367,7 @@ pub fn save(gpu: &Gpu, from: &Path, edit: &Edit, to: &Path) -> Result<(), String
         let _ = std::fs::remove_file(&part);
         return Err(tr().cannot_write.into());
     }
-    std::fs::rename(&part, to).map_err(|e| {
-        let _ = std::fs::remove_file(&part);
-        fill(tr().save_failed, &[("error", &e)])
-    })
+    Ok(part)
 }
 
 #[cfg(test)]
@@ -414,6 +472,38 @@ mod tests {
             CGContext::draw_image(Some(&c), area(w as f64, h as f64), Some(i));
         }
         (w, h, px)
+    }
+
+    #[test]
+    fn copies_never_replace_anything() {
+        let d = std::env::temp_dir().join(format!("svif-copies-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let gpu = Gpu::new().unwrap();
+        let from = d.join("a.png");
+        sample(&from, "public.png", 1);
+        std::fs::write(d.join("a_edit.png"), "mine").unwrap();
+        // The name of a link that leads nowhere is taken too.
+        std::os::unix::fs::symlink(d.join("nowhere"), d.join("a_edit2.png")).unwrap();
+        let e = Edit {
+            turn: 1,
+            ..Edit::default()
+        };
+        assert_eq!(save_new(&gpu, &from, &e, &d), Ok(d.join("a_edit3.png")));
+        assert_eq!(save_new(&gpu, &from, &e, &d), Ok(d.join("a_edit4.png")));
+        assert_eq!(std::fs::read_to_string(d.join("a_edit.png")).unwrap(), "mine");
+        assert!(!d.join("nowhere").exists());
+        // The name was free when the user chose it.
+        let taken = d.join("a_edit.png");
+        assert_eq!(save_as(&gpu, &from, &e, &taken, false), Ok(d.join("a_edit5.png")));
+        assert_eq!(std::fs::read_to_string(&taken).unwrap(), "mine");
+        assert_eq!(save_as(&gpu, &from, &e, &taken, true), Ok(taken.clone()));
+        assert!(std::fs::read(&taken).unwrap().len() > 4);
+        let part = d.join("part");
+        std::fs::write(&part, "x").unwrap();
+        assert!(crate::files::rename_new(&part, &from).is_err() && part.exists());
+        assert!(save_new(&gpu, &from, &e, &d.join("no folder")).is_err());
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 7);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     /// No line shows between the photo and a canvas of the same colour.

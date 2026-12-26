@@ -389,6 +389,7 @@ impl Hud {
         if let Some(c) = button {
             let (name, what) = match c {
                 Command::Update => (more(tr().update_show), tr().update),
+                Command::UseEdits => (tr().edits_use.to_string(), tr().edits_use_what),
                 _ => (tr().allow.to_string(), tr().allow_what),
             };
             self.button.setTag(c.tag());
@@ -566,8 +567,8 @@ fn help() -> [(&'static str, &'static str); 38] {
         ("Shift+R", tr().help_canvas),
         ("E, Shift+E", tr().help_adjust),
         ("J, N", tr().help_retouch),
-        ("Cmd+Z, Shift+Cmd+Z", tr().help_undo),
-        ("S", tr().help_save),
+        ("Cmd+Z, Shift+Cmd+Z, U", tr().help_undo),
+        ("S, Shift+S", tr().help_save),
         ("Z", tr().help_revert),
         ("T", tr().help_slideshow),
         ("P", tr().help_play),

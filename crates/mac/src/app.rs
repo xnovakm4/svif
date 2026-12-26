@@ -10,12 +10,14 @@ use crate::files::{self, FinderOrder, Trashed};
 use crate::gpu::{Content, Gpu, Refined, Scene};
 use crate::loader::{Event, Loader, Pic};
 use crate::marks::{self, Drawing};
+use crate::memory::{self, Remembered};
 use crate::menu;
 use crate::thumbs::{Job, Thumbs, load_info};
 use crate::ui::adjust::{ADJUST_PLACE, Adjust};
 use crate::ui::bottom::{self, Bottom};
 use crate::ui::browser::Browser;
 use crate::ui::crop::Crop;
+use crate::ui::history::{HISTORY_PLACE, History};
 use crate::ui::motion::{self, MotionButton};
 use crate::ui::side::{Left, Right};
 use crate::ui::stage::{self, Empty, Help, Hud, PhotoText, Stage, Window};
@@ -39,10 +41,11 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use svif_core::config::{Config, ScrollDevice};
+use svif_core::config::{Config, ScrollDevice, StartIn};
 use svif_core::edges::{Edge, EdgeMap, Panels};
 use svif_core::edit::{Cropper, Edit, Recipe};
 use svif_core::geom::{Point, Rect, Size};
+use svif_core::history::Past;
 use svif_core::info::Info;
 use svif_core::info::position;
 use svif_core::lang::{fill, tr};
@@ -57,8 +60,11 @@ use svif_core::store::{Key, Tier};
 use svif_core::viewport::{Mode, Viewport};
 
 mod adjust;
+mod batch;
 mod browse;
 mod edits;
+mod history;
+mod launch;
 mod setup;
 pub mod share;
 mod studio;
@@ -126,7 +132,7 @@ struct Undo {
     index: usize,
     listing: u64,
     /// Changes that were not saved.
-    edit: Edit,
+    past: Option<Past>,
 }
 
 struct Model {
@@ -191,8 +197,28 @@ struct Model {
     trashing: HashSet<FileId>,
     trashed: Vec<Undo>,
     /// What can be taken back, and what was.
-    steps: Vec<adjust::Step>,
-    undone: Vec<adjust::EditStep>,
+    steps: Vec<history::Step>,
+    undone: Vec<PathBuf>,
+    /// Steps of photos. `edits` are always their present states.
+    history: HashMap<PathBuf, Past>,
+    /// Photos with a history in this run. What is on the disk about them is older.
+    known: HashSet<PathBuf>,
+    /// Changes of files that another program wrote meanwhile.
+    outdated: HashMap<PathBuf, Past>,
+    /// Photos whose changes are not on the disk yet, and when they will be written.
+    unwritten: HashSet<PathBuf>,
+    write_at: Option<f64>,
+    /// What the background is writing, with the number of the writing.
+    in_flight: HashMap<PathBuf, u64>,
+    /// Counts writings.
+    writing: u64,
+    history_open: bool,
+    /// The folder remembered for the next start.
+    last_folder: Option<PathBuf>,
+    /// Opened because the right one is not available.
+    substitute: Option<PathBuf>,
+    /// Copies of all changed photos are being saved.
+    batch: Option<batch::Batch>,
     /// The panel with light and colours is open.
     adjusting: bool,
     /// The curve being edited: all channels, red, green, blue.
@@ -252,6 +278,7 @@ struct Ui {
     crop: Crop,
     studio: StudioBar,
     adjust: Adjust,
+    history: History,
     browser: Browser,
     empty: Empty,
     help: Help,
@@ -306,6 +333,14 @@ impl Around {
         let mut a = Around::new(dir, files::shown_name);
         a.inside = files::subfolders(dir);
         a
+    }
+}
+
+/// Changes remembered for the files of a folder. Runs off the main thread.
+fn remember(memory: Option<PathBuf>, files: Option<&[FoundFile]>) -> Vec<Remembered> {
+    match (memory, files) {
+        (Some(d), Some(f)) => memory::load(&d, f),
+        _ => vec![],
     }
 }
 
@@ -371,6 +406,7 @@ impl App {
                 crop: Crop::new(mtm),
                 studio: StudioBar::new(mtm),
                 adjust: Adjust::new(mtm),
+                history: History::new(mtm),
                 browser: Browser::new(mtm),
                 empty: Empty::new(mtm),
                 help: Help::new(mtm),
@@ -381,7 +417,7 @@ impl App {
                 timer,
             }
         };
-        let views: [&NSView; 20] = [
+        let views: [&NSView; 21] = [
             &ui.metal,
             &ui.video,
             &ui.text.view,
@@ -398,6 +434,7 @@ impl App {
             &ui.right.slide.view,
             &ui.bottom.slide.view,
             &ui.adjust.slide.view,
+            &ui.history.slide.view,
             &ui.crop.bar.view,
             &ui.studio.bar.view,
             &ui.help.view,
@@ -451,6 +488,17 @@ impl App {
             trashed: vec![],
             steps: vec![],
             undone: vec![],
+            history: HashMap::new(),
+            known: HashSet::new(),
+            outdated: HashMap::new(),
+            unwritten: HashSet::new(),
+            write_at: None,
+            in_flight: HashMap::new(),
+            writing: 0,
+            history_open: false,
+            last_folder: None,
+            substitute: None,
+            batch: None,
             adjusting: false,
             channel: 0,
             gesture: 0,
@@ -516,7 +564,13 @@ impl App {
         let photo = paths.first().is_some_and(|p| !p.is_dir());
         self.open_here(paths);
         if photo && self.m.borrow().grid {
-            self.toggle_window();
+            if self.m.borrow().visible {
+                self.toggle_window();
+            } else {
+                // The browser was only on its way.
+                self.set_windowed(false);
+                self.sync_browser();
+            }
         }
     }
 
@@ -566,6 +620,8 @@ impl App {
                 .map(|p| found(&files::normalize(p)))
                 .filter(|f| !f.path.is_dir())
                 .collect();
+            let remembered = self.memory().map(|d| memory::load_exact(&d, &files));
+            let remembered = remembered.unwrap_or_default();
             {
                 let mut m = self.m.borrow_mut();
                 // Everything chosen has to be seen.
@@ -573,6 +629,7 @@ impl App {
                 m.folder = files.first().and_then(|f| f.path.parent()).map(Path::to_path_buf);
                 m.list.reset(vec![], 0);
                 m.adopt_all(files, Some(0));
+                m.adopt_remembered(remembered);
                 m.listed = true;
             }
             self.files_changed();
@@ -586,14 +643,16 @@ impl App {
                     Some(first),
                 )
             };
+            let first: Vec<FoundFile> = file.iter().map(|f| found(f)).collect();
+            let remembered = self.memory().map(|d| memory::load_exact(&d, &first));
             {
                 let mut m = self.m.borrow_mut();
                 m.around = Around::new(&dir, file_name);
                 m.folder = Some(dir.clone());
                 m.list.reset(vec![], 0);
-                let first: Vec<FoundFile> = file.iter().map(|f| found(f)).collect();
                 let opened = file.is_some().then_some(0);
                 m.adopt_all(first, opened);
+                m.adopt_remembered(remembered.unwrap_or_default());
             }
             // The image itself does not wait for the listing, which may ask for permission.
             self.files_changed();
@@ -611,13 +670,15 @@ impl App {
     }
 
     fn read_listing(&self, generation: u64, dir: PathBuf, file: Option<PathBuf>) {
+        let memory = self.memory();
         in_background(move || {
             // Watching starts first, otherwise a change during the listing would be missed.
             let w = watch_folder(&dir);
             let l = read_folder(&dir, &FinderOrder, file.as_deref());
             let w = w.filter(|_| l.is_ok());
             let ok = l.is_ok();
-            on_main(move |a| a.listed(generation, l, w));
+            let remembered = remember(memory, l.as_ref().ok().map(|l| &l.files[..]));
+            on_main(move |a| a.listed(generation, l, w, remembered));
             if ok {
                 // Photos do not wait for this, a slow disk may need a while.
                 let around = Around::read(&dir);
@@ -631,6 +692,7 @@ impl App {
         generation: u64,
         l: std::io::Result<Listing>,
         w: Option<notify::RecommendedWatcher>,
+        remembered: Vec<Remembered>,
     ) {
         // The user may have left in the meantime. Then only the list is kept.
         let (wanted, again) = {
@@ -653,8 +715,10 @@ impl App {
                         m.entered.insert(d);
                     }
                     m.adopt_all(l.files, l.opened);
+                    m.adopt_remembered(remembered);
                     m.mark_pending = m.grid && l.opened.is_none();
                 }
+                self.remember_folder();
                 self.sync_arrangement();
                 self.files_changed();
                 if wanted {
@@ -667,6 +731,8 @@ impl App {
             Err(e) if wanted => {
                 self.show_window();
                 self.sync_empty();
+                // It would say that it is loading.
+                self.refresh_grid();
                 self.folder_error(&e);
             }
             Err(_) => {}
@@ -728,21 +794,23 @@ impl App {
         };
         // Missing when the folder was not accessible at first.
         let unwatched = self.watcher.borrow().is_none();
+        let memory = self.memory();
         in_background(move || {
             let w = if unwatched { watch_folder(&dir) } else { None };
             let l = read_all(&dir, None);
+            let remembered = remember(memory, l.as_ref().ok().map(|l| &l.0.files[..]));
             on_main(move |a| {
                 if a.m.borrow().listing == generation {
                     if l.is_ok() && w.is_some() {
                         *a.watcher.borrow_mut() = w;
                     }
-                    a.relisted(l);
+                    a.relisted(l, remembered);
                 }
             });
         });
     }
 
-    fn relisted(&'static self, l: std::io::Result<(Listing, Around)>) {
+    fn relisted(&'static self, l: std::io::Result<(Listing, Around)>, remembered: Vec<Remembered>) {
         let (mut l, around) = match l {
             Ok(l) => l,
             // The images already loaded stay, so there is something to look at.
@@ -752,11 +820,13 @@ impl App {
             let mut m = self.m.borrow_mut();
             m.keep_unusual(&mut l.files);
             if m.all == l.files && m.around == around {
-                return;
+                drop(m);
+                return self.check_files();
             }
             m.all = l.files;
             m.around = around;
             m.arrange();
+            m.adopt_remembered(remembered);
         }
         self.files_changed();
     }
@@ -987,6 +1057,7 @@ impl App {
         self.ui.crop.layout(size);
         self.ui.studio.layout(size);
         self.place_adjust();
+        self.place_history();
         self.ui.browser.layout(size);
         self.ui.help.layout(size);
         self.ui.hud.place(size, self.ui.bottom.slide.open.get());
@@ -1090,7 +1161,7 @@ impl App {
     }
 
     /// Back to the last image, or to the empty state.
-    fn come_back(&'static self) {
+    pub fn come_back(&'static self) {
         if self.m.borrow().visible {
             return self.ui.window.deminiaturize(None);
         }
@@ -1100,6 +1171,9 @@ impl App {
         self.attach_display();
         self.loader.resume();
         if self.m.borrow().list.is_empty() {
+            if self.start_in_browser() {
+                return;
+            }
             self.m.borrow_mut().listed = true;
         } else {
             self.show_current(0.0);
@@ -1151,7 +1225,7 @@ impl App {
         let best = self.loader.best(id);
         let broken = best.is_none() && self.loader.is_broken(id);
         let key = best.as_ref().map(|b| b.0);
-        let mut other = true;
+        let (mut other, mut misfit) = (true, false);
         let changed = {
             let mut m = self.m.borrow_mut();
             let m = &mut *m;
@@ -1164,10 +1238,11 @@ impl App {
                         let image = picture.orientation.apply(picture.stored);
                         let mut edit = m.edit(id);
                         if !edit.suits(image) {
-                            // Another program replaced the file.
+                            // Another program replaced the file. The changes wait.
                             edit = Edit::default();
-                            if let Some(c) = m.list.current() {
-                                m.edits.remove(c.path());
+                            if let Some(p) = m.list.current().map(|c| c.file.path.clone()) {
+                                m.set_aside(&p);
+                                misfit = true;
                             }
                         }
                         m.view.set_image(edit.result(image));
@@ -1198,6 +1273,11 @@ impl App {
         self.sync_empty();
         if self.m.borrow().show_by.is_some() {
             self.appear();
+        }
+        if misfit {
+            self.message(tr().edits_misfit, false);
+        } else if changed && other {
+            self.tell_outdated();
         }
     }
 
@@ -1438,6 +1518,7 @@ impl App {
                 m.show_by,
                 m.hud_until,
                 m.slide_at,
+                m.write_at,
                 self.look.get().map(|l| l.1),
             ]
             .into_iter()
@@ -1457,7 +1538,7 @@ impl App {
     pub fn tick(&'static self) {
         let t = now();
         let due = |d: Option<f64>| d.is_some_and(|d| d <= t + 1e-4);
-        let (panels, act, refine, hold, relist, show, hud, slide) = {
+        let (panels, act, refine, hold, relist, show, hud, slide, write) = {
             let mut m = self.m.borrow_mut();
             let m = &mut *m;
             let panels = m.panels.tick(t + 1e-4, &m.cfg);
@@ -1479,6 +1560,7 @@ impl App {
                 due(m.show_by),
                 hud,
                 due(m.slide_at),
+                due(m.write_at),
             )
         };
         if panels {
@@ -1499,6 +1581,9 @@ impl App {
         }
         if slide {
             self.next_slide();
+        }
+        if write {
+            self.write_edits();
         }
         if due(self.look.get().map(|l| l.1)) {
             self.look();
@@ -1628,7 +1713,7 @@ impl App {
             }
         }
         self.place_adjust();
-        let (open, pinned, times, adjusting) = {
+        let (open, pinned, times, adjusting, history) = {
             let mut m = self.m.borrow_mut();
             let usable = m.visible && !m.list.is_empty() && !m.grid && m.is_free();
             let still = reduce_motion() || !m.visible;
@@ -1646,6 +1731,7 @@ impl App {
                     (m.cfg.panel_in, m.cfg.panel_out)
                 },
                 adjusting,
+                usable && m.history_open && m.slide_at.is_none(),
             )
         };
         self.ui
@@ -1661,6 +1747,10 @@ impl App {
                 self.fill_panel(e);
             }
         }
+        let time = if history { times.0 } else { times.1 };
+        self.ui.history.slide.set_open(history, time);
+        self.sync_history();
+        self.place_history();
         let pins = [
             (Edge::Top, &self.ui.top.pin),
             (Edge::Left, &self.ui.left.pin),
@@ -1676,6 +1766,22 @@ impl App {
         self.sync_motion();
         self.sync_cursor();
         self.arm();
+    }
+
+    /// Next to the tools when they are open, and under the thumbnails.
+    fn place_history(&self) {
+        let size = self.ui.stage.frame().size;
+        let (tools, strip) = (&self.ui.left.slide, self.ui.top.slide.frame());
+        let left = if tools.open.get() {
+            tools.frame().right()
+        } else {
+            0.0
+        };
+        let pinned = self.m.borrow().panels.is_pinned(Edge::Top);
+        let under = pinned && strip.x < left + HISTORY_PLACE;
+        self.ui
+            .history
+            .layout(size, left, if under { strip.bottom() } else { 0.0 });
     }
 
     /// Under the pinned thumbnails when both would not fit next to each other.
@@ -1723,6 +1829,10 @@ impl App {
         if adjust.open.get() && adjust.frame().contains(p) {
             return true;
         }
+        let history = &self.ui.history.slide;
+        if history.open.get() && history.frame().contains(p) {
+            return true;
+        }
         let motion = &self.ui.motion.view;
         if !motion.isHidden() && ui::from_ns(motion.frame()).contains(p) {
             return true;
@@ -1765,19 +1875,18 @@ impl App {
     fn refresh_strip(&'static self) {
         let (items, i) = {
             let m = self.m.borrow();
-            let turn = |p: &Path| {
-                m.edits
-                    .get(p)
-                    .map(|e| e.orient(Orientation::default()))
-                    .unwrap_or_default()
-            };
             (
                 m.list
                     .entries()
                     .iter()
                     .map(|e| Item {
                         id: e.id,
-                        turn: turn(e.path()),
+                        turn: m
+                            .edits
+                            .get(e.path())
+                            .map(|e| e.orient(Orientation::default()))
+                            .unwrap_or_default(),
+                        edited: m.edits.contains_key(e.path()),
                     })
                     .collect(),
                 m.list.index(),
@@ -1787,6 +1896,8 @@ impl App {
         self.fit_strip();
         self.refresh_grid();
         self.refresh_position(true);
+        // The changes may have to be written.
+        self.arm();
     }
 
     /// The widths of thumbnails are known only after they are read.
@@ -2017,6 +2128,7 @@ impl App {
 
     fn sync_bottom(&'static self) {
         self.sync_adjust();
+        self.sync_history();
         if self.ui.bottom.slide.open.get() {
             self.update_bottom();
         }
@@ -2071,6 +2183,7 @@ impl App {
         for i in [
             &self.ui.crop.bar,
             &self.ui.adjust.island,
+            &self.ui.history.island,
             &self.ui.studio.bar,
             &self.ui.top.island,
             &self.ui.left.island,
@@ -2168,6 +2281,13 @@ impl App {
                 return self.configure(move |c| c.panel_blur = on);
             }
             AutoUpdate => return self.toggle_update_check(),
+            RememberEdits => return self.toggle_remembering(),
+            StartLast => return self.set_start(StartIn::Last),
+            StartPictures => return self.set_start(StartIn::Pictures),
+            StartFolder => return self.choose_start(),
+            StartNothing => return self.set_start(StartIn::Nothing),
+            UseEdits => return self.use_outdated(),
+            SaveAll => return self.ask_save_all(),
             SettingsFile => return self.show_settings_file(),
             Allow => {
                 let u = ns_string!(
@@ -2236,6 +2356,7 @@ impl App {
             Canvas => return self.ask_canvas(),
             Retouch | Draw => return self.toggle_studio(c == Retouch),
             Save => return self.ask_save(),
+            History => return self.toggle_history(),
             Revert => return self.revert(),
             Play => return self.play(),
             Copy => return self.copy(),
@@ -2355,15 +2476,15 @@ impl App {
                     let index = m.all.iter().position(|f| f.path == file.original).unwrap_or(0);
                     let listing = m.listing;
                     // The changes come back with the file.
-                    let edit = m.edits.remove(&file.original).unwrap_or_default();
+                    let past = m.take_history(&file.original);
                     m.all.retain(|f| f.path != file.original);
                     m.trashed.push(Undo {
                         file,
                         index,
                         listing,
-                        edit,
+                        past,
                     });
-                    m.steps.push(adjust::Step::Trash);
+                    m.steps.push(history::Step::Trash);
                     m.list.remove(id);
                     m.settle_mark();
                 }
@@ -2393,7 +2514,7 @@ impl App {
                     if still_there {
                         let mut m = a.m.borrow_mut();
                         m.trashed.insert(0, u);
-                        m.steps.insert(0, adjust::Step::Trash);
+                        m.steps.insert(0, history::Step::Trash);
                     }
                     a.message(&e, false);
                 }
@@ -2404,9 +2525,7 @@ impl App {
     fn restored(&'static self, u: Undo) {
         let path = u.file.original;
         self.hud(tr().restored);
-        if !u.edit.is_empty() {
-            self.m.borrow_mut().edits.insert(path.clone(), u.edit);
-        }
+        self.m.borrow_mut().return_history(path.clone(), u.past);
         let (fixed, here, generation) = {
             let m = self.m.borrow();
             (m.fixed, m.folder.as_deref() == path.parent(), m.listing)
@@ -2428,10 +2547,11 @@ impl App {
 
     /// Reads the folder again and goes to a file that was just added to it.
     fn show_file(&'static self, path: PathBuf) {
-        let generation = self.m.borrow().listing;
+        let (generation, memory) = (self.m.borrow().listing, self.memory());
         let dir = path.parent().unwrap_or(Path::new("/")).to_path_buf();
         in_background(move || {
             let l = read_all(&dir, Some(&path));
+            let remembered = remember(memory, l.as_ref().ok().map(|l| &l.0.files[..]));
             on_main(move |a| {
                 if a.m.borrow().listing != generation {
                     return;
@@ -2445,6 +2565,7 @@ impl App {
                         m.all = files;
                         m.around = around;
                         m.arrange();
+                        m.adopt_remembered(remembered);
                         if let Some(p) = path {
                             m.go_to(&p);
                         }
@@ -2540,6 +2661,10 @@ impl App {
             let name = menu::update_name(self.new_version().as_deref());
             i.setTitle(&NSString::from_str(&name));
         }
+        if c == StartFolder {
+            let folder = self.cfg(|c| (c.start_in == StartIn::Folder).then(|| file_name(&c.start_folder)));
+            i.setTitle(&NSString::from_str(&menu::start_folder_name(folder.as_deref())));
+        }
         let m = self.m.borrow();
         // Shortcuts work in the whole application. In the Open panel they belong to its text.
         // The self test runs in a window that never gets the keyboard.
@@ -2564,6 +2689,12 @@ impl App {
             Memory8 => Some(m.cfg.memory_cap_gib == 8.0),
             Blur => Some(m.cfg.panel_blur),
             AutoUpdate => Some(m.cfg.update_check),
+            RememberEdits => Some(m.cfg.remember_edits),
+            StartLast => Some(m.cfg.start_in == StartIn::Last),
+            StartPictures => Some(m.cfg.start_in == StartIn::Pictures),
+            StartFolder => Some(m.cfg.start_in == StartIn::Folder),
+            StartNothing => Some(m.cfg.start_in == StartIn::Nothing),
+            History => Some(m.history_open),
             PhotoText => Some(m.cfg.photo_text),
             Window => Some(m.windowed),
             Grid => Some(m.grid),
@@ -2594,7 +2725,8 @@ impl App {
             Undo => mine && m.can_undo(),
             Redo => mine && m.can_redo(),
             Open | WheelBrowses | WheelZooms | DeviceAuto | DeviceMouse | DeviceTrackpad | Memory2
-            | Memory4 | Memory8 | Blur | AutoUpdate | PhotoText | SettingsFile => true,
+            | Memory4 | Memory8 | Blur | AutoUpdate | RememberEdits | StartLast | StartPictures
+            | StartFolder | StartNothing | PhotoText | SettingsFile => true,
             SortName | SortDate | SortSize | SortType | SortReverse | ShowAll | ShowPictures | ShowRaw
             | ShowDrawings => true,
             Window | Grid | Install | Update | FileTypes | Help | Find => m.visible && mine,
@@ -2604,13 +2736,14 @@ impl App {
             Trash | Crop | Resize | Canvas | Retouch | Draw | RotateLeft | RotateRight | Play | Save
             | Revert | Full | Fit | Fill | Lock | PinTop | PinLeft | PinRight | PinBottom | FlipAcross
             | FlipDown | Adjust | AdjustReset | Auto | ToneColor | ToneMono | ToneSepia | Negative
-            | CopyImage | Print | OpenWith | Slideshow
+            | CopyImage | Print | OpenWith | Slideshow | History
                 if m.marked().is_some() =>
             {
                 false
             }
             Save | Revert => any && m.list.current().is_some_and(|c| !m.edit(c.id).is_empty()),
             Leave => m.visible || !mine,
+            SaveAll => m.visible && mine && m.batch.is_none() && m.changed_here().next().is_some(),
             _ => any,
         };
         drop(m);
@@ -2734,7 +2867,8 @@ impl App {
                     "r" => once(if shift { Canvas } else { Resize }),
                     "j" => once(Retouch),
                     "n" => once(Draw),
-                    "s" => once(Save),
+                    "s" => once(if shift { SaveAll } else { Save }),
+                    "u" => once(History),
                     "z" => once(Revert),
                     "p" => once(Play),
                     "m" => once(if shift { FlipDown } else { FlipAcross }),
@@ -2775,6 +2909,9 @@ impl App {
         }
         if self.is_adjusting() {
             return self.end_adjust();
+        }
+        if self.ui.history.slide.open.get() {
+            return self.toggle_history();
         }
         let closed = {
             let mut m = self.m.borrow_mut();
@@ -3274,6 +3411,7 @@ define_class!(
             });
             // The photo comes first.
             after(1.5, |a| a.watch_updates());
+            after(5.0, |a| a.clean_memory());
         }
 
         #[unsafe(method(applicationDidResignActive:))]
@@ -3349,6 +3487,17 @@ define_class!(
         fn adjust_reset(&self, sender: &NSButton) {
             let tag = sender.tag();
             with(|a| a.slider_reset(tag));
+        }
+
+        #[unsafe(method(svifHistory:))]
+        fn history(&self, sender: &NSButton) {
+            let tag = sender.tag();
+            with(|a| {
+                a.hide_tip();
+                a.go_to_step(tag.max(0) as usize);
+                // The system flipped the button by itself, put it back in line.
+                a.sync_history();
+            });
         }
 
         #[unsafe(method(svifOpenWith:))]

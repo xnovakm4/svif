@@ -46,10 +46,6 @@ impl Model {
             .as_ref()
             .map(|s| s.picture.orientation.apply(s.picture.stored))
     }
-
-    pub(super) fn precious(&self) -> usize {
-        self.edits.values().filter(|e| e.is_precious()).count()
-    }
 }
 
 impl App {
@@ -210,6 +206,7 @@ impl App {
         self.sync_panels();
         self.view_changed(0.0);
         self.refresh_text();
+        after(0.0, |a| a.check_files());
     }
 
     /// The image under the rectangle was replaced by another one.
@@ -461,14 +458,16 @@ impl App {
                 return;
             }
             if let Some(to) = panel.URL().and_then(|u| files::path(&u)) {
-                with(|a| a.save_healed(path.clone(), edit.clone(), to));
+                // Then the panel asked whether to replace it.
+                let replace = to.symlink_metadata().is_ok();
+                with(|a| a.save_healed(path.clone(), edit.clone(), to, replace));
             }
         });
         p.beginSheetModalForWindow_completionHandler(&self.ui.window, &done);
     }
 
     /// The file has to get the same sources of healing as the screen.
-    fn save_healed(&'static self, from: PathBuf, edit: Edit, to: PathBuf) {
+    fn save_healed(&'static self, from: PathBuf, edit: Edit, to: PathBuf, replace: bool) {
         let (edit, wait) = {
             let m = self.m.borrow();
             let edit = m.edits.get(&from).cloned().unwrap_or(edit);
@@ -477,12 +476,12 @@ impl App {
         };
         if wait {
             self.message(tr().saving, false);
-            return self.once_healed(move |a| a.save_healed(from, edit, to));
+            return self.once_healed(move |a| a.save_healed(from, edit, to, replace));
         }
-        self.save_copy(from, edit, to);
+        self.save_copy(from, edit, to, replace);
     }
 
-    pub(super) fn save_copy(&'static self, from: PathBuf, edit: Edit, to: PathBuf) {
+    pub(super) fn save_copy(&'static self, from: PathBuf, edit: Edit, to: PathBuf, replace: bool) {
         let to = files::normalize(&to);
         if self.m.borrow().saving.contains(&to) {
             return self.message(tr().already_saving, false);
@@ -490,44 +489,82 @@ impl App {
         self.message(tr().saving, false);
         self.m.borrow_mut().saving.push(to.clone());
         let gpu = self.canvas.gpu.clone();
+        let memory = self.memory();
         in_background(move || {
-            let r = crate::save::save(&gpu, &from, &edit, &to);
+            let r = crate::save::save_as(&gpu, &from, &edit, &to, replace);
+            if let (false, Some(dir), Ok(real)) = (replace, &memory, &r) {
+                memory::displace(dir, real);
+            }
             on_main(move |a| {
                 a.m.borrow_mut().saving.retain(|p| *p != to);
                 match r {
-                    Ok(()) => a.saved(from, edit, to),
+                    Ok(real) => a.saved(from, edit, real),
                     Err(e) => a.message(&e, false),
                 }
             });
         });
     }
 
+    /// The changes are in the file. Whether they left the photo, whether a file of the list was
+    /// replaced, and whether the photo is just being changed.
+    fn changes_written(
+        &'static self,
+        from: &Path,
+        edit: &Edit,
+        to: &Path,
+        batch: bool,
+    ) -> (bool, bool, bool) {
+        let mut m = self.m.borrow_mut();
+        let m = &mut *m;
+        // Changes made while saving are not in the file, and neither is what is just being
+        // typed or painted. Saving of many photos does not close the tools either.
+        let busy = (m.is_drawing() || batch && !m.is_free())
+            && m.list.current().is_some_and(|c| c.file.path == from);
+        let taken = !busy && m.edits.get(from).is_some_and(|e| e.same_work(edit));
+        if taken {
+            m.changes_saved(from);
+        }
+        // The steps belong to pixels that are gone.
+        if taken || from != to {
+            m.forget_history(to);
+        }
+        // Files opened together are not watched, a new version has to be noticed here.
+        let replaced = m.fixed && m.all.iter().any(|f| f.path == to);
+        if replaced {
+            for f in m.all.iter_mut().filter(|f| f.path == to) {
+                *f = found(to);
+            }
+            m.arrange();
+        }
+        (taken, replaced, busy)
+    }
+
+    /// Nobody waits for the copy, so the view stays where it is.
+    pub(super) fn saved_in_batch(&'static self, from: &Path, edit: &Edit, to: &Path) {
+        let (taken, replaced, _) = self.changes_written(from, edit, to, true);
+        if replaced {
+            self.files_changed();
+        }
+        let here = self
+            .m
+            .borrow()
+            .list
+            .current()
+            .is_some_and(|c| c.file.path == from);
+        if taken && here {
+            self.replace_shown();
+        } else {
+            self.refresh_strip();
+        }
+    }
+
     fn saved(&'static self, from: PathBuf, edit: Edit, to: PathBuf) {
-        let (stayed, in_list, taken, replaced, busy) = {
-            let mut m = self.m.borrow_mut();
-            let m = &mut *m;
-            // Changes made while saving are not in the file, and neither is what is just being
-            // typed or painted.
-            let busy = m.is_drawing() && m.list.current().is_some_and(|c| c.file.path == from);
-            let taken = !busy && m.edits.get(&from).is_some_and(|e| e.same_work(&edit));
-            if taken {
-                m.edits.remove(&from);
-                m.forget_steps(&from);
-            }
-            // Files opened together are not watched, a new version has to be noticed here.
-            let replaced = m.fixed && m.all.iter().any(|f| f.path == to);
-            if replaced {
-                for f in m.all.iter_mut().filter(|f| f.path == to) {
-                    *f = found(&to);
-                }
-                m.arrange();
-            }
+        let (taken, replaced, busy) = self.changes_written(&from, &edit, &to, false);
+        let (stayed, in_list) = {
+            let m = self.m.borrow();
             (
                 m.marked().is_none() && m.list.current().is_some_and(|c| c.file.path == from),
                 !m.fixed && m.folder.as_deref() == to.parent(),
-                taken,
-                replaced,
-                busy,
             )
         };
         // The original on screen goes back to what the file really holds.
@@ -568,11 +605,16 @@ impl App {
             let first = all
                 .find(|p| m.edits.get(*p).is_some_and(Edit::is_precious))
                 .cloned();
-            (m.precious(), first, !m.saving.is_empty())
+            (m.precious(), first, !m.saving.is_empty() || m.batch.is_some())
         };
         if saving {
+            self.stop_batch();
             self.message(tr().still_saving, false);
             return false;
+        }
+        // They are there after the next start, so there is nothing to ask about.
+        if self.write_edits_now() {
+            return true;
         }
         if n == 0 || cfg!(feature = "selftest") {
             return true;
@@ -819,7 +861,7 @@ impl App {
             (c.file.path.clone(), m.edit(c.id))
         };
         let to = from.with_file_name(name);
-        self.save_copy(from, e, to);
+        self.save_copy(from, e, to, true);
     }
 
     #[cfg(feature = "selftest")]

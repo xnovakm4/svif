@@ -6,6 +6,7 @@ pub mod browser;
 pub mod canvas;
 pub mod crop;
 pub mod grid;
+pub mod history;
 pub mod icons;
 pub mod motion;
 pub mod panel;
@@ -64,6 +65,17 @@ pub fn accent() -> Retained<NSColor> {
 pub fn changed() -> Retained<NSColor> {
     NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.72, 0.25, 1.0)
 }
+
+/// A dot at the right top corner of a thumbnail with changes that are not saved.
+pub fn badge() -> Retained<objc2_quartz_core::CALayer> {
+    let l = objc2_quartz_core::CALayer::new();
+    l.setBackgroundColor(Some(&changed().CGColor()));
+    l.setBorderColor(Some(&grey(0.0, 0.55).CGColor()));
+    l.setBorderWidth(1.5);
+    l.setCornerRadius(BADGE / 2.0);
+    l
+}
+pub const BADGE: f64 = 12.0;
 
 /// Changes layers without the implicit animations.
 pub fn still<T>(f: impl FnOnce() -> T) -> T {

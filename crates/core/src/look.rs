@@ -78,6 +78,19 @@ impl Default for Curve {
 }
 
 impl Curve {
+    /// What `points` gave. None when it cannot be a curve.
+    pub fn from_points(v: &[(f32, f32)]) -> Option<Curve> {
+        let inside = |v: f32| (0.0..=1.0).contains(&v);
+        let good = (2..=POINTS).contains(&v.len())
+            && v.iter().all(|p| inside(p.0) && inside(p.1))
+            && v.windows(2).all(|w| w[0].0 < w[1].0);
+        let mut p = [(0.0, 0.0); POINTS];
+        good.then(|| {
+            p[..v.len()].copy_from_slice(v);
+            Curve { n: v.len(), p }
+        })
+    }
+
     pub fn points(&self) -> &[(f32, f32)] {
         &self.p[..self.n]
     }

@@ -164,6 +164,20 @@ fn stats(mut v: Vec<f64>) -> String {
     )
 }
 
+/// Waits until it is so. How long it takes depends on what else the computer does.
+fn until(what: &'static str, limit: f64, so: impl Fn(&'static App) -> bool + 'static) -> Step {
+    Box::new(move |a| {
+        let ready = so(a);
+        if ready || WAITED.get() > limit {
+            check(ready, what);
+            WAITED.set(0.0);
+            return 0.3;
+        }
+        WAITED.set(WAITED.get() + 0.05);
+        -0.05
+    })
+}
+
 /// Waits until the current image is on screen in full, at most `limit` seconds.
 fn settle(limit: f64) -> Step {
     Box::new(move |a| {
@@ -195,6 +209,12 @@ pub fn start(a: &'static App) -> bool {
     };
     let part = std::env::var("SVIF_PART").unwrap_or_default();
     let mut s: Vec<Step> = vec![];
+    if part == "start" {
+        launch(&mut s, file);
+        STEPS.set(s.into());
+        next(a, 0.2);
+        return true;
+    }
     let f = file.clone();
     s.push(Box::new(move |a| {
         T.set(now());
@@ -228,6 +248,7 @@ pub fn start(a: &'static App) -> bool {
         "adjust" => adjust(&mut s),
         "studio" => studio(&mut s),
         "updates" => updates(&mut s),
+        "memory" => memory(&mut s, file.clone()),
         _ => {}
     }
     s.push(Box::new(|a| {
@@ -1420,6 +1441,269 @@ fn many(s: &mut Vec<Step>) {
         shoot(a, "many");
         0.0
     }));
+}
+
+/// A start without a photo. The folder that should open is in `SVIF_SELFTEST`, and the settings
+/// say how. An empty one means the empty screen.
+fn launch(s: &mut Vec<Step>, dir: PathBuf) {
+    let wanted = dir.clone();
+    s.push(Box::new(|a| {
+        a.come_back();
+        1.2
+    }));
+    s.push(Box::new(move |a| {
+        let p = a.probe();
+        if wanted.as_os_str() == "nothing" {
+            check(
+                p.visible && !p.grid && !p.windowed && a.empty(),
+                "the empty screen waits",
+            );
+            shoot(a, "nothing");
+            return 0.0;
+        }
+        let (tree, _) = a.tree().selected_for_test();
+        check(
+            p.visible && p.grid && p.windowed && tree == wanted,
+            format!("the browser starts in {}", tree.display()),
+        );
+        println!("     {} files, message {:?}", p.len, a.status_for_test().0);
+        shoot(a, "start");
+        0.0
+    }));
+    // A file that comes at the last moment wins over the browser.
+    let photo = std::env::var_os("SVIF_PHOTO").map(PathBuf::from);
+    if let Some(f) = photo {
+        s.push(Box::new(|a| {
+            a.leave();
+            a.nothing_for_test();
+            0.5
+        }));
+        s.push(Box::new(move |a| {
+            a.come_back();
+            a.open(vec![f.clone()]);
+            0.1
+        }));
+        s.push(settle(4.0));
+        s.push(Box::new(|a| {
+            let p = a.probe();
+            check(
+                p.visible && !p.grid && !p.windowed,
+                "a photo opened during the start is in full screen",
+            );
+            shoot(a, "photo-wins");
+            0.0
+        }));
+    }
+    s.push(Box::new(|_| std::process::exit(BAD.get().min(1) as i32)));
+}
+
+/// Changes with their steps survive a restart. The folder is written to, it needs three photos.
+fn memory(s: &mut Vec<Step>, file: PathBuf) {
+    use crate::command::Command::*;
+    use std::time::SystemTime;
+    use svif_core::look::{Control, Tone};
+    let dir = file.parent().unwrap().to_path_buf();
+    let renamed = file.with_file_name("renamed.jpg");
+    let copies = dir.join("copies");
+    let restart = |file: PathBuf| -> Step {
+        Box::new(move |a| {
+            a.forget_for_test();
+            a.open(vec![file.clone()]);
+            0.1
+        })
+    };
+    s.push(Box::new(|a| {
+        check(
+            a.history_for_test().0.is_empty(),
+            "nothing is remembered at first",
+        );
+        key(a, 32, "u", false, false);
+        0.3
+    }));
+    s.push(Box::new(|a| {
+        check(a.history_for_test().2, "U opens the history");
+        shoot(a, "history-empty");
+        a.run(RotateRight, 0.0);
+        a.slider_changed(Control::Exposure as isize, 20.0, false);
+        a.slider_changed(Control::Exposure as isize, 45.0, true);
+        a.run(ToneSepia, 0.0);
+        a.run(Negative, 0.0);
+        0.5
+    }));
+    s.push(Box::new(|a| {
+        let (names, at, _) = a.history_for_test();
+        check(names.len() == 5 && at == 4, format!("steps {names:?}, at {at}"));
+        shoot(a, "history");
+        unsafe { a.history_view().row_for_test(1).unwrap().performClick(None) };
+        0.5
+    }));
+    s.push(Box::new(|a| {
+        let e = a.edit_for_test();
+        check(
+            a.history_for_test().1 == 1 && e.turn == 1 && e.look.is_empty(),
+            "a click goes back three steps",
+        );
+        shoot(a, "history-back");
+        a.run(Undo, 0.0);
+        check(a.edit_for_test().is_empty(), "undo goes on from there");
+        a.run(Redo, 0.0);
+        a.run(Redo, 0.0);
+        check(a.history_for_test().1 == 2, "and redo goes forward");
+        unsafe { a.history_view().row_for_test(3).unwrap().performClick(None) };
+        let e = a.edit_for_test();
+        check(
+            e.look.tone == Tone::Sepia && !e.look.negative,
+            "a click goes forward",
+        );
+        1.6
+    }));
+    s.push(restart(file.clone()));
+    s.push(settle(4.0));
+    s.push(Box::new(|a| {
+        let (names, at, _) = a.history_for_test();
+        let e = a.edit_for_test();
+        check(
+            names.len() == 5 && at == 3 && e.look.tone == Tone::Sepia && e.turn == 1,
+            format!("after a restart: {names:?}, at {at}"),
+        );
+        shoot(a, "restarted");
+        a.run(Undo, 0.0);
+        check(a.history_for_test().1 == 2, "undo works with earlier steps");
+        a.run(Redo, 0.0);
+        check(a.history_for_test().1 == 3, "and so does redo");
+        1.6
+    }));
+    let (from, to) = (file.clone(), renamed.clone());
+    s.push(Box::new(move |a| {
+        std::fs::rename(&from, &to).unwrap();
+        // The step of the next start.
+        let _ = a;
+        0.2
+    }));
+    s.push(restart(renamed.clone()));
+    s.push(settle(4.0));
+    s.push(Box::new(|_| 1.5));
+    let f = renamed.clone();
+    s.push(Box::new(move |a| {
+        check(
+            a.history_for_test().1 == 3 && a.probe().name == "renamed.jpg",
+            "a renamed photo is recognized",
+        );
+        let f = std::fs::File::options().write(true).open(&f).unwrap();
+        f.set_modified(SystemTime::now()).unwrap();
+        0.0
+    }));
+    s.push(restart(renamed.clone()));
+    s.push(settle(4.0));
+    s.push(Box::new(|a| {
+        let told = a.message_for_test();
+        check(
+            a.edit_for_test().is_empty() && told.is_some(),
+            format!("a photo written by another program is left alone: {told:?}"),
+        );
+        shoot(a, "outdated");
+        a.run(Next, 0.0);
+        0.4
+    }));
+    s.push(settle(4.0));
+    s.push(Box::new(|a| {
+        check(a.message_for_test().is_none(), "the offer stays at its photo");
+        a.run(RotateLeft, 0.0);
+        a.run(Prev, 0.0);
+        0.4
+    }));
+    s.push(settle(4.0));
+    s.push(Box::new(|a| {
+        check(a.message_for_test().is_some(), "and is there again");
+        key(a, 53, "\u{1b}", false, false);
+        check(!a.history_for_test().2, "Esc closes the history");
+        key(a, 32, "u", false, false);
+        a.run(FlipAcross, 0.0);
+        let (names, at, _) = a.history_for_test();
+        check(
+            names.len() == 6 && at == 5 && a.edit_for_test().flip,
+            format!("a new change keeps the earlier steps: {names:?}, at {at}"),
+        );
+        1.6
+    }));
+    let f = renamed.clone();
+    s.push(Box::new(move |_| {
+        // The same bytes. A change of the time alone is not reported by the system.
+        let bytes = std::fs::read(&f).unwrap();
+        std::fs::write(&f, bytes).unwrap();
+        0.1
+    }));
+    s.push(until("a file changed while Svif runs is noticed", 10.0, |a| {
+        a.message_for_test().is_some() && a.edit_for_test().is_empty()
+    }));
+    s.push(settle(4.0));
+    s.push(Box::new(|a| {
+        check(
+            a.exchange_for_test(),
+            "photos that exchange names keep their steps",
+        );
+        a.run(UseEdits, 0.0);
+        check(
+            a.edit_for_test().flip && a.message_for_test().is_none(),
+            "the button uses the earlier changes",
+        );
+        key(a, 5, "g", false, false);
+        0.8
+    }));
+    s.push(tiles("changed-grid"));
+    s.push(Box::new(|a| {
+        T.set(a.probe().frame.w);
+        a.resize_for_test(900.0, 560.0);
+        0.5
+    }));
+    s.push(tiles("changed-grid-small"));
+    s.push(Box::new(|a| {
+        key(a, 5, "g", false, false);
+        a.run(PinLeft, 0.0);
+        a.run(Adjust, 0.0);
+        0.8
+    }));
+    s.push(settle(4.0));
+    s.push(Box::new(|a| {
+        shoot(a, "all-panels-small");
+        a.run(Help, 0.0);
+        0.3
+    }));
+    s.push(Box::new(|a| {
+        shoot(a, "help-small");
+        a.run(Help, 0.0);
+        a.run(Adjust, 0.0);
+        a.run(PinLeft, 0.0);
+        key(a, 5, "g", false, false);
+        0.5
+    }));
+    let to = copies.clone();
+    s.push(Box::new(move |a| {
+        check(a.unsaved_for_test() == 2, "two photos are changed");
+        std::fs::create_dir_all(&to).unwrap();
+        a.save_all_for_test(to.clone());
+        0.1
+    }));
+    s.push(until("all copies are written", 15.0, |a| {
+        a.unsaved_for_test() == 0
+    }));
+    s.push(Box::new(move |a| {
+        let n = std::fs::read_dir(&copies).unwrap().count();
+        check(
+            n == 2 && a.unsaved_for_test() == 0,
+            format!("{n} copies are saved, {} photos left", a.unsaved_for_test()),
+        );
+        shoot(a, "all-saved");
+        a.run(Undo, 0.0);
+        0.6
+    }));
+    s.push(Box::new(|a| {
+        check(a.edit_for_test().flip, "saved changes can be gone back to");
+        a.run(Redo, 0.0);
+        key(a, 5, "g", false, false);
+        0.3
+    }));
+    s.push(settle(4.0));
 }
 
 /// Retouching, drawing and the canvas. The folder gets one new file, `kresba.png`.

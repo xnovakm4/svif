@@ -28,6 +28,8 @@ pub const ADJUST: &str = "M4 5.5h6M14 5.5h2M12 3.5v4M4 10h1M9 10h7M7 8v4M4 14.5h
 pub const AUTO: &str = "M4 16l8-8M13.5 3v3M12 4.5h3M16 8.5v2M15 9.5h2M7.5 4v2M6.5 5h2";
 pub const UNDO: &str = "M7.5 4 4 7.5 7.5 11M4 7.5h7.5a4 4 0 0 1 0 8H8";
 pub const REDO: &str = "M12.5 4 16 7.5 12.5 11M16 7.5H8.5a4 4 0 0 0 0 8H12";
+pub const HISTORY: &str = "M4 4.5v4h4M4.4 8.5a6.3 6.3 0 1 1-.4 4M10 7v4l2.6 1.6";
+pub const SAVE_ALL: &str = "M10 2.5v7M6.5 6.5 10 10l3.5-3.5M4 13h12M4 16.5h12";
 pub const SLIDES: &str = "M3 4h14v9.5H3zM8.7 6.7v4.1l3.4-2zM7 16.5h6";
 pub const COPY: &str = "M7 7h9v9H7zM4 13V4h9";
 pub const PRINT: &str = "M6 8V3.5h8V8M6 13.5H3.5V8h13v5.5H14M6 11.5h8v5H6z";
@@ -95,6 +97,8 @@ mod tests {
             AUTO,
             UNDO,
             REDO,
+            HISTORY,
+            SAVE_ALL,
             SLIDES,
             COPY,
             PRINT,

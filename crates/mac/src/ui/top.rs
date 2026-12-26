@@ -27,11 +27,14 @@ const LEAST: f64 = 1080.0;
 pub struct Item {
     pub id: FileId,
     pub turn: Orientation,
+    /// Has changes that are not saved.
+    pub edited: bool,
 }
 
 struct Tile {
     outer: Retained<CALayer>,
     image: Retained<CALayer>,
+    badge: Retained<CALayer>,
     loaded: bool,
     frame: NSRect,
     turn: Orientation,
@@ -261,12 +264,15 @@ impl StripView {
                 image.setContentsGravity(unsafe { kCAGravityResizeAspectFill });
                 image.setBackgroundColor(Some(&grey(255.0, 0.09).CGColor()));
                 outer.addSublayer(&image);
+                let badge = badge();
+                outer.addSublayer(&badge);
                 outer.setShadowRadius(6.0);
                 outer.setShadowOffset(NSSize::new(0.0, 8.0));
                 root.addSublayer(&outer);
                 Tile {
                     outer,
                     image,
+                    badge,
                     loaded: false,
                     frame: NSRect::ZERO,
                     turn: Orientation {
@@ -281,6 +287,8 @@ impl StripView {
                     t.turn = item.turn;
                 }
                 t.outer.setFrame(frame);
+                t.badge.setHidden(!item.edited);
+                t.badge.setFrame(rect(w - BADGE - 4.0, 4.0, BADGE, BADGE));
                 t.frame = frame;
                 t.outer.setOpacity(if current || v.hover.get() == Some(i) {
                     1.0

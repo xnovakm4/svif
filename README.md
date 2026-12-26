@@ -21,6 +21,7 @@ else stays out of the way until you move the cursor to an edge.
   thumbnails of any size. Sort, filter and search there.
 - **Editing.** Rotate, flip, straighten, crop (free, by ratio or to a common size in pixels) and resize. Light and colors
   with an instant preview: exposure, levels, curves, sharpness, noise and more. The result is saved as a copy.
+- **History.** Changes and all their steps are remembered, also after a restart. A click goes back to any of them.
 - **Retouching and drawing.** Healing and clone brushes, red eyes, pen, arrows, shapes, text, and space around the photo.
 - **Sharing.** Slideshow, printing, copying the image and opening in another application.
 - **Videos in photos.** Plays Live Photos with the video next to them and motion photos with the video inside.
@@ -56,7 +57,8 @@ installed until you agree. Turn it off in Settings → **Look for Updates Automa
 | C, R, L, M | crop, resize, rotate, flip |
 | E | light and colors |
 | J, N | retouch, draw |
-| S, Z | save a copy, discard changes |
+| S, Shift+S | save a copy, copies of all changed photos |
+| Z, U | discard changes, history of steps |
 | P | play the video in the photo |
 | Delete | move to Trash, asks first |
 | ? | all keys |

@@ -32,6 +32,7 @@ struct Tile {
     outer: Retained<CALayer>,
     image: Retained<CALayer>,
     text: Retained<CATextLayer>,
+    badge: Retained<CALayer>,
     /// Size of the thumbnail in it, 0 for none.
     side: i32,
 }
@@ -326,11 +327,14 @@ impl GridView {
                     outer.setCornerRadius(8.0);
                     outer.addSublayer(&image);
                     outer.addSublayer(&text);
+                    let badge = badge();
+                    outer.addSublayer(&badge);
                     root.addSublayer(&outer);
                     Tile {
                         outer,
                         image,
                         text,
+                        badge,
                         side: 0,
                     }
                 });
@@ -342,6 +346,8 @@ impl GridView {
                 t.outer.setBorderWidth(if on { 2.0 } else { 0.0 });
                 t.outer.setBorderColor(Some(&accent().CGColor()));
                 place_turned(&t.image, rect(7.0, 7.0, c.w - 14.0, g.side - 10.0), item.turn);
+                t.badge.setHidden(!item.edited);
+                t.badge.setFrame(rect(c.w - BADGE - 7.0, 7.0, BADGE, BADGE));
                 t.text.setContentsScale(scale);
                 t.text.setFrame(rect(6.0, g.side + 2.0, c.w - 12.0, 16.0));
                 t.text.setForegroundColor(Some(

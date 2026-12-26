@@ -13,6 +13,7 @@ use objc2_foundation::*;
 use objc2_quartz_core::*;
 use std::cell::Cell;
 use svif_core::edit::{Edit, MAX_ANGLE};
+use svif_core::history::{control_name, control_value};
 use svif_core::lang::tr;
 use svif_core::look::{Control, Curve, Tone};
 
@@ -174,26 +175,6 @@ fn slider_of(angle: f32) -> f64 {
     v.abs().sqrt().copysign(v)
 }
 
-/// Names of the sliders in the order of `Control::ALL`.
-fn names() -> [&'static str; Control::ALL.len()] {
-    let t = tr();
-    [
-        t.exposure_light,
-        t.contrast,
-        t.highlights,
-        t.shadows,
-        t.temperature,
-        t.tint,
-        t.saturation,
-        t.vibrance,
-        t.level_black,
-        t.level_middle,
-        t.level_white,
-        t.sharpness,
-        t.noise,
-    ]
-}
-
 pub struct Adjust {
     pub slide: Slide,
     pub island: Island,
@@ -214,7 +195,7 @@ impl Adjust {
     pub fn new(mtm: MainThreadMarker) -> Adjust {
         let island = Island::new(mtm, RADIUS);
         let body = Plain::new(mtm, rect(0.0, 0.0, WIDTH, 10.0));
-        let names = names();
+        let names = Control::ALL.map(control_name);
         let column = names
             .iter()
             .chain(&[tr().straighten])
@@ -428,12 +409,7 @@ impl Adjust {
             let (v, text) = match Control::ALL.get(i) {
                 Some(c) => {
                     let v = e.look.get(*c);
-                    let text = if *c == Control::Exposure {
-                        format!("{:.2}", v / 100.0).replace('.', tr().decimal_separator)
-                    } else {
-                        format!("{v:.0}")
-                    };
-                    (v as f64, text)
+                    (v as f64, control_value(*c, v))
                 }
                 None => (
                     slider_of(e.angle),

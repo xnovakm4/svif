@@ -54,6 +54,8 @@ impl Left {
                 (icons::REDO, Redo, tip(t.redo, "Shift+Cmd+Z")),
                 (icons::SAVE, Save, tip(t.save_copy, "S")),
                 (icons::REVERT, Revert, tip(t.revert, "Z")),
+                (icons::HISTORY, History, tip(t.history, "U")),
+                (icons::SAVE_ALL, SaveAll, tip(t.save_all, "Shift+S")),
             ],
             vec![
                 (icons::SLIDES, Slideshow, tip(t.slideshow, "T")),

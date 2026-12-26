@@ -393,6 +393,7 @@ impl App {
         self.sync_panels();
         if !on {
             self.view_changed(0.0);
+            self.tell_outdated();
         }
         self.refresh_position(true);
     }
@@ -421,7 +422,7 @@ impl App {
         if !self.m.borrow().grid {
             return;
         }
-        let (items, i, count, empty) = {
+        let (items, i, count, changed, empty) = {
             let m = self.m.borrow();
             let folders = m.folders.iter().map(|f| Item {
                 id: f.id,
@@ -453,9 +454,11 @@ impl App {
             } else {
                 tr().loading
             };
-            (items, m.tile(), self.grid_text(&m), empty)
+            let changed = m.changed_here().count();
+            (items, m.tile(), self.grid_text(&m), changed, empty)
         };
         self.ui.browser.set_status(&count.0, &count.1);
+        self.ui.browser.set_changed(changed);
         self.ui.browser.set_empty(empty);
         self.ui.browser.grid.set_items(items, i);
         self.grid_moved();

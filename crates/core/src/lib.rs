@@ -6,6 +6,7 @@ pub mod edges;
 pub mod edit;
 pub mod geom;
 pub mod grid;
+pub mod history;
 pub mod info;
 pub mod lang;
 pub mod list;

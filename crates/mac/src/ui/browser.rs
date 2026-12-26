@@ -12,7 +12,7 @@ use objc2::{MainThreadMarker, MainThreadOnly, msg_send, sel};
 use objc2_app_kit::*;
 use objc2_foundation::*;
 use svif_core::grid::{LARGEST, SMALLEST};
-use svif_core::lang::tr;
+use svif_core::lang::{fill, tr};
 use svif_core::list::{Arrangement, Kind, SortBy};
 
 const BAR: f64 = 44.0;
@@ -31,6 +31,9 @@ pub struct Browser {
     line: Retained<Plain>,
     name: Retained<NSTextField>,
     details: Retained<NSTextField>,
+    changed: Retained<NSTextField>,
+    save_all: Retained<Button>,
+    size: std::cell::Cell<NSSize>,
     pub search: Retained<NSSearchField>,
     sort: Retained<NSPopUpButton>,
     order: Retained<Button>,
@@ -179,7 +182,26 @@ impl Browser {
         slider.setRefusesFirstResponder(true);
         super::tip::set_tip(&slider, &tip(tr().thumbnail_size, "+ −"));
         slider.setAccessibilityLabel(Some(&ns(tr().thumbnail_size)));
-        for v in [&*line as &NSView, &name, &details, &photo, &full, &slider] {
+        let changed = label(mtm, &digits(13.0, Weight::Medium), &changed());
+        changed.setAlignment(NSTextAlignment::Right);
+        changed.setHidden(true);
+        let save_all = button(
+            Command::SaveAll,
+            &more(tr().save_all),
+            &tip(tr().save_all, "Shift+S"),
+            90.0,
+        );
+        save_all.setHidden(true);
+        for v in [
+            &*line as &NSView,
+            &name,
+            &details,
+            &changed,
+            &save_all,
+            &photo,
+            &full,
+            &slider,
+        ] {
             bar.addSubview(v);
         }
         view.addSubview(&split);
@@ -196,6 +218,9 @@ impl Browser {
             line,
             name,
             details,
+            changed,
+            save_all,
+            size: std::cell::Cell::new(NSSize::ZERO),
             search,
             sort,
             order,
@@ -225,8 +250,20 @@ impl Browser {
         let photo = full - 6.0 - self.photo.frame().size.width;
         self.full.setFrameOrigin(NSPoint::new(full, 6.0));
         self.photo.setFrameOrigin(NSPoint::new(photo, 6.0));
-        self.name.setFrame(rect(14.0, 5.0, photo - 30.0, 18.0));
-        self.details.setFrame(rect(14.0, 23.0, photo - 30.0, 16.0));
+        self.size.set(s);
+        // How many photos are changed takes a part of the place for the name.
+        let mut end = photo;
+        if !self.changed.isHidden() {
+            let b = self.save_all.frame().size.width;
+            let w = self.changed.cell().map_or(0.0, |c| c.cellSize().width.ceil());
+            end = photo - 6.0 - b;
+            self.save_all.setFrameOrigin(NSPoint::new(end, 6.0));
+            end -= w + 6.0;
+            self.changed.setFrame(rect(end, 13.0, w, 18.0));
+        }
+        self.name.setFrame(rect(14.0, 5.0, (end - 30.0).max(0.0), 18.0));
+        self.details
+            .setFrame(rect(14.0, 23.0, (end - 30.0).max(0.0), 16.0));
         self.empty
             .setFrame(rect(240.0, s.height / 2.0 - 40.0, s.width - 250.0, 24.0));
     }
@@ -257,6 +294,22 @@ impl Browser {
         set_text(&self.details, details);
         // The end may not fit.
         super::tip::set_tip(&self.details, details);
+    }
+
+    /// Photos of the folder with changes that are not saved.
+    pub fn set_changed(&self, count: usize) {
+        let text = if count == 0 {
+            String::new()
+        } else {
+            fill(tr().edited_count, &[("count", &count)])
+        };
+        if self.changed.stringValue().to_string() == text {
+            return;
+        }
+        set_text(&self.changed, &text);
+        self.changed.setHidden(count == 0);
+        self.save_all.setHidden(count == 0);
+        self.layout(self.size.get());
     }
 
     pub fn set_arrangement(&self, a: &Arrangement) {

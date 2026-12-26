@@ -176,6 +176,24 @@ pub fn trash(p: &Path) -> Result<Trashed, String> {
     Ok(Trashed::new(p.to_path_buf(), place))
 }
 
+/// Fails when there already is something with the new name.
+pub fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    let c = |p: &Path| CString::new(p.as_os_str().as_bytes()).map_err(std::io::Error::other);
+    let (a, b) = (c(from)?, c(to)?);
+    if unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_EXCL) } == 0 {
+        return Ok(());
+    }
+    let e = std::io::Error::last_os_error();
+    if e.raw_os_error() != Some(libc::ENOTSUP) {
+        return Err(e);
+    }
+    // Disks without this call, for example exFAT.
+    if to.symlink_metadata().is_ok() {
+        return Err(std::io::ErrorKind::AlreadyExists.into());
+    }
+    std::fs::rename(from, to)
+}
+
 /// Puts a file back. Never overwrites another one.
 pub fn restore(t: &Trashed) -> Result<(), String> {
     if !t.is_in_place() {

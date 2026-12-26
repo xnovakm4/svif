@@ -7,11 +7,13 @@ mod files;
 mod gpu;
 mod loader;
 mod marks;
+mod memory;
 mod menu;
 mod retouch;
 mod save;
 #[cfg(feature = "selftest")]
 mod selftest;
+
 mod thumbs;
 mod ui;
 mod vector;

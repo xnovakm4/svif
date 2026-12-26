@@ -234,6 +234,7 @@ impl App {
         self.view_changed(0.0);
         self.refresh_text();
         self.refresh_strip();
+        after(0.0, |a| a.check_files());
     }
 
     /// Another photo is on the screen.

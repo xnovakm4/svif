@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.6.0
+
+- Changes that were not saved are remembered. Svif quits without asking, and the photo is as you left it after the next
+  start, even after a crash. A renamed or moved photo keeps them. Settings → Remember Unsaved Changes turns it off.
+- History of every photo (U): all steps, a click goes back to any of them or forward again, also after a restart and after
+  a copy was saved.
+- The browser and the thumbnails mark changed photos with a dot. The bar below shows how many of them are in the folder.
+- Started without a photo, Svif opens the browser in the last folder. Settings → Open When Started Without a Photo offers
+  also Pictures, a folder you choose, or nothing.
+- Save All (Shift+S) saves copies of all changed photos of the folder at once, next to them or to a folder you choose.
+
 ## 0.5.0
 
 - Retouching: a healing brush that removes spots and scratches by itself, a clone brush and red eyes.

@@ -310,7 +310,7 @@ fn opens(t: &UTType) -> bool {
 }
 
 impl App {
-    fn note(&'static self, title: &str, text: &str) {
+    pub(super) fn note(&'static self, title: &str, text: &str) {
         let a = NSAlert::new(self.mtm);
         a.setMessageText(&NSString::from_str(title));
         a.setInformativeText(&NSString::from_str(text));
@@ -568,7 +568,11 @@ impl App {
             if !ready {
                 return;
             }
-            let agreed = with(|a| a.m.borrow().edits.clone()).unwrap_or_default();
+            let agreed = with(|a| {
+                let m = a.m.borrow();
+                (m.edits.clone(), m.outdated.clone())
+            })
+            .unwrap_or_default();
             let c = NSWorkspaceOpenConfiguration::configuration();
             c.setCreatesNewApplicationInstance(true);
             let done = RcBlock::new(move |_: *mut NSRunningApplication, e: *mut NSError| {
@@ -577,8 +581,12 @@ impl App {
                 on_main(move |a| {
                     if ok {
                         // Changes made while it was starting are asked about again.
-                        if a.m.borrow().saving.is_empty() {
-                            a.m.borrow_mut().edits.retain(|p, e| agreed.get(p) != Some(e));
+                        {
+                            let mut m = a.m.borrow_mut();
+                            if m.saving.is_empty() && m.batch.is_none() {
+                                m.edits.retain(|p, e| agreed.0.get(p) != Some(e));
+                                m.outdated.retain(|p, o| agreed.1.get(p) != Some(o));
+                            }
                         }
                         NSApplication::sharedApplication(a.mtm).terminate(None);
                     } else {

@@ -69,7 +69,14 @@ fn settings(parent: &NSMenu, mtm: MainThreadMarker) {
     rule(&s, mtm);
     plain(&s, tr().blur, Blur);
     plain(&s, tr().update_auto, AutoUpdate);
+    plain(&s, tr().remember_edits, RememberEdits);
     rule(&s, mtm);
+    let start = sub(&s, mtm, tr().start_in);
+    plain(&start, tr().start_last, StartLast);
+    plain(&start, tr().start_pictures, StartPictures);
+    plain(&start, &start_folder_name(None), StartFolder);
+    rule(&start, mtm);
+    plain(&start, tr().start_nothing, StartNothing);
     languages(&s, mtm);
     rule(&s, mtm);
     plain(&s, tr().settings_file, SettingsFile);
@@ -234,6 +241,7 @@ pub fn main_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
     let edit = sub(&bar, mtm, tr().menu_edit);
     add(&edit, tr().undo, Undo, "z", CMD);
     add(&edit, tr().redo, Redo, "z", CMD | NSEventModifierFlags::Shift);
+    plain(&edit, tr().history, History);
     rule(&edit, mtm);
     add(&edit, tr().copy, Copy, "c", CMD);
     add(
@@ -248,6 +256,13 @@ pub fn main_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
     changes(&edit);
     rule(&edit, mtm);
     add(&edit, &more(tr().save_copy), Save, "s", CMD);
+    add(
+        &edit,
+        &more(tr().save_all),
+        SaveAll,
+        "s",
+        CMD | NSEventModifierFlags::Shift,
+    );
     plain(&edit, tr().revert, Revert);
 
     let view = sub(&bar, mtm, tr().menu_view);
@@ -283,6 +298,14 @@ pub fn main_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
     bar
 }
 
+/// The command that chooses the folder, with the one that is chosen now.
+pub fn start_folder_name(chosen: Option<&str>) -> String {
+    match chosen {
+        Some(f) => more(&fill(tr().start_folder_is, &[("folder", &f)])),
+        None => more(tr().start_folder),
+    }
+}
+
 /// The name of the command, or the new version when one is known.
 pub fn update_name(new: Option<&str>) -> String {
     match new {
@@ -308,7 +331,15 @@ pub fn context_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
     plain(&m, tr().lock_zoom, Lock);
     rule(&m, mtm);
     changes(&m);
+    plain(&m, tr().history, History);
     add(&m, &more(tr().save_copy), Save, "s", CMD);
+    add(
+        &m,
+        &more(tr().save_all),
+        SaveAll,
+        "s",
+        CMD | NSEventModifierFlags::Shift,
+    );
     plain(&m, tr().revert, Revert);
     rule(&m, mtm);
     plain(&m, tr().slideshow, Slideshow);
