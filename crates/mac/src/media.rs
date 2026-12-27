@@ -204,6 +204,21 @@ impl Stop {
     }
 }
 
+/// A small picture of a video: rows of blue, green, red and one unused byte.
+pub struct Small {
+    pub bytes: Vec<u8>,
+    pub width: usize,
+    pub height: usize,
+    /// Bytes in a row.
+    pub stride: usize,
+}
+
+impl Small {
+    pub fn image(&self) -> Option<CFRetained<CGImage>> {
+        image(&self.bytes, self.width, self.height, self.stride)
+    }
+}
+
 pub enum Item {
     Picture {
         at: f64,
@@ -341,7 +356,7 @@ impl Media {
 
     /// The picture that `next` gave last, made `width` by `height` pixels and then turned
     /// upright.
-    pub fn small_picture(&mut self, width: i32, height: i32) -> Option<CFRetained<CGImage>> {
+    pub fn small_picture(&mut self, width: i32, height: i32) -> Option<Small> {
         let (w, h) = (
             width.clamp(1, MAX_PICTURE) as usize,
             height.clamp(1, MAX_PICTURE) as usize,
@@ -365,8 +380,13 @@ impl Media {
         if r != OK {
             return None;
         }
-        let (bytes, w, h, stride) = turned(bytes, w, h, stride, self.facts.quarters);
-        image(&bytes, w, h, stride)
+        let (bytes, width, height, stride) = turned(bytes, w, h, stride, self.facts.quarters);
+        Some(Small {
+            bytes,
+            width,
+            height,
+            stride,
+        })
     }
 
     /// Goes to the picture that is on screen at `t`, or with `exact` off to the nearest one

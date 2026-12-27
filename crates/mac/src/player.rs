@@ -194,7 +194,7 @@ fn time(t: f64) -> CMTime {
 }
 
 /// Buffers that the system can show without copying them.
-fn pool(w: usize, h: usize, format: u32) -> Option<CFRetained<CVPixelBufferPool>> {
+pub fn pool(w: usize, h: usize, format: u32) -> Option<CFRetained<CVPixelBufferPool>> {
     unsafe {
         let attrs = CFMutableDictionary::<CFString, CFType>::empty();
         attrs.set(

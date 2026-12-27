@@ -28,6 +28,8 @@ pub struct Previewing {
     pictures: u32,
     /// Where in the video the last one is.
     at: f64,
+    /// The last one came from the small video that was kept.
+    kept: bool,
 }
 
 /// Ids of folders do not mix with those of files.
@@ -661,6 +663,7 @@ impl App {
             next: Arc::default(),
             pictures: 0,
             at: 0.0,
+            kept: false,
         });
         after(PREVIEW, move |a| a.start_preview(serial, path));
     }
@@ -673,7 +676,7 @@ impl App {
             return;
         };
         let next = p.next.clone();
-        p.run = crate::preview::Preview::new(path, side, move |picture| {
+        p.run = crate::preview::Preview::new(path, side, self.thumbs.cache(), move |picture| {
             let waiting = next.lock().unwrap_or_else(|e| e.into_inner()).replace(picture);
             // One message for the pictures that come while the main thread is busy.
             if waiting.is_none() {
@@ -693,6 +696,7 @@ impl App {
             };
             p.pictures += 1;
             p.at = picture.at;
+            p.kept = picture.kept;
             (p.id, picture)
         };
         // Whatever forgot to say that the thumbnails are gone.
@@ -726,9 +730,9 @@ impl App {
     }
 
     /// The video that moves, how many pictures of it were shown, where the last one is in it,
-    /// and whether a thumbnail shows it.
+    /// whether a thumbnail shows it, and whether the last picture came from the kept small video.
     #[cfg(feature = "selftest")]
-    pub fn preview_for_test(&self) -> Option<(String, u32, f64, bool)> {
+    pub fn preview_for_test(&self) -> Option<(String, u32, f64, bool, bool)> {
         let p = self.preview.borrow();
         let p = p.as_ref()?;
         let m = self.m.borrow();
@@ -739,7 +743,7 @@ impl App {
             .grid
             .film_for_test()
             .is_some_and(|f| f.0 == p.id && f.1);
-        Some((name, p.pictures, p.at, shown))
+        Some((name, p.pictures, p.at, shown, p.kept))
     }
 
     /// Longer side of thumbnails in pixels, in steps, so that the slider does not decode

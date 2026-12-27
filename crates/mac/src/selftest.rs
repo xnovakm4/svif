@@ -1314,7 +1314,7 @@ fn preview(s: &mut Vec<Step>) {
         2.5
     }));
     s.push(Box::new(|a| {
-        let (name, pictures, at, shown) = a.preview_for_test().unwrap_or_default();
+        let (name, pictures, at, shown, _) = a.preview_for_test().unwrap_or_default();
         check(
             name == "1 long.mp4" && pictures > 20 && shown,
             format!("the marked video moves in its thumbnail: {name}, {pictures} pictures, at {at:.1} s"),
@@ -1324,15 +1324,16 @@ fn preview(s: &mut Vec<Step>) {
         3.0
     }));
     s.push(Box::new(|a| {
-        let (_, pictures, at, _) = a.preview_for_test().unwrap_or_default();
+        let (_, pictures, at, _, kept) = a.preview_for_test().unwrap_or_default();
         let (before, was) = AT.get();
         check(
             pictures > before + 40 && pictures < before + 100,
             format!("at its own speed: {} pictures in 3 s", pictures - before),
         );
+        // The small video kept by a run before is one piece.
         check(
-            (at - was).abs() > 6.0,
-            format!("and from other places of the video: {was:.1} s, then {at:.1} s"),
+            kept || (at - was).abs() > 6.0,
+            format!("and from other places of the video: {was:.1} s, then {at:.1} s, kept {kept}"),
         );
         shoot(a, "moving-on");
         a.hover_for_test(Some(1));
@@ -1347,7 +1348,7 @@ fn preview(s: &mut Vec<Step>) {
         1.5
     }));
     s.push(Box::new(|a| {
-        let (name, pictures, at, shown) = a.preview_for_test().unwrap_or_default();
+        let (name, pictures, at, shown, _) = a.preview_for_test().unwrap_or_default();
         check(
             name == "2 short.mp4" && pictures > 15 && shown,
             format!("then it moves instead: {pictures} pictures, at {at:.1} s"),
@@ -1382,6 +1383,15 @@ fn preview(s: &mut Vec<Step>) {
             name == "2 short.mp4" && pictures > 5,
             format!("the left arrow marks the short video and it moves: {pictures}"),
         );
+        6.5
+    }));
+    s.push(Box::new(|a| {
+        let (_, pictures, at, shown, kept) = a.preview_for_test().unwrap_or_default();
+        check(
+            kept && shown && pictures > 100,
+            format!("after one round it plays from the small video that was kept: at {at:.1} s"),
+        );
+        shoot(a, "kept");
         // Out of the thumbnails.
         key(a, 5, "g", false, false);
         0.6

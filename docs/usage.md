@@ -73,6 +73,10 @@ parts from different places of the video, one after another and then again, with
 seconds plays whole. The video under the mouse comes before the marked one. Nothing moves while Svif is in the
 background.
 
+After a video has moved through all its parts once, they are kept as one small video (640 pixels, about a megabyte)
+together with the thumbnails. From then on only the small one plays. It is removed with the thumbnails: when not used
+for 90 days, when there are too many, or when keeping thumbnails on the disk is turned off.
+
 Videos with high dynamic range are shown without it. AV1 plays only on a Mac that decodes it by itself (M3 and
 newer).
 

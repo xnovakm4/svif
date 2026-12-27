@@ -413,6 +413,11 @@ impl Thumbs {
         }
     }
 
+    /// Where things are kept between starts, when they are.
+    pub fn cache(&self) -> Option<Arc<Cache>> {
+        self.cache.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     /// Removes what is old or too much. Slow, never on the main thread.
     pub fn clean_cache(&self) {
         let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner()).clone();

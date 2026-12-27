@@ -23,6 +23,10 @@ const KEEP: Duration = Duration::from_secs(90 * 24 * 3600);
 const TOUCH: Duration = Duration::from_secs(24 * 3600);
 /// After so many new thumbnails the limit is checked again.
 const CHECK: u64 = 4000;
+/// The small video of a video is kept under this number, which is no size of a thumbnail.
+const FILM: i32 = 640;
+/// And counts as this many thumbnails when it is decided to look at the size of everything.
+const FILM_COUNTS: u64 = 100;
 const MAGIC: &[u8; 8] = b"SVIFTH01";
 const HEAD: usize = 8 + 8 + 8 + 16 + 4 + 8 + 192 * 4;
 /// A file of the cache is never larger.
@@ -131,6 +135,61 @@ impl Cache {
     fn path(&self, key: &Key, side: i32) -> PathBuf {
         let name = key.file();
         self.dir.join(&name[..2]).join(format!("{name}-{side}"))
+    }
+
+    /// The small video made of a video before, see `preview.rs`.
+    pub fn film(&self, key: &Key) -> Option<PathBuf> {
+        let path = self.path(key, FILM);
+        let m = std::fs::metadata(&path).ok().filter(|m| m.is_file())?;
+        let old = m.modified().ok().and_then(|t| t.elapsed().ok());
+        if old.is_some_and(|o| o > TOUCH)
+            && let Ok(f) = std::fs::File::options().write(true).open(&path)
+        {
+            let _ = f.set_modified(SystemTime::now());
+        }
+        Some(path)
+    }
+
+    /// A place to write the small video of a video to. Nothing is there yet.
+    pub fn film_part(&self, key: &Key) -> Option<PathBuf> {
+        if self.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        let path = self.path(key, FILM);
+        let folder = path.parent()?;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(folder)
+            .ok()?;
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed) as u32;
+        let part = folder.join(format!("{}-{FILM}.{}.{n}.tmp", key.file(), std::process::id()));
+        let _ = std::fs::remove_file(&part);
+        Some(part)
+    }
+
+    /// Keeps what was written to the place from `film_part`. Where it is now.
+    pub fn keep_film(&self, key: &Key, part: &Path) -> Option<PathBuf> {
+        use std::os::unix::fs::PermissionsExt;
+        let path = self.path(key, FILM);
+        let kept = std::fs::set_permissions(part, std::fs::Permissions::from_mode(0o600))
+            .and_then(|_| std::fs::rename(part, &path))
+            .is_ok();
+        if !kept {
+            let _ = std::fs::remove_file(part);
+            return None;
+        }
+        if self.closed.load(Ordering::Acquire) {
+            let _ = std::fs::remove_file(&path);
+            return None;
+        }
+        // As large as many thumbnails.
+        let before = self.written.fetch_add(FILM_COUNTS, Ordering::Relaxed);
+        if before / CHECK != (before + FILM_COUNTS) / CHECK {
+            self.clean();
+        }
+        Some(path)
     }
 
     /// The thumbnail of this size, when it was made before.
