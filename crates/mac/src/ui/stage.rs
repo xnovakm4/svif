@@ -29,6 +29,16 @@ define_class!(
         fn can_be_main(&self) -> bool {
             true
         }
+        #[unsafe(method(becomeKeyWindow))]
+        fn became_key(&self) {
+            unsafe { msg_send![super(self), becomeKeyWindow] }
+            app::with(|a| a.key_changed());
+        }
+        #[unsafe(method(resignKeyWindow))]
+        fn resigned_key(&self) {
+            unsafe { msg_send![super(self), resignKeyWindow] }
+            app::with(|a| a.key_changed());
+        }
         /// Whatever is pressed, its help has served.
         #[unsafe(method(sendEvent:))]
         fn send(&self, e: &NSEvent) {

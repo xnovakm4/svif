@@ -11,6 +11,7 @@ mod media;
 mod memory;
 mod menu;
 mod player;
+mod preview;
 mod retouch;
 mod save;
 #[cfg(feature = "selftest")]

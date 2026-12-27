@@ -12,8 +12,14 @@ const REPOSITORY: &str = "https://github.com/xnovakm4/svif";
 /// The only group whose name has to be translated.
 const RAW: &str = "RAW";
 
-/// Kinds of files offered in the question, with the extensions that belong to them.
-const GROUPS: [(&str, &[&str]); 10] = [
+/// Videos among `GROUPS` start here.
+const VIDEOS: usize = 10;
+/// Rows of the question.
+const ROWS: usize = 5;
+
+/// Kinds of files offered in the question, with the extensions that belong to them. Pictures
+/// first, then videos.
+const GROUPS: [(&str, &[&str]); 14] = [
     ("JPEG", &["jpg"]),
     ("HEIC, HEIF", &["heic", "heif", "heics"]),
     ("PNG", &["png"]),
@@ -30,6 +36,10 @@ const GROUPS: [(&str, &[&str]); 10] = [
     ("Photoshop (PSD)", &["psd"]),
     ("SVG", &["svg"]),
     ("PDF, Illustrator", &["pdf", "ai"]),
+    ("MP4, MOV", &["mp4", "m4v", "mov"]),
+    ("AVI, MKV, WebM", &["avi", "mkv", "webm"]),
+    ("MPEG", &["mpg", "mpeg", "vob", "mts", "m2ts"]),
+    ("WMV, FLV, 3GP", &["wmv", "asf", "flv", "f4v", "3gp", "3g2"]),
 ];
 
 /// The bundle this program runs from. None for a bare executable.
@@ -310,6 +320,32 @@ fn types(extensions: &[&str]) -> Vec<Retained<UTType>> {
         }
     }
     v
+}
+
+/// Videos that QuickTime Player plays.
+const QUICKTIME: [&str; 6] = [
+    "public.mpeg-4",
+    "com.apple.quicktime-movie",
+    "com.apple.m4v-video",
+    "public.3gpp",
+    "public.3gpp2",
+    "public.mpeg",
+];
+
+/// The application that gets a kind of video when Svif gives it up: QuickTime Player for what
+/// it plays, otherwise another player that is installed.
+fn player(identifier: &str) -> Option<Retained<NSURL>> {
+    let w = NSWorkspace::sharedWorkspace();
+    let quicktime = w.URLForApplicationWithBundleIdentifier(ns_string!("com.apple.QuickTimePlayerX"));
+    if QUICKTIME.contains(&identifier) {
+        return quicktime;
+    }
+    let t = UTType::typeWithIdentifier(&NSString::from_str(identifier))?;
+    let other = w.URLsForApplicationsToOpenContentType(&t).into_iter().find(|u| {
+        let id = files::path(u).and_then(|p| self::identifier(&p));
+        id.is_some_and(|i| i != ID && i != "com.apple.QuickTimePlayerX")
+    });
+    other.or(quicktime)
 }
 
 fn opens(t: &UTType) -> bool {
@@ -629,7 +665,8 @@ impl App {
         if !cfg!(feature = "selftest") && !bundle().is_some_and(|p| is_installed(&p)) {
             return self.note(tr().types_install_first, tr().types_install_note);
         }
-        let view = ui::widgets::Plain::new(self.mtm, ui::rect(0.0, 0.0, 380.0, 134.0));
+        let columns = GROUPS.len().div_ceil(ROWS) as f64;
+        let view = ui::widgets::Plain::new(self.mtm, ui::rect(0.0, 0.0, columns * 190.0, 176.0));
         let mut boxes = vec![];
         for (i, (name, extensions)) in GROUPS.iter().enumerate() {
             let types: Vec<(Retained<UTType>, bool)> = types(extensions)
@@ -659,14 +696,36 @@ impl App {
             b.setAllowsMixedState(state == NSControlStateValueMixed);
             b.setState(state);
             b.setFrame(ui::rect(
-                (i / 5) as f64 * 200.0,
-                (i % 5) as f64 * 27.0,
-                190.0,
+                (i / ROWS) as f64 * 190.0,
+                (i % ROWS) as f64 * 27.0,
+                180.0,
                 22.0,
             ));
             view.addSubview(&b);
-            boxes.push((b, types));
+            boxes.push((b, types, i >= VIDEOS));
         }
+        // Everything of a kind at once.
+        let mut x = 0.0;
+        for (tag, text) in [tr().types_all_pictures, tr().types_all_videos, tr().types_none]
+            .into_iter()
+            .enumerate()
+        {
+            let b = unsafe {
+                NSButton::buttonWithTitle_target_action(
+                    &ns(text),
+                    Some(target(self.mtm)),
+                    Some(sel!(svifTypesAll:)),
+                    self.mtm,
+                )
+            };
+            b.setTag(tag as isize);
+            b.sizeToFit();
+            let w = b.frame().size.width;
+            b.setFrame(ui::rect(x - 6.0, 144.0, w, 32.0));
+            x += w + 2.0;
+            view.addSubview(&b);
+        }
+        *self.type_boxes.borrow_mut() = boxes.iter().map(|b| (b.0.clone(), b.2)).collect();
         let a = NSAlert::new(self.mtm);
         a.setMessageText(&ns(tr().types_question));
         a.setInformativeText(&ns(tr().types_note));
@@ -675,17 +734,18 @@ impl App {
         a.addButtonWithTitle(&ns(tr().cancel))
             .setKeyEquivalent(ns_string!("\u{1b}"));
         self.sheet(&a, move |i| {
+            with(|a| a.type_boxes.borrow_mut().clear());
             if i != 0 {
                 return;
             }
             // Only what the user really switched.
-            let todo: Vec<(String, bool)> = boxes
+            let todo: Vec<(String, bool, bool)> = boxes
                 .iter()
-                .filter(|(b, _)| b.state() != NSControlStateValueMixed)
-                .flat_map(|(b, types)| {
+                .filter(|(b, ..)| b.state() != NSControlStateValueMixed)
+                .flat_map(|(b, types, video)| {
                     let on = b.state() == NSControlStateValueOn;
                     let other = types.iter().filter(move |t| t.1 != on);
-                    other.map(move |t| (t.0.identifier().to_string(), on))
+                    other.map(move |t| (t.0.identifier().to_string(), on, *video))
                 })
                 .collect();
             if !todo.is_empty() {
@@ -694,9 +754,33 @@ impl App {
         });
     }
 
-    /// One after another, because the system may ask about each of them.
-    fn assign(&'static self, mut todo: Vec<(String, bool)>, failed: usize) {
-        let Some((t, on)) = todo.pop() else {
+    /// A button below the kinds of files: 0 turns all pictures on, 1 all videos, 2 everything
+    /// off.
+    pub fn choose_types(&self, button: isize) {
+        for (b, video) in self.type_boxes.borrow().iter() {
+            let state = match button {
+                0 if !video => NSControlStateValueOn,
+                1 if *video => NSControlStateValueOn,
+                2 => NSControlStateValueOff,
+                _ => continue,
+            };
+            b.setAllowsMixedState(false);
+            b.setState(state);
+        }
+    }
+
+    /// The names of the kinds that are turned on in the question.
+    #[cfg(feature = "selftest")]
+    pub fn types_for_test(&self) -> Vec<String> {
+        let on = |b: &&(Retained<NSButton>, bool)| b.0.state() == NSControlStateValueOn;
+        let boxes = self.type_boxes.borrow();
+        boxes.iter().filter(on).map(|b| b.0.title().to_string()).collect()
+    }
+
+    /// One after another, because the system may ask about each of them. The last field says
+    /// a video.
+    fn assign(&'static self, mut todo: Vec<(String, bool, bool)>, failed: usize) {
+        let Some((t, on, video)) = todo.pop() else {
             return self.message(
                 &if failed == 0 {
                     tr().types_done.to_string()
@@ -710,7 +794,12 @@ impl App {
         let app = if on {
             bundle().and_then(|p| files::url(&p))
         } else {
-            w.URLForApplicationWithBundleIdentifier(ns_string!("com.apple.Preview"))
+            // What opens them on a new Mac.
+            if video {
+                player(&t)
+            } else {
+                w.URLForApplicationWithBundleIdentifier(ns_string!("com.apple.Preview"))
+            }
         };
         let (Some(app), Some(t)) = (app, UTType::typeWithIdentifier(&NSString::from_str(&t))) else {
             return self.assign(todo, failed + 1);

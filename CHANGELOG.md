@@ -6,6 +6,11 @@
   thumbnail, and play with sound after P or a click on the round button. A bar shows the place and the loudness; Space
   pauses, the arrows jump by 5 seconds and change the loudness, M turns the sound off. The window with folders can show
   only videos. Videos cannot be edited.
+- In the window with folders a video moves in its thumbnail while it is marked or the mouse is over it: short parts
+  from several places of the video, without sound.
+- Svif > File Types offers videos too, and has buttons that turn on all pictures, all videos, or turn everything off.
+  A video that is turned off goes to QuickTime Player, or to another player when QuickTime Player
+  cannot play it.
 - A `.mov` or `.mp4` that is the video of a photo of the same name is no longer listed as a file of its own.
 - Svif now contains libraries of the FFmpeg project under the LGPLv2.1, as separate files that can be replaced. Their
   license and the way they were built are in the application, their source is attached to the release. See

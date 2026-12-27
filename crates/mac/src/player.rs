@@ -811,9 +811,11 @@ mod tests {
             p.seek(0.0, true);
             wait(0.5);
             let g = p.position();
-            // The one whose pictures begin late goes back to its first picture.
+            // The one whose pictures begin late goes back to its first picture, and an MPEG
+            // stream to the second picture that needs no other.
+            let program = [".mpg", ".vob", ".ts"].iter().any(|e| name.ends_with(e));
             assert!(
-                g > 0.15 && (g < 0.9 || name.starts_with("late")),
+                g > 0.15 && (g < 0.9 || name.starts_with("late") || program && g < 1.4),
                 "{name}: {g} after the second start"
             );
             println!(

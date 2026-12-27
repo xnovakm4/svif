@@ -309,12 +309,19 @@ pub struct App {
     watcher: RefCell<Option<notify::RecommendedWatcher>>,
     settings: PathBuf,
     playing: RefCell<Option<edits::Playing>>,
+    /// The video that moves in its thumbnail.
+    preview: RefCell<Option<browse::Previewing>>,
+    previews: Cell<u64>,
+    /// The thumbnail under the mouse.
+    hover: Cell<Option<FileId>>,
     /// The loudness of videos changed and is not in the settings yet.
     film_sound_changed: Cell<bool>,
     /// Keeps the display on during the slideshow.
     awake: RefCell<Option<Retained<ProtocolObject<dyn NSObjectProtocol>>>>,
     /// Applications in the menu that is open.
     apps: RefCell<Vec<PathBuf>>,
+    /// Kinds of files in the open question about them, videos marked.
+    type_boxes: RefCell<Vec<(Retained<NSButton>, bool)>>,
     /// Requests to copy the image, only the last one counts.
     copies: Cell<u32>,
     /// The last change of the window, and how many movements of the mouse came since then.
@@ -575,9 +582,13 @@ impl App {
             watcher: RefCell::new(None),
             settings,
             playing: RefCell::new(None),
+            preview: RefCell::new(None),
+            previews: Cell::new(0),
+            hover: Cell::new(None),
             film_sound_changed: Cell::new(false),
             awake: RefCell::new(None),
             apps: RefCell::new(vec![]),
+            type_boxes: RefCell::new(vec![]),
             copies: Cell::new(0),
             moves: Cell::new((0.0, 0)),
             look: Cell::new(None),
@@ -3215,9 +3226,20 @@ impl App {
     }
 
     /// Nobody sees the window any more.
+    /// The window got the keyboard or lost it, perhaps in the middle of something else.
+    pub fn key_changed(&'static self) {
+        after(0.05, |a| {
+            if !a.has_keyboard() {
+                a.look_under(None);
+            }
+            a.sync_preview();
+        });
+    }
+
     pub fn out_of_sight(&'static self) {
         self.stop_slides();
         self.stop_video();
+        self.sync_preview();
     }
 
     fn look(&'static self) {
@@ -3288,6 +3310,7 @@ impl App {
             self.moves.set((since, n.saturating_add(1)));
         }
         self.hover_tip(self.at(e));
+        self.look_under(Some(self.at(e)));
         self.stir_film();
         self.pointer_at(e.timestamp(), self.at(e), NSEvent::pressedMouseButtons() != 0);
         self.ui
@@ -3337,6 +3360,7 @@ impl App {
             self.sync_panels();
         }
         self.draw_studio();
+        self.look_under(None);
         self.ui.top.strip.set_hover(None);
         self.ui.tip.leave(now());
         self.arm();
@@ -3650,7 +3674,10 @@ define_class!(
         #[unsafe(method(applicationDidBecomeActive:))]
         fn active(&self, _n: &NSNotification) {
             // Opening a file activates first and hands the file over a moment later.
-            with(|a| a.apply_blur());
+            with(|a| {
+                a.apply_blur();
+                a.sync_preview();
+            });
             after(0.1, |a| {
                 if a.m.borrow().visible {
                     a.look_for_mouse();
@@ -3675,7 +3702,11 @@ define_class!(
 
         #[unsafe(method(applicationDidResignActive:))]
         fn inactive(&self, _n: &NSNotification) {
-            with(|a| a.cancel_input());
+            with(|a| {
+                a.cancel_input();
+                a.look_under(None);
+                a.sync_preview();
+            });
         }
 
         #[unsafe(method(applicationDidHide:))]
@@ -3807,6 +3838,12 @@ define_class!(
             if !found {
                 with(|a| a.hud(tr().no_licenses));
             }
+        }
+
+        #[unsafe(method(svifTypesAll:))]
+        fn types_all(&self, sender: &NSButton) {
+            let tag = sender.tag();
+            with(|a| a.choose_types(tag));
         }
 
         #[unsafe(method(svifOpenWith:))]

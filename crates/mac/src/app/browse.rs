@@ -11,6 +11,25 @@ const PREPARE: f64 = 0.25;
 /// And after this one its details are read.
 const DETAILS: f64 = 0.06;
 
+/// A video starts to move this long after it is marked or the mouse comes over it, so that
+/// nothing is opened for the ones that are only passed.
+const PREVIEW: f64 = 0.3;
+/// The longest side of its pictures.
+const PREVIEW_SIDE: f64 = 1024.0;
+
+/// A video playing in its thumbnail.
+pub struct Previewing {
+    id: FileId,
+    serial: u64,
+    /// None until it has waited.
+    run: Option<crate::preview::Preview>,
+    /// The picture that waits to be shown. Older ones are not worth it.
+    next: Arc<Mutex<Option<crate::preview::Picture>>>,
+    pictures: u32,
+    /// Where in the video the last one is.
+    at: f64,
+}
+
 /// Ids of folders do not mix with those of files.
 const FOLDER_IDS: FileId = 1 << 63;
 
@@ -344,6 +363,7 @@ impl App {
     pub(super) fn sync_browser(&'static self) {
         let on = self.m.borrow().grid;
         self.stop_video();
+        self.sync_preview();
         // Hiding a view with the cursor would leave the keyboard nowhere.
         self.focus_photos();
         self.ui.browser.view.setHidden(!on);
@@ -517,6 +537,7 @@ impl App {
         };
         self.ui.browser.grid.set_current(i, !self.calm.get());
         self.grid_moved();
+        self.sync_preview();
         // Not for every photo while an arrow is held.
         after(DETAILS, move |a| {
             let same = photo && a.m.borrow().grid && a.m.borrow().tile() == i;
@@ -585,6 +606,140 @@ impl App {
         self.ui.browser.grid.layout_tiles();
         self.request_thumbs();
         self.thumbs_ready();
+        // Another thumbnail may have come under the mouse.
+        self.look_under(self.cursor_place(true));
+        self.sync_preview();
+    }
+
+    // ---- A video that moves in its thumbnail -----------------------------------------------
+
+    /// The mouse is at this place of the window, or not over it.
+    pub(super) fn look_under(&'static self, p: Option<Point>) {
+        let id = p.filter(|_| self.m.borrow().grid).and_then(|p| {
+            let p = self.ui.stage.convertPoint_toView(NSPoint::new(p.x, p.y), None);
+            self.ui.browser.grid.item_under(p)
+        });
+        if self.hover.replace(id) != id {
+            self.sync_preview();
+        }
+    }
+
+    /// The video that is to move: the one under the mouse, otherwise the marked one.
+    fn preview_wanted(&self) -> Option<(FileId, PathBuf)> {
+        let m = self.m.borrow();
+        if !m.grid || !m.visible || !self.has_keyboard() {
+            return None;
+        }
+        let video = |e: &&svif_core::list::Entry| svif_core::list::is_video(e.path());
+        let under = self
+            .hover
+            .get()
+            .and_then(|id| m.list.entries().iter().find(|e| e.id == id));
+        let marked = m.list.current().filter(|_| m.marked().is_none());
+        let e = under.filter(video).or(marked.filter(video))?;
+        self.ui
+            .browser
+            .grid
+            .shows(e.id)
+            .then(|| (e.id, e.file.path.clone()))
+    }
+
+    /// Starts and ends the moving video as the mouse, the mark and the window are now.
+    pub(super) fn sync_preview(&'static self) {
+        let want = self.preview_wanted();
+        if self.preview.borrow().as_ref().map(|p| p.id) == want.as_ref().map(|w| w.0) {
+            return;
+        }
+        self.end_preview();
+        let Some((id, path)) = want else { return };
+        let serial = self.previews.get() + 1;
+        self.previews.set(serial);
+        *self.preview.borrow_mut() = Some(Previewing {
+            id,
+            serial,
+            run: None,
+            next: Arc::default(),
+            pictures: 0,
+            at: 0.0,
+        });
+        after(PREVIEW, move |a| a.start_preview(serial, path));
+    }
+
+    fn start_preview(&'static self, serial: u64, path: PathBuf) {
+        let scale = self.ui.window.backingScaleFactor();
+        let side = (self.ui.browser.grid.picture_side() * scale).clamp(64.0, PREVIEW_SIDE) as i32;
+        let mut p = self.preview.borrow_mut();
+        let Some(p) = p.as_mut().filter(|p| p.serial == serial && p.run.is_none()) else {
+            return;
+        };
+        let next = p.next.clone();
+        p.run = crate::preview::Preview::new(path, side, move |picture| {
+            let waiting = next.lock().unwrap_or_else(|e| e.into_inner()).replace(picture);
+            // One message for the pictures that come while the main thread is busy.
+            if waiting.is_none() {
+                on_main(move |a| a.preview_picture(serial));
+            }
+        });
+    }
+
+    fn preview_picture(&'static self, serial: u64) {
+        let picture = {
+            let mut p = self.preview.borrow_mut();
+            let Some(p) = p.as_mut().filter(|p| p.serial == serial) else {
+                return;
+            };
+            let Some(picture) = p.next.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+                return;
+            };
+            p.pictures += 1;
+            p.at = picture.at;
+            (p.id, picture)
+        };
+        // Whatever forgot to say that the thumbnails are gone.
+        if !self.m.borrow().grid {
+            return self.end_preview();
+        }
+        self.ui.browser.grid.show_film(picture.0, &picture.1.image);
+    }
+
+    fn end_preview(&self) {
+        // Dropped outside of the borrow: it tells the thread to stop.
+        let p = self.preview.borrow_mut().take();
+        if p.is_some() {
+            self.ui.browser.grid.end_film();
+        }
+    }
+
+    /// Puts the mouse over the thumbnail of a file, or away.
+    #[cfg(feature = "selftest")]
+    pub fn hover_for_test(&'static self, file: Option<usize>) {
+        let p = file.map(|i| {
+            let p = self
+                .ui
+                .browser
+                .grid
+                .middle_for_test(self.m.borrow().folders.len() + i);
+            ui::point(self.ui.stage.convertPoint_fromView(p, None))
+        });
+        crate::selftest::CURSOR.set(p);
+        self.look_under(p);
+    }
+
+    /// The video that moves, how many pictures of it were shown, where the last one is in it,
+    /// and whether a thumbnail shows it.
+    #[cfg(feature = "selftest")]
+    pub fn preview_for_test(&self) -> Option<(String, u32, f64, bool)> {
+        let p = self.preview.borrow();
+        let p = p.as_ref()?;
+        let m = self.m.borrow();
+        let name = m.list.entries().iter().find(|e| e.id == p.id)?.name();
+        let shown = self
+            .ui
+            .browser
+            .grid
+            .film_for_test()
+            .is_some_and(|f| f.0 == p.id && f.1);
+        Some((name, p.pictures, p.at, shown))
     }
 
     /// Longer side of thumbnails in pixels, in steps, so that the slider does not decode

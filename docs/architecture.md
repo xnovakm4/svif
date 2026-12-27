@@ -22,6 +22,8 @@
   AppKit call that may come back to the application.
 - `app/edits.rs` changes photos, saves copies and plays videos. `app/browse.rs` is the window with folders,
   `app/setup.rs` installs, updates and assigns file types.
+- `preview.rs` decodes the video that moves in its thumbnail, on a thread of its own. `app/browse.rs` decides which
+  video that is and hands its pictures to `ui/grid.rs`.
 - `core/update.rs` decides when to ask for a new version and when to offer it. `app/setup.rs` asks, remembers and shows it.
 - `core/history.rs` has the steps of one photo and their text format. `app/history.rs` goes back and forth and decides
   what belongs to which file, `memory.rs` reads and writes the records. `Model::edits` always hold the present

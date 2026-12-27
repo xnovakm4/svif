@@ -68,6 +68,11 @@ another file. A video can be made larger and moved like a photo, it cannot be ed
 folders can show only videos. A `.mov` or `.mp4` that belongs to a photo of the same name is not listed, it is the
 video of that photo.
 
+In the window with folders a video moves in its thumbnail while it is marked, or while the mouse is over it: six short
+parts from different places of the video, one after another and then again, without sound. A video shorter than twelve
+seconds plays whole. The video under the mouse comes before the marked one. Nothing moves while Svif is in the
+background.
+
 Videos with high dynamic range are shown without it. AV1 plays only on a Mac that decodes it by itself (M3 and
 newer).
 

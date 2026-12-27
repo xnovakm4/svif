@@ -81,8 +81,10 @@ const OK: i32 = 0;
 const END: i32 = 1;
 const ERR_SEEK: i32 = -9;
 const NO_AUDIO: u32 = 1;
+const HARDWARE: u32 = 2;
 const EXACT: u32 = 1;
 const KIND_VIDEO: i32 = 1;
+const BGRA: i32 = 0;
 const NV12: i32 = 1;
 
 unsafe extern "C" {
@@ -219,13 +221,23 @@ pub const RATE: i32 = 48000;
 
 impl Media {
     pub fn open(path: &Path, sound: bool) -> Result<Media, String> {
+        Media::open_with(path, if sound { 0 } else { NO_AUDIO }, 0)
+    }
+
+    /// For small pictures in a hurry: without sound, decoded by the chip where it can, and
+    /// otherwise by a few threads only, which keep fewer large pictures waiting.
+    pub fn open_light(path: &Path) -> Result<Media, String> {
+        Media::open_with(path, NO_AUDIO | HARDWARE, 4)
+    }
+
+    fn open_with(path: &Path, flags: u32, threads: i32) -> Result<Media, String> {
         quiet();
         let c = c_path(path).ok_or("a name with a zero byte")?;
         let options = SvifOpenOptions {
             struct_size: size_of::<SvifOpenOptions>() as u32,
-            flags: if sound { 0 } else { NO_AUDIO },
+            flags,
             audio_rate: RATE,
-            threads: 0,
+            threads,
             max_side: 0,
             reserved: 0,
             format_allowlist: std::ptr::null(),
@@ -327,6 +339,36 @@ impl Media {
         r == OK
     }
 
+    /// The picture that `next` gave last, made `width` by `height` pixels and then turned
+    /// upright.
+    pub fn small_picture(&mut self, width: i32, height: i32) -> Option<CFRetained<CGImage>> {
+        let (w, h) = (
+            width.clamp(1, MAX_PICTURE) as usize,
+            height.clamp(1, MAX_PICTURE) as usize,
+        );
+        // Rows of this length are written without a copy in between.
+        let stride = (w * 4).next_multiple_of(64);
+        let mut bytes = vec![0u8; stride * h];
+        let planes = [bytes.as_mut_ptr(), std::ptr::null_mut()];
+        let (strides, caps) = ([stride as i32, 0], [bytes.len(), 0]);
+        let r = unsafe {
+            svif_video_convert(
+                self.handle.0.as_ptr(),
+                BGRA,
+                w as i32,
+                h as i32,
+                planes.as_ptr(),
+                strides.as_ptr(),
+                caps.as_ptr(),
+            )
+        };
+        if r != OK {
+            return None;
+        }
+        let (bytes, w, h, stride) = turned(bytes, w, h, stride, self.facts.quarters);
+        image(&bytes, w, h, stride)
+    }
+
     /// Goes to the picture that is on screen at `t`, or with `exact` off to the nearest one
     /// before it that needs no other. The time of the picture that comes next, None when there
     /// is nothing there.
@@ -360,34 +402,64 @@ pub fn picture(path: &Path, side: i32) -> Option<CFRetained<CGImage>> {
         return None;
     }
     let mut t = unsafe { t.assume_init() };
-    let image = (|| {
+    let picture = (|| {
         let (w, h, stride) = (t.width as usize, t.height as usize, t.stride as usize);
         if t.bgra.is_null() || w == 0 || h == 0 || stride < w * 4 {
             return None;
         }
         let bytes = unsafe { std::slice::from_raw_parts(t.bgra, stride * h) };
-        let provider = CGDataProvider::with_cf_data(Some(&CFData::from_bytes(bytes)))?;
-        let space = unsafe { CGColorSpace::with_name(Some(kCGColorSpaceITUR_709)) }?;
-        // Blue comes first in the memory, and the fourth byte is not used.
-        let info = CGBitmapInfo(CGImageAlphaInfo::NoneSkipFirst.0 | CGImageByteOrderInfo::Order32Little.0);
-        unsafe {
-            CGImage::new(
-                w,
-                h,
-                8,
-                32,
-                stride,
-                Some(&space),
-                info,
-                Some(&provider),
-                std::ptr::null(),
-                true,
-                CGColorRenderingIntent::RenderingIntentDefault,
-            )
-        }
+        image(bytes, w, h, stride)
     })();
     unsafe { svif_thumbnail_free(&mut t) };
-    image
+    picture
+}
+
+/// A picture of rows of blue, green, red and one unused byte.
+fn image(bytes: &[u8], w: usize, h: usize, stride: usize) -> Option<CFRetained<CGImage>> {
+    if w == 0 || h == 0 || stride < w * 4 || bytes.len() < stride * h {
+        return None;
+    }
+    let provider = CGDataProvider::with_cf_data(Some(&CFData::from_bytes(&bytes[..stride * h])))?;
+    let space = unsafe { CGColorSpace::with_name(Some(kCGColorSpaceITUR_709)) }?;
+    // Blue comes first in the memory, and the fourth byte is not used.
+    let info = CGBitmapInfo(CGImageAlphaInfo::NoneSkipFirst.0 | CGImageByteOrderInfo::Order32Little.0);
+    unsafe {
+        CGImage::new(
+            w,
+            h,
+            8,
+            32,
+            stride,
+            Some(&space),
+            info,
+            Some(&provider),
+            std::ptr::null(),
+            true,
+            CGColorRenderingIntent::RenderingIntentDefault,
+        )
+    }
+}
+
+/// The picture turned by quarter turns clockwise: bytes, width, height, length of a row.
+fn turned(bytes: Vec<u8>, w: usize, h: usize, stride: usize, quarters: u8) -> (Vec<u8>, usize, usize, usize) {
+    let quarters = quarters % 4;
+    if quarters == 0 {
+        return (bytes, w, h, stride);
+    }
+    let (tw, th) = if quarters == 2 { (w, h) } else { (h, w) };
+    let mut out = vec![0u8; tw * th * 4];
+    for y in 0..th {
+        for x in 0..tw {
+            let (sx, sy) = match quarters {
+                1 => (y, h - 1 - x),
+                2 => (w - 1 - x, h - 1 - y),
+                _ => (w - 1 - y, x),
+            };
+            let (from, to) = (sy * stride + sx * 4, (y * tw + x) * 4);
+            out[to..to + 4].copy_from_slice(&bytes[from..from + 4]);
+        }
+    }
+    (out, tw, th, tw * 4)
 }
 
 const _: () = {
@@ -401,6 +473,26 @@ const _: () = {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pictures_turn() {
+        // Two by one: A B. With a row longer than the picture.
+        let (a, b) = ([1u8, 1, 1, 1], [2u8, 2, 2, 2]);
+        let mut bytes = vec![0u8; 12];
+        bytes[..4].copy_from_slice(&a);
+        bytes[4..8].copy_from_slice(&b);
+        let (once, w, h, stride) = turned(bytes.clone(), 2, 1, 12, 1);
+        // A on top, B below it.
+        assert_eq!((w, h, stride), (1, 2, 4));
+        assert_eq!(once, [a, b].concat());
+        let (twice, w, h, _) = turned(bytes.clone(), 2, 1, 12, 2);
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(twice, [b, a].concat());
+        let (thrice, w, h, _) = turned(bytes.clone(), 2, 1, 12, 3);
+        assert_eq!((w, h), (1, 2));
+        assert_eq!(thrice, [b, a].concat());
+        assert_eq!(turned(bytes.clone(), 2, 1, 12, 0).0, bytes);
+    }
 
     /// `SVIF_CLIPS=folder cargo test -p svif clips_play -- --ignored --nocapture`
     #[test]

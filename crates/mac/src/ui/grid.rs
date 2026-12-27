@@ -9,6 +9,7 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::*;
+use objc2_core_graphics::CGImage;
 use objc2_foundation::*;
 use objc2_quartz_core::*;
 use std::cell::{Cell, RefCell};
@@ -44,6 +45,8 @@ pub struct GridState {
     tiles: RefCell<HashMap<FileId, Tile>>,
     current: Cell<usize>,
     busy: Cell<bool>,
+    /// The video that moves, over its thumbnail.
+    film: RefCell<Option<(FileId, Retained<CALayer>)>>,
 }
 
 define_class!(
@@ -271,6 +274,86 @@ impl GridView {
         });
     }
 
+    /// The photo or video under a place of the window. Not a folder.
+    pub fn item_under(&self, in_window: NSPoint) -> Option<FileId> {
+        let p = self.convertPoint_fromView(in_window, None);
+        if !self.mouse_inRect(p, self.visibleRect()) {
+            return None;
+        }
+        let v = self.ivars();
+        let i = v.grid.get().at(point(p))?;
+        v.items.borrow().get(i).filter(|x| !x.folder).map(|x| x.id)
+    }
+
+    /// A part of it is on screen.
+    pub fn shows(&self, id: FileId) -> bool {
+        let seen = self.visibleRect();
+        let tiles = self.ivars().tiles.borrow();
+        tiles.get(&id).is_some_and(|t| {
+            let f = t.outer.frame();
+            f.origin.y < seen.origin.y + seen.size.height && f.origin.y + f.size.height > seen.origin.y
+        })
+    }
+
+    /// The longer side of the picture in a thumbnail, in points.
+    pub fn picture_side(&self) -> f64 {
+        self.ivars().grid.get().side - 10.0
+    }
+
+    /// A picture of a video that plays in its thumbnail.
+    pub fn show_film(&self, id: FileId, image: &CGImage) {
+        let v = self.ivars();
+        let new = v.film.borrow().as_ref().is_none_or(|f| f.0 != id);
+        still(|| {
+            if new {
+                self.end_film();
+                let l = CALayer::new();
+                l.setContentsGravity(unsafe { kCAGravityResizeAspect });
+                *v.film.borrow_mut() = Some((id, l));
+                self.place_film();
+            }
+            if let Some((_, l)) = &*v.film.borrow() {
+                unsafe { l.setContents(Some(image.as_ref())) };
+            }
+        });
+    }
+
+    pub fn end_film(&self) {
+        if let Some((_, l)) = self.ivars().film.borrow_mut().take() {
+            still(|| l.removeFromSuperlayer());
+        }
+    }
+
+    /// Over the thumbnail of its video, and nowhere when that is not there.
+    fn place_film(&self) {
+        let v = self.ivars();
+        let film = v.film.borrow();
+        let Some((id, l)) = &*film else { return };
+        let tiles = v.tiles.borrow();
+        let Some(t) = tiles.get(id) else {
+            return l.removeFromSuperlayer();
+        };
+        if l.superlayer().is_none_or(|s| s != t.outer) {
+            t.outer.insertSublayer_above(l, Some(&t.image));
+        }
+        let w = t.outer.bounds().size.width;
+        l.setFrame(rect(7.0, 7.0, w - 14.0, v.grid.get().side - 10.0));
+    }
+
+    /// The video whose pictures are shown, and whether its layer is in a thumbnail.
+    #[cfg(feature = "selftest")]
+    pub fn film_for_test(&self) -> Option<(FileId, bool)> {
+        let f = self.ivars().film.borrow();
+        f.as_ref()
+            .map(|(id, l)| (*id, l.superlayer().is_some() && unsafe { l.contents() }.is_some()))
+    }
+    /// The middle of a thumbnail in the window.
+    #[cfg(feature = "selftest")]
+    pub fn middle_for_test(&self, i: usize) -> NSPoint {
+        let c = self.ivars().grid.get().cell(i);
+        self.convertPoint_toView(NSPoint::new(c.x + c.w / 2.0, c.y + c.h / 2.0), None)
+    }
+
     #[cfg(feature = "selftest")]
     pub fn missing(&self) -> Vec<FileId> {
         let v = self.ivars();
@@ -364,5 +447,7 @@ impl GridView {
                 unsafe { t.text.setString(Some(&NSString::from_str(&item.name))) };
             }
         });
+        drop(tiles);
+        still(|| self.place_film());
     }
 }

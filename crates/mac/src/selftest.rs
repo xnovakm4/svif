@@ -245,6 +245,7 @@ pub fn start(a: &'static App) -> bool {
         "edit" => edit(&mut s),
         "video" => video(&mut s),
         "film" => film(&mut s),
+        "preview" => preview(&mut s),
         "dialogs" => dialogs(&mut s),
         "adjust" => adjust(&mut s),
         "studio" => studio(&mut s),
@@ -1059,6 +1060,23 @@ fn dialogs(s: &mut Vec<Step>) {
         s.push(Box::new(move |a| {
             let sheet = a.open_sheet();
             check(sheet.is_some(), format!("the question {name} opens"));
+            if c == Command::FileTypes {
+                a.choose_types(2);
+                check(a.types_for_test().is_empty(), "a button turns all kinds off");
+                a.choose_types(1);
+                let videos = a.types_for_test();
+                check(
+                    videos.len() == 4 && videos[0] == "MP4, MOV",
+                    format!("another turns the videos on: {videos:?}"),
+                );
+                a.choose_types(2);
+                a.choose_types(0);
+                let pictures = a.types_for_test();
+                check(
+                    pictures.len() == 10 && pictures[0] == "JPEG",
+                    format!("and another the pictures: {} kinds", pictures.len()),
+                );
+            }
             if let Some(w) = sheet {
                 shoot_window(w.windowNumber(), name);
             }
@@ -1282,6 +1300,96 @@ fn film(s: &mut Vec<Step>) {
         check(
             a.film_for_test().is_none() && a.probe().index == 2,
             "Page Down goes to the next file",
+        );
+        0.0
+    }));
+}
+
+/// A folder with a long video, a short one and a photo, opened at the first.
+fn preview(s: &mut Vec<Step>) {
+    thread_local! { static AT: Cell<(u32, f64)> = const { Cell::new((0, 0.0)) }; }
+    s.push(Box::new(|a| {
+        check(a.preview_for_test().is_none(), "nothing moves around the photo");
+        key(a, 36, "\r", false, false);
+        2.5
+    }));
+    s.push(Box::new(|a| {
+        let (name, pictures, at, shown) = a.preview_for_test().unwrap_or_default();
+        check(
+            name == "1 long.mp4" && pictures > 20 && shown,
+            format!("the marked video moves in its thumbnail: {name}, {pictures} pictures, at {at:.1} s"),
+        );
+        AT.set((pictures, at));
+        shoot(a, "moving");
+        3.0
+    }));
+    s.push(Box::new(|a| {
+        let (_, pictures, at, _) = a.preview_for_test().unwrap_or_default();
+        let (before, was) = AT.get();
+        check(
+            pictures > before + 40 && pictures < before + 100,
+            format!("at its own speed: {} pictures in 3 s", pictures - before),
+        );
+        check(
+            (at - was).abs() > 6.0,
+            format!("and from other places of the video: {was:.1} s, then {at:.1} s"),
+        );
+        shoot(a, "moving-on");
+        a.hover_for_test(Some(1));
+        0.15
+    }));
+    s.push(Box::new(|a| {
+        let (name, pictures, ..) = a.preview_for_test().unwrap_or_default();
+        check(
+            name == "2 short.mp4" && pictures == 0,
+            "the video under the mouse waits a moment",
+        );
+        1.5
+    }));
+    s.push(Box::new(|a| {
+        let (name, pictures, at, shown) = a.preview_for_test().unwrap_or_default();
+        check(
+            name == "2 short.mp4" && pictures > 15 && shown,
+            format!("then it moves instead: {pictures} pictures, at {at:.1} s"),
+        );
+        shoot(a, "under-mouse");
+        a.hover_for_test(Some(2));
+        1.0
+    }));
+    s.push(Box::new(|a| {
+        let (name, pictures, ..) = a.preview_for_test().unwrap_or_default();
+        check(
+            name == "1 long.mp4" && pictures > 5,
+            "over a photo the marked video moves again",
+        );
+        a.hover_for_test(None);
+        key(a, 124, "", false, false);
+        key(a, 124, "", false, false);
+        0.8
+    }));
+    s.push(Box::new(|a| {
+        check(
+            a.probe().index == 2 && a.preview_for_test().is_none(),
+            "nothing moves when a photo is marked",
+        );
+        shoot(a, "photo");
+        key(a, 123, "", false, false);
+        1.2
+    }));
+    s.push(Box::new(|a| {
+        let (name, pictures, ..) = a.preview_for_test().unwrap_or_default();
+        check(
+            name == "2 short.mp4" && pictures > 5,
+            format!("the left arrow marks the short video and it moves: {pictures}"),
+        );
+        // Out of the thumbnails.
+        key(a, 5, "g", false, false);
+        0.6
+    }));
+    s.push(Box::new(|a| {
+        check(
+            a.preview_for_test().is_none(),
+            "and stops when the thumbnails are left",
         );
         0.0
     }));
