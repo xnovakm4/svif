@@ -91,6 +91,7 @@ show_raw = RAW
 show_drawings = Drawings and PDF
 show_videos = Videos
 show_sounds = Sounds
+show_supported = All Supported Files
 find = Find
 parent = Enclosing Folder
 panel_thumbs = Thumbnails Panel

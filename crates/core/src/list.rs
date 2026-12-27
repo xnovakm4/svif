@@ -105,6 +105,8 @@ pub enum Kind {
     Drawings,
     Videos,
     Sounds,
+    /// Everything that can be opened, sounds among photos too.
+    Supported,
 }
 
 impl Kind {
@@ -113,6 +115,7 @@ impl Kind {
     pub fn fits(self, p: &Path) -> bool {
         let list = match self {
             Kind::All => return !is_sound(p),
+            Kind::Supported => return true,
             Kind::Sounds => SOUNDS,
             Kind::Pictures => PICTURES,
             Kind::Raw => RAW,
@@ -151,7 +154,7 @@ pub struct Arrangement {
 
 impl Arrangement {
     pub fn is_partial(&self) -> bool {
-        self.kind != Kind::All || !self.search.trim().is_empty()
+        !matches!(self.kind, Kind::All | Kind::Supported) || !self.search.trim().is_empty()
     }
 
     /// Every word has to be somewhere in the name.
@@ -732,6 +735,8 @@ mod tests {
             (seen(Kind::All), seen(Kind::Sounds), seen(Kind::Pictures)),
             (0, 1, 0)
         );
+        assert_eq!(seen(Kind::Supported), 1);
+        assert!(!only(Kind::Supported, "").is_partial());
         let together = |kind| Arrangement {
             kind,
             sounds_too: true,

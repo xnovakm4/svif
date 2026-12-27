@@ -54,6 +54,24 @@ pub struct Video {
     pub song: Option<Song>,
 }
 
+/// Windows-1250 from 0x80 on. The few places it leaves empty stay what they were.
+const CENTRAL: &str = "\u{20ac}\u{81}\u{201a}\u{83}\u{201e}\u{2026}\u{2020}\u{2021}\u{88}\u{2030}\u{160}\u{2039}\u{15a}\u{164}\u{17d}\u{179}\u{90}\u{2018}\u{2019}\u{201c}\u{201d}\u{2022}\u{2013}\u{2014}\u{98}\u{2122}\u{161}\u{203a}\u{15b}\u{165}\u{17e}\u{17a}\u{a0}\u{2c7}\u{2d8}\u{141}\u{a4}\u{104}\u{a6}\u{a7}\u{a8}\u{a9}\u{15e}\u{ab}\u{ac}\u{ad}\u{ae}\u{17b}\u{b0}\u{b1}\u{2db}\u{142}\u{b4}\u{b5}\u{b6}\u{b7}\u{b8}\u{105}\u{15f}\u{bb}\u{13d}\u{2dd}\u{13e}\u{17c}\u{154}\u{c1}\u{c2}\u{102}\u{c4}\u{139}\u{106}\u{c7}\u{10c}\u{c9}\u{118}\u{cb}\u{11a}\u{cd}\u{ce}\u{10e}\u{110}\u{143}\u{147}\u{d3}\u{d4}\u{150}\u{d6}\u{d7}\u{158}\u{16e}\u{da}\u{170}\u{dc}\u{dd}\u{162}\u{df}\u{155}\u{e1}\u{e2}\u{103}\u{e4}\u{13a}\u{107}\u{e7}\u{10d}\u{e9}\u{119}\u{eb}\u{11b}\u{ed}\u{ee}\u{10f}\u{111}\u{144}\u{148}\u{f3}\u{f4}\u{151}\u{f6}\u{f7}\u{159}\u{16f}\u{fa}\u{171}\u{fc}\u{fd}\u{163}\u{2d9}";
+
+/// Old files have their names in the letters of Central Europe and say nothing about it, so
+/// they are read as Western ones: "tøi" for "tři". Text that could not have come that way
+/// stays as it is.
+pub fn central(text: &str) -> String {
+    if text.chars().any(|c| c as u32 > 0xff) {
+        return text.into();
+    }
+    text.chars()
+        .map(|c| match c as usize {
+            n @ 0x80..=0xff => CENTRAL.chars().nth(n - 0x80).unwrap_or(c),
+            _ => c,
+        })
+        .collect()
+}
+
 /// A file with sound only. Its picture is its cover or a drawn note.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Song {
@@ -526,5 +544,18 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(i.rows(), [("Flash", "Fired".to_string())]);
+    }
+
+    #[test]
+    fn names_in_the_letters_of_central_europe() {
+        assert_eq!(
+            central("Koncert t\u{f8}\u{ed}kr\u{e1}lov\u{fd}"),
+            "Koncert tříkrálový"
+        );
+        assert_eq!(central("\u{8a}\u{e8}\u{9d}\u{9e} \u{f9}"), "Ščťž ů");
+        assert_eq!(CENTRAL.chars().count(), 128);
+        // Not from one byte a letter: it was written as it is.
+        assert_eq!(central("R\u{f8}yksopp – Ž"), "R\u{f8}yksopp – Ž");
+        assert_eq!(central("plain"), "plain");
     }
 }

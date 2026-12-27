@@ -1183,8 +1183,45 @@ impl App {
                     .place(self.ui.video.frame(), self.ui.stage.frame().size);
                 self.ui.film.view.setHidden(false);
             }
-            _ => self.ui.film.view.setHidden(true),
+            _ => match self.standing() {
+                Some((part, s)) => {
+                    self.ui.film.set(&s);
+                    self.ui.film.place(part, self.ui.stage.frame().size);
+                    self.ui.film.view.setHidden(false);
+                }
+                None => self.ui.film.view.setHidden(true),
+            },
         }
+    }
+
+    /// A video or a sound that does not play has its bar too, to be started from.
+    fn standing(&self) -> Option<(NSRect, crate::ui::film::State)> {
+        if self.playing.borrow().is_some() {
+            return None;
+        }
+        let (volume, muted) = self.cfg(|c| (c.video_volume, c.video_muted));
+        let (id, video, zoom, mode) = {
+            let m = self.m.borrow();
+            let c = m.list.current().filter(|_| m.marked().is_none())?;
+            let video = m.infos.get(&c.id)?.video.clone()?;
+            (c.id, video, m.view.zoom(), m.view.mode())
+        };
+        let (part, ..) = self.video_place(id)?;
+        let state = crate::ui::film::State {
+            at: 0.0,
+            length: video.seconds,
+            playing: false,
+            volume,
+            muted,
+            sound: !video.audio.is_empty(),
+            dragging: false,
+            pictures: video.song.is_none(),
+            zoom,
+            whole: mode == Mode::Fit,
+            width: mode == Mode::Width,
+            height: mode == Mode::Height,
+        };
+        Some((part, state))
     }
 
     /// A video file starts by itself, once for every time it comes on screen: not again
@@ -1260,7 +1297,8 @@ impl App {
         };
         let place = film.and_then(|(id, turn, layer)| Some((self.video_place(id)?, turn, layer)));
         let Some(((part, whole, _), turn, layer)) = place else {
-            return self.stop_video();
+            self.stop_video();
+            return self.sync_film();
         };
         self.ui.video.setFrame(part);
         ui::still(|| place_turned(&layer, whole, turn));

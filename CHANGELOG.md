@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.1
+
+- A video or a sound that does not play has its bar on screen, to be started from. The round button in the upper
+  right corner is for photos with a video only.
+- The view menu of the window with folders has All Supported Files: photos, videos and sounds together.
+- Names of songs written in Windows-1250 without saying so are read right, "tři" and not "tøi", when Czech or
+  another language of Central Europe is among the first languages of the system.
+
 ## 0.8.0
 
 - Sounds: MP3, M4A, AAC, FLAC, WAV, AIFF, Ogg, Opus, WMA and MKA play like videos, with their cover or a drawn note

@@ -1136,9 +1136,11 @@ fn film(s: &mut Vec<Step>) {
     s.push(Box::new(|a| {
         let (p, (seen, playing, _)) = (a.probe(), a.motion_for_test());
         check(
-            p.shown.is_some() && !p.failed && seen && !playing,
-            format!("the video shows a picture of {:?} and a button", p.size),
+            p.shown.is_some() && !p.failed && !seen && !playing,
+            format!("the video shows a picture of {:?} and no round button", p.size),
         );
+        let (seen, pause, text, _) = a.film_bar_for_test();
+        check(seen && !pause, format!("its bar offers to play it, {text}"));
         check(
             !a.video_runs() && a.film_for_test().is_none() && p.visible,
             "Esc goes back to the picture and it does not start again",
@@ -1307,7 +1309,8 @@ fn film(s: &mut Vec<Step>) {
             a.film_for_test().is_none() && a.probe().visible,
             "Esc goes back to the picture",
         );
-        check(!bar(a).0, "without the bar");
+        let (seen, pause, ..) = bar(a);
+        check(seen && !pause, "and to the bar that starts it");
         shoot(a, "back");
         // The next one lies on its side.
         key(a, 124, "", false, false);

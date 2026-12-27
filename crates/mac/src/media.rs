@@ -474,7 +474,7 @@ pub struct Song {
 /// What a sound is and how long, and what it says about itself.
 pub fn sound_facts(path: &Path) -> Option<(Facts, Song)> {
     let m = Media::open_sound(path).ok()?;
-    let song = Song {
+    let mut song = Song {
         title: m.tag("title"),
         artist: m.tag("artist").or_else(|| m.tag("album_artist")),
         album: m.tag("album"),
@@ -484,7 +484,25 @@ pub fn sound_facts(path: &Path) -> Option<(Facts, Song)> {
             .or_else(|| m.tag("year"))
             .map(|d| d.chars().take(4).collect()),
     };
+    // All of them or none: one name in Western letters only says nothing.
+    let names = [&song.title, &song.artist, &song.album];
+    let western = |t: &&Option<String>| t.iter().flat_map(|t| t.chars()).all(|c| c as u32 <= 0xff);
+    if names.iter().all(western) && central_reader() {
+        for t in [&mut song.title, &mut song.artist, &mut song.album] {
+            *t = t.take().map(|t| svif_core::info::central(&t));
+        }
+    }
     Some((m.facts.clone(), song))
+}
+
+/// Whoever reads in one of these languages has old files written in Windows-1250.
+fn central_reader() -> bool {
+    let all = objc2_foundation::NSLocale::preferredLanguages();
+    // The first few: further down are languages that are only understood.
+    all.iter().take(3).any(|l| {
+        let l = l.to_string();
+        ["cs", "sk", "pl", "hu", "sl", "hr", "bs", "ro", "sq"].contains(&l.split('-').next().unwrap_or(""))
+    })
 }
 
 /// The cover inside a file with sound.

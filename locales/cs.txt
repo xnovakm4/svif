@@ -89,6 +89,7 @@ show_raw = RAW
 show_drawings = Kresby a PDF
 show_videos = Videa
 show_sounds = Zvuky
+show_supported = Všechny podporované soubory
 find = Hledat
 parent = Nadřazená složka
 panel_thumbs = Panel náhledů

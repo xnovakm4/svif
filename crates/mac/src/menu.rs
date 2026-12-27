@@ -160,8 +160,9 @@ pub fn use_language() {
 }
 
 pub const SORTS: [Command; 4] = [SortName, SortDate, SortSize, SortType];
-pub const KINDS: [Command; 6] = [
+pub const KINDS: [Command; 7] = [
     ShowAll,
+    ShowSupported,
     ShowPictures,
     ShowRaw,
     ShowDrawings,
@@ -173,9 +174,10 @@ pub const KINDS: [Command; 6] = [
 pub fn sort_names() -> [&'static str; 4] {
     [tr().sort_name, tr().sort_date, tr().sort_size, tr().sort_type]
 }
-pub fn kind_names() -> [&'static str; 6] {
+pub fn kind_names() -> [&'static str; 7] {
     [
         tr().show_all,
+        tr().show_supported,
         tr().show_pictures,
         tr().show_raw,
         tr().show_drawings,

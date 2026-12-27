@@ -138,6 +138,7 @@ commands!(
     AutoPlay,
     ShowSounds,
     SoundContinue,
+    ShowSupported,
 );
 
 impl Command {

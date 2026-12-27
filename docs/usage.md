@@ -52,8 +52,9 @@ it or press P to play the video with its sound. At the end, or after another cli
 ## Videos
 
 Videos are among the photos, with a picture from their first tenth. A video starts to play a moment after it comes on
-screen. Settings → **Play Videos and Sounds at Once** turns this off; then the round button in the upper right corner or P starts
-it. A bar at the bottom of the video shows where it is, and hides when the mouse rests. At its right end are the sizes:
+screen. Settings → **Play Videos and Sounds at Once** turns this off; then the button in its bar or P starts
+it. The bar at the bottom of the video shows where it is. It stays while the video stands and hides while it plays and
+the mouse rests. At its right end are the sizes:
 the whole video, its real size with the present zoom as a number, as wide as the screen and as high as the screen.
 
 | Key | What it does |
@@ -92,7 +93,8 @@ At the end of a video the left and right arrows go to the neighbouring files aga
 
 Svif plays music and recordings too: MP3, M4A, AAC, FLAC, WAV, AIFF, Ogg, Opus, WMA and MKA. They are not among the
 photos, so that the wheel does not stop at every song that lies next to them. Choose **Sounds** in the view menu of the
-window with folders, or under Show Only in the menu, and the folder lists its sounds and nothing else. A sound opened
+window with folders, or under Show Only in the menu, and the folder lists its sounds and nothing else; **All Supported
+Files** lists them together with the photos and videos. A sound opened
 from Finder or with Open switches to this choice by itself, and a photo opened later switches back.
 
 A sound shows its cover when the file has one, otherwise a drawn note. The details over the picture and the

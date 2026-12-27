@@ -614,7 +614,12 @@ impl App {
     pub fn open(&'static self, paths: Vec<PathBuf>) {
         self.stop_slides();
         // Nothing of it may be hidden by a filter chosen earlier.
-        self.m.borrow_mut().kind = Kind::All;
+        {
+            let mut m = self.m.borrow_mut();
+            if m.kind != Kind::Supported {
+                m.kind = Kind::All;
+            }
+        }
         let photo = paths.first().is_some_and(|p| !p.is_dir());
         self.open_here(paths, false);
         if photo && self.m.borrow().grid {
@@ -2270,13 +2275,13 @@ impl App {
         self.m.borrow_mut().panels.keep_out = seen.then(|| Rect::new(x, y, motion::SIDE, motion::SIDE));
     }
 
-    /// The button is there whenever the photo has a video.
+    /// The button is there whenever the photo has a video. A video file has its bar.
     fn sync_motion(&self) {
         let on = {
             let m = self.m.borrow();
             let free = m.visible && !m.grid && m.is_free() && m.slide_at.is_none();
             let info = m.list.current().and_then(|c| m.infos.get(&c.id));
-            free && info.is_some_and(|i| i.motion.is_some() || i.video.is_some())
+            free && info.is_some_and(|i| i.motion.is_some())
         };
         let b = &self.ui.motion;
         b.set_playing(
@@ -2285,6 +2290,7 @@ impl App {
         );
         b.view.setHidden(!on);
         self.place_over_photo();
+        self.sync_film();
     }
 
     fn sync_bottom(&'static self) {
@@ -2502,6 +2508,7 @@ impl App {
             ShowDrawings => return self.show_kind(Kind::Drawings),
             ShowVideos => return self.show_kind(Kind::Videos),
             ShowSounds => return self.show_kind(Kind::Sounds),
+            ShowSupported => return self.show_kind(Kind::Supported),
             SoundContinue => {
                 let on = !self.cfg(|c| c.sound_continue);
                 return self.configure(move |c| c.sound_continue = on);
@@ -2952,6 +2959,7 @@ impl App {
             ShowDrawings => Some(m.kind == Kind::Drawings),
             ShowVideos => Some(m.kind == Kind::Videos),
             ShowSounds => Some(m.kind == Kind::Sounds),
+            ShowSupported => Some(m.kind == Kind::Supported),
             SoundContinue => Some(m.cfg.sound_continue),
             Adjust => Some(m.adjusting),
             Retouch => Some(m.studio.is_some() && m.tools.is_retouching()),
@@ -2974,7 +2982,7 @@ impl App {
             | Memory4 | Memory8 | Blur | AutoUpdate | AutoPlay | RememberEdits | KeepThumbs | StartLast
             | StartPictures | StartFolder | StartNothing | PhotoText | SettingsFile => true,
             SortName | SortDate | SortSize | SortType | SortReverse | ShowAll | ShowPictures | ShowRaw
-            | ShowDrawings | ShowVideos | ShowSounds | SoundContinue => true,
+            | ShowDrawings | ShowVideos | ShowSounds | ShowSupported | SoundContinue => true,
             Window | Grid | Install | Update | FileTypes | Help | Find => m.visible && mine,
             Parent => m.visible && mine && m.around.up.is_some(),
             Next | Prev | First | Last => m.visible && mine && !(m.list.is_empty() && m.folders.is_empty()),
