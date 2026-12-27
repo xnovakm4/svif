@@ -1,10 +1,10 @@
-# Only a second look, mostly for pull requests. The checks run on the computer of the author
-# before every push, and releases are built there.
+# Only a second look, for pull requests and when asked for by hand. The checks run on the
+# computer of the author before every push, and releases are built there. Not after every
+# push: a computer with macOS is often not free in time, and the run is then given up.
 name: CI
 on:
-  push:
-    branches: [main]
   pull_request:
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
