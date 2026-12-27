@@ -2,7 +2,6 @@
 <h1 align="center">Svif</h1>
 <p align="center">A fast image viewer, browser and light photo editor for macOS, written in Rust.</p>
 <p align="center">
-  <a href="https://github.com/xnovakm4/svif/actions/workflows/ci.yml"><img src="https://github.com/xnovakm4/svif/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/xnovakm4/svif/releases/latest"><img src="https://img.shields.io/github/v/release/xnovakm4/svif" alt="Latest release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
 </p>
