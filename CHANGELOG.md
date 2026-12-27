@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.0
 
 - Subtitles of videos: from a file next to the video (.srt, .vtt, .ass, .ssa, .sub) or kept inside it as text
   (Matroska, MP4). T or a button in the bar goes through them and turns them off, Settings > Show Subtitles is for
