@@ -568,7 +568,7 @@ fn help() -> [(&'static str, &'static str); 38] {
         (tr().help_hold, tr().help_hold_what),
         (tr().help_drag, tr().help_drag_what),
         ("+ −", tr().help_steps),
-        ("A, B, V", tr().help_sizes),
+        ("A, B, V, X, Y", tr().help_sizes),
         ("K", tr().help_lock),
         ("L, Shift+L", tr().help_rotate),
         ("M, Shift+M", tr().help_flip),

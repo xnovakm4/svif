@@ -50,6 +50,59 @@ pub struct Video {
     /// Names of the formats, "h264" and "aac". No sound is an empty one.
     pub video: String,
     pub audio: String,
+    /// The file has sound only, and this is what it says about itself.
+    pub song: Option<Song>,
+}
+
+/// A file with sound only. Its picture is its cover or a drawn note.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Song {
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub year: Option<String>,
+    /// Samples in a second, channels and bits in a second. Zero when not known.
+    pub sample_rate: u32,
+    pub channels: u32,
+    pub bit_rate: u32,
+}
+
+impl Song {
+    /// "Artist – Title", or what there is of it.
+    pub fn name(&self) -> Option<String> {
+        let parts: Vec<&str> = [text(&self.artist), text(&self.title)]
+            .into_iter()
+            .flatten()
+            .collect();
+        (!parts.is_empty()).then(|| parts.join(" – "))
+    }
+
+    /// "Album (1999)"
+    fn record(&self) -> Option<String> {
+        match (text(&self.album), text(&self.year)) {
+            (Some(a), Some(y)) => Some(format!("{a} ({y})")),
+            (a, y) => a.or(y).map(String::from),
+        }
+    }
+
+    /// "mp3, 44.1 kHz, stereo, 320 kb/s"
+    fn format(&self, codec: &str) -> String {
+        let mut v = vec![codec.to_string()];
+        if self.sample_rate > 0 {
+            v.push(format!("{} kHz", num(self.sample_rate as f64 / 1e3, 1)));
+        }
+        match self.channels {
+            0 => {}
+            1 => v.push(tr().mono.into()),
+            2 => v.push(tr().stereo.into()),
+            n => v.push(fill(tr().channels, &[("n", &n)])),
+        }
+        if self.bit_rate > 0 {
+            v.push(format!("{} kb/s", num(self.bit_rate as f64 / 1e3, 0)));
+        }
+        v.retain(|p| !p.is_empty());
+        v.join(", ")
+    }
 }
 
 /// "1:05" or "1:02:03".
@@ -76,10 +129,12 @@ impl Video {
     /// "video 1:05, P plays it"
     fn hint(&self) -> String {
         let length = self.length().unwrap_or_default();
-        format!(
-            "▶ {}",
-            fill(tr().video_hint, &[("length", &length)]).replace("  ", " ")
-        )
+        let hint = if self.song.is_some() {
+            tr().sound_hint
+        } else {
+            tr().video_hint
+        };
+        format!("▶ {}", fill(hint, &[("length", &length)]).replace("  ", " "))
     }
 }
 
@@ -111,8 +166,12 @@ impl Info {
         if self.vector {
             return tr().vector.into();
         }
-        if self.video.is_some() {
-            return format!("{} × {}", s.w, s.h);
+        if let Some(v) = &self.video {
+            // The size of a cover says nothing about a sound.
+            return match &v.song {
+                Some(_) => String::new(),
+                None => format!("{} × {}", s.w, s.h),
+            };
         }
         let mp = s.w * s.h / 1e6;
         format!("{} × {}, {} MP", s.w, s.h, num(mp, if mp < 10.0 { 1 } else { 0 }))
@@ -171,6 +230,9 @@ impl Info {
                 .exposure_values()
                 .into_iter()
                 .map(|(v, what)| if what == "ISO" { format!("ISO {v}") } else { v });
+            let song = i.video.as_ref().and_then(|v| v.song.as_ref());
+            lines.extend(song.and_then(Song::name));
+            lines.extend(song.and_then(Song::record));
             lines.push(join(size));
             lines.push(join(exposure));
             lines.push(join(
@@ -192,6 +254,9 @@ impl Info {
         let empty = Info::default();
         let i = info.unwrap_or(&empty);
         let mut v = vec![i.dimensions(), format_bytes(bytes)];
+        let song = i.video.as_ref().and_then(|v| v.song.as_ref());
+        v.extend(song.and_then(Song::name));
+        v.extend(song.and_then(Song::record));
         v.extend(text(&i.date).or(modified).map(format_date));
         v.extend(i.camera());
         v.extend(text(&i.lens).map(String::from));
@@ -207,7 +272,14 @@ impl Info {
 
     pub fn rows(&self) -> Vec<(&'static str, String)> {
         let mut v = vec![];
-        if let Some(i) = &self.video {
+        if let Some((i, s)) = self.video.as_ref().and_then(|i| Some((i, i.song.as_ref()?))) {
+            v.extend(text(&s.title).map(|t| (tr().song_title, t.to_string())));
+            v.extend(text(&s.artist).map(|t| (tr().song_artist, t.to_string())));
+            v.extend(text(&s.album).map(|t| (tr().song_album, t.to_string())));
+            v.extend(text(&s.year).map(|t| (tr().song_year, t.to_string())));
+            v.extend(i.length().map(|l| (tr().duration, l)));
+            v.push((tr().sound, s.format(&i.audio)));
+        } else if let Some(i) = &self.video {
             v.extend(i.length().map(|l| (tr().duration, l)));
             let rate =
                 positive(Some(i.frames_per_second)).map(|f| fill(tr().per_second, &[("n", &num(f, 2))]));

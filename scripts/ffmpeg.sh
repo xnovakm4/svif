@@ -14,6 +14,8 @@ sha=1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433
 
 # Only what a viewer of photos and videos needs. Less code that reads files of strangers.
 demuxers=mov,matroska,avi,mpegts,mpegps,flv,asf,ogg,rm,mxf,dv,nut,wtv,ivf
+# Files with sound only. MP3 and AAC are among the probes below.
+sounds=flac,wav,aiff
 # Not opened as files: MPEG program streams (.mpg, .vob) are recognised from inside with these.
 probes=mpegvideo,m4v,h264,hevc,mp3,ac3,eac3,aac,dts,loas,truehd
 video=h264,hevc,vp8,vp9,av1,mpeg4,mpeg2video,mpeg1video,msmpeg4v1,msmpeg4v2,msmpeg4v3,wmv1,wmv2,wmv3,vc1,h263,h263p,flv,mjpeg,prores,dnxhd,theora,dvvideo,vp6,vp6f,vp6a,svq1,svq3,cinepak,indeo3,indeo5,rv10,rv20,rv30,rv40,huffyuv,ffvhuff,ffv1,utvideo,rawvideo,qtrle,png,hap,cfhd
@@ -33,6 +35,7 @@ configure=(
   --disable-protocols --enable-protocol=file
   --disable-decoders --disable-demuxers --disable-parsers --disable-bsfs --disable-hwaccels
   --enable-demuxer=$demuxers
+  --enable-demuxer=$sounds
   --enable-demuxer=$probes
   --enable-decoder=$video
   --enable-decoder=$audio

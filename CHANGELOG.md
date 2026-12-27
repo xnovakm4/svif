@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.8.0
+
+- Sounds: MP3, M4A, AAC, FLAC, WAV, AIFF, Ogg, Opus, WMA and MKA play like videos, with their cover or a drawn note
+  for a picture, and with the title, artist and album among the details. They are listed only when Sounds are chosen
+  in the view menu, or when one of them is opened, so that they are not in the way among photos. When a sound ends
+  the next one plays; Settings > Play the Next Sound at the End turns this off. The question about kinds of files
+  has the sounds too, with a button for all of them.
+- A video or a sound starts to play by itself a moment after it comes on screen. Settings > Play Videos and Sounds at
+  Once turns this off. At the end of a video the arrows go to the other files again.
+- Sizes for videos and photos: X makes the picture as wide as the screen and Y as high, also a small one. The bar of
+  a video has buttons for the whole video, 100 %, the width and the height.
+
 ## 0.7.1
 
 - What a video shows in its thumbnail is kept as a small video next to the kept thumbnails, after it played once. The

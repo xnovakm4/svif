@@ -235,6 +235,10 @@ config! {
     /// Loudness of videos from 0 to 1, and whether they are silent.
     video_volume: f64 = 1.0;
     video_muted: bool = false;
+    /// A video starts to play as soon as it is on screen. When off, P or its button starts it.
+    video_autoplay: bool = true;
+    /// When a sound ends, the next one in the folder plays.
+    sound_continue: bool = true;
     /// What a start without a photo opens: last, pictures, folder or nothing.
     start_in: StartIn = StartIn::Last;
     /// The folder for `start_in = folder`.

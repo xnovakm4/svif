@@ -82,7 +82,12 @@ impl Button {
         b.setTitle(ns_string!(""));
         b.setFocusRingType(NSFocusRingType::None);
         b.set_help(tip);
-        if matches!(look, Look::Pin) || matches!(cmd, Command::Fit | Command::Fill | Command::Lock) {
+        if matches!(look, Look::Pin)
+            || matches!(
+                cmd,
+                Command::Fit | Command::Fill | Command::FitWidth | Command::FitHeight | Command::Lock
+            )
+        {
             b.setButtonType(NSButtonType::PushOnPushOff);
         }
         b.setTag(cmd.tag());

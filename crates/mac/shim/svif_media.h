@@ -61,6 +61,7 @@ extern "C" {
 #define SVIF_OPEN_NO_AUDIO   1u  /* ignore audio completely */
 #define SVIF_OPEN_HWACCEL    2u  /* try VideoToolbox; falls back to software by itself */
 #define SVIF_OPEN_SLICE_ONLY 4u  /* no frame threading (lowest latency to the first frame) */
+#define SVIF_OPEN_AUDIO_ONLY 8u  /* a file with sound only: no video is looked for, a cover is not a video */
 
 /* Seek flags. */
 #define SVIF_SEEK_KEYFRAME   0u  /* stop at the keyframe at or before the time */
@@ -85,7 +86,7 @@ typedef struct SvifOpenOptions {
     int32_t  max_side;        /* 0 = SVIF_MAX_SIDE; cannot be raised above it */
     int32_t  reserved;
     /* Comma separated list of allowed demuxer names, NULL = built-in list of
-     * video containers, "*" = everything FFmpeg can probe (not advised). */
+     * video containers (of sound files with SVIF_OPEN_AUDIO_ONLY), "*" = everything FFmpeg can probe (not advised). */
     const char *format_allowlist;
 } SvifOpenOptions;
 
@@ -108,7 +109,7 @@ typedef struct SvifInfo {
     int32_t full_range;       /* 1 = full range, 0 = limited */
     int32_t seekable;         /* 0 if the input cannot seek */
     int32_t audio_dropped;    /* 1 if the file has audio but it could not be opened */
-    int32_t reserved;
+    int32_t bit_rate;         /* bits per second of the whole file, 0 if unknown */
     char    format_name[32];  /* e.g. "mov,mp4,m4a,3gp,3g2,mj2" (may be cut) */
     char    video_codec[32];  /* e.g. "h264" */
     char    audio_codec[32];  /* e.g. "aac", empty if none */
@@ -208,6 +209,16 @@ void *svif_video_cvpixelbuffer(SvifMedia *m);
  * t is clamped to >= 0. Seeking past the end yields the last frame (exact) or
  * the last keyframe. On SVIF_ERR_SEEK the position is unchanged. */
 int svif_seek(SvifMedia *m, double t, uint32_t flags, double *reached);
+
+/* The picture stored in the file (cover of an album), as the bytes of a JPEG
+ * or PNG file. *data is owned by the handle and valid until svif_close. The
+ * front cover is preferred. SVIF_EOF if there is none. */
+int svif_cover(const SvifMedia *m, const uint8_t **data, size_t *len);
+
+/* A text the file says about itself: "title", "artist", "album", "date",
+ * "genre", "track"... Zero-terminated UTF-8 as stored, cut to outlen - 1
+ * bytes. SVIF_EOF (and an empty string) if the file does not say. */
+int svif_tag(const SvifMedia *m, const char *key, char *out, size_t outlen);
 
 /* Make a running or future call on this handle return SVIF_ERR_ABORTED as soon
  * as possible. Safe from any thread. Sticky: afterwards only svif_close is

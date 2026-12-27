@@ -246,6 +246,7 @@ pub fn start(a: &'static App) -> bool {
         "video" => video(&mut s),
         "film" => film(&mut s),
         "preview" => preview(&mut s),
+        "sound" => sound(&mut s),
         "dialogs" => dialogs(&mut s),
         "adjust" => adjust(&mut s),
         "studio" => studio(&mut s),
@@ -1061,15 +1062,22 @@ fn dialogs(s: &mut Vec<Step>) {
             let sheet = a.open_sheet();
             check(sheet.is_some(), format!("the question {name} opens"));
             if c == Command::FileTypes {
-                a.choose_types(2);
+                a.choose_types(3);
                 check(a.types_for_test().is_empty(), "a button turns all kinds off");
+                a.choose_types(2);
+                let sounds = a.types_for_test();
+                check(
+                    sounds.len() == 3 && sounds[0] == "MP3, AAC, M4A",
+                    format!("another turns the sounds on: {sounds:?}"),
+                );
+                a.choose_types(3);
                 a.choose_types(1);
                 let videos = a.types_for_test();
                 check(
                     videos.len() == 4 && videos[0] == "MP4, MOV",
                     format!("another turns the videos on: {videos:?}"),
                 );
-                a.choose_types(2);
+                a.choose_types(3);
                 a.choose_types(0);
                 let pictures = a.types_for_test();
                 check(
@@ -1107,15 +1115,35 @@ fn film(s: &mut Vec<Step>) {
     thread_local! { static WAS: RefCell<Option<Shot>> = RefCell::default(); }
     let bar = |a: &App| a.film_bar_for_test();
     s.push(Box::new(|a| {
+        check(
+            a.autoplay_for_test().0,
+            "videos play at once unless it is turned off",
+        );
+        T.set(now());
+        0.05
+    }));
+    s.push(Box::new(|a| {
+        if !a.video_runs() && now() - T.get() < 6.0 {
+            return -0.02;
+        }
+        check(
+            a.video_runs(),
+            format!("it plays by itself after {:.0} ms", (now() - T.get()) * 1e3),
+        );
+        key(a, 53, "\u{1b}", false, false);
+        0.9
+    }));
+    s.push(Box::new(|a| {
         let (p, (seen, playing, _)) = (a.probe(), a.motion_for_test());
         check(
             p.shown.is_some() && !p.failed && seen && !playing,
             format!("the video shows a picture of {:?} and a button", p.size),
         );
         check(
-            !a.video_runs() && a.film_for_test().is_none(),
-            "it does not play by itself",
+            !a.video_runs() && a.film_for_test().is_none() && p.visible,
+            "Esc goes back to the picture and it does not start again",
         );
+        a.set_autoplay_for_test(false);
         WAS.set(shoot(a, "picture"));
         key(a, 8, "c", false, false);
         0.3
@@ -1201,7 +1229,7 @@ fn film(s: &mut Vec<Step>) {
         key(a, 126, "", false, false);
         let (volume, muted) = a.film_sound_for_test();
         check(!muted && volume == 1.0, "the up arrow turns the sound on again");
-        a.film_slider(0.8, true);
+        a.film_slider(0.6, true);
         key(a, 49, " ", false, false);
         // Larger, and it goes on.
         key(a, 24, "+", false, false);
@@ -1214,6 +1242,36 @@ fn film(s: &mut Vec<Step>) {
             format!("it plays on when it is made larger, {:.2}", a.probe().zoom),
         );
         shoot(a, "larger");
+        key(a, 7, "x", false, false);
+        0.15
+    }));
+    s.push(Box::new(move |a| {
+        let ((wide, high), z) = (a.sides_for_test(), a.probe().zoom);
+        let (_, whole, on_wide, on_high) = a.film_sizes_for_test();
+        check(
+            z == wide && a.video_runs() && on_wide && !whole && !on_high,
+            format!("X makes it as wide as the screen, {z:.3} of {wide:.3} and {high:.3}"),
+        );
+        shoot(a, "wide");
+        key(a, 16, "y", false, false);
+        0.15
+    }));
+    s.push(Box::new(move |a| {
+        let ((_, high), z) = (a.sides_for_test(), a.probe().zoom);
+        let (text, whole, on_wide, on_high) = a.film_sizes_for_test();
+        check(
+            z == high && a.video_runs() && on_high && !whole && !on_wide,
+            format!("Y as high, the bar says {text}"),
+        );
+        shoot(a, "high");
+        key(a, 0, "a", false, false);
+        let (text, _, _, on_high) = a.film_sizes_for_test();
+        check(
+            a.probe().zoom == 1.0 && text.starts_with("100") && !on_high,
+            format!("A shows it as it is: {text}"),
+        );
+        key(a, 11, "b", false, false);
+        check(a.film_sizes_for_test().1, "and B the whole of it");
         0.0
     }));
     s.push(Box::new(move |a| {
@@ -1301,6 +1359,133 @@ fn film(s: &mut Vec<Step>) {
             a.film_for_test().is_none() && a.probe().index == 2,
             "Page Down goes to the next file",
         );
+        a.set_autoplay_for_test(true);
+        key(a, 116, "", false, false);
+        T.set(now());
+        0.3
+    }));
+    s.push(Box::new(move |a| {
+        if !a.video_runs() && now() - T.get() < 6.0 {
+            return -0.02;
+        }
+        check(
+            a.video_runs() && a.probe().index == 1,
+            "the video before it plays by itself",
+        );
+        // The setting, and back.
+        a.run(crate::command::Command::AutoPlay, 0.0);
+        let off = a.autoplay_for_test();
+        a.run(crate::command::Command::AutoPlay, 0.0);
+        check(
+            off == (false, false) && a.autoplay_for_test() == (true, true) && a.video_runs(),
+            "the setting turns it off and on, in the file too",
+        );
+        key(a, 5, "g", false, false);
+        0.5
+    }));
+    s.push(Box::new(move |a| {
+        check(
+            a.probe().grid && a.film_for_test().is_none(),
+            "nothing plays behind the thumbnails",
+        );
+        key(a, 5, "g", false, false);
+        T.set(now());
+        0.3
+    }));
+    s.push(Box::new(move |a| {
+        if !a.video_runs() && now() - T.get() < 6.0 {
+            return -0.02;
+        }
+        check(a.video_runs(), "it plays again when it is opened from there");
+        0.0
+    }));
+}
+
+/// A folder with sounds of three seconds and a photo, opened at the first sound, which has a
+/// cover and says who plays it.
+fn sound(s: &mut Vec<Step>) {
+    s.push(Box::new(|a| {
+        let p = a.probe();
+        check(
+            p.shown.is_some() && !p.failed && p.size.w == 600.0,
+            format!("the sound shows its cover, {:?}", p.size),
+        );
+        T.set(now());
+        0.05
+    }));
+    s.push(Box::new(|a| {
+        if !a.video_runs() && now() - T.get() < 6.0 {
+            return -0.02;
+        }
+        let (p, (seen, playing, text, _)) = (a.probe(), a.film_bar_for_test());
+        check(
+            a.video_runs() && a.video_sounds(),
+            format!("it plays by itself after {:.0} ms", (now() - T.get()) * 1e3),
+        );
+        check(
+            p.len == 10 && p.index == 0 && a.sound_for_test().0,
+            format!("among the sounds only, {} of them", p.len),
+        );
+        check(
+            seen && playing && text.ends_with("0:03"),
+            format!("with the bar, which says {text}"),
+        );
+        T.set(now());
+        0.6
+    }));
+    s.push(Box::new(|a| {
+        let (seen, ..) = a.film_bar_for_test();
+        let (_, hidden, details) = a.sound_for_test();
+        check(seen && hidden, "the bar stays and has no buttons for the size");
+        check(
+            details.contains("The Testers – First Song") && details.contains("Sine Waves (2024)"),
+            format!("the details name it: {:?}", details.replace('\n', " | ")),
+        );
+        shoot(a, "cover");
+        key(a, 124, "", false, false);
+        0.4
+    }));
+    s.push(Box::new(|a| {
+        let (at, ..) = a.film_for_test().unwrap_or_default();
+        check(
+            a.probe().index == 0 && at > 2.5 || a.probe().index == 1,
+            format!("the arrow jumps in it, to {at:.2}"),
+        );
+        0.0
+    }));
+    s.push(Box::new(|a| {
+        let p = a.probe();
+        if !(p.index == 1 && a.video_runs()) && now() - T.get() < 9.0 {
+            return -0.05;
+        }
+        check(
+            p.index == 1 && a.video_runs(),
+            format!("at its end the next one plays, after {:.1} s", now() - T.get()),
+        );
+        check(
+            p.shown.is_some() && p.size.w == 1024.0,
+            format!("with a note for its cover, {:?}", p.size),
+        );
+        shoot(a, "note");
+        key(a, 49, " ", false, false);
+        0.3
+    }));
+    s.push(Box::new(|a| {
+        check(!a.video_runs() && a.film_for_test().is_some(), "Space stops it");
+        a.run(crate::command::Command::ShowAll, 0.0);
+        0.8
+    }));
+    s.push(Box::new(|a| {
+        let p = a.probe();
+        check(
+            p.len == 1 && a.film_for_test().is_none() && !a.sound_for_test().0,
+            format!("with everything shown there is only the photo, {} file", p.len),
+        );
+        a.run(crate::command::Command::ShowSounds, 0.0);
+        0.5
+    }));
+    s.push(Box::new(|a| {
+        check(a.probe().len == 10, "and the sounds come back with their choice");
         0.0
     }));
 }

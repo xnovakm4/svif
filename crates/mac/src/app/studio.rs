@@ -776,6 +776,8 @@ impl App {
                     Some("a") => self.run(Full, t),
                     Some("b") => self.run(Fit, t),
                     Some("v") => self.run(Fill, t),
+                    Some("x") => self.run(FitWidth, t),
+                    Some("y") => self.run(FitHeight, t),
                     Some("j") => self.toggle_studio(true),
                     Some("n") => self.toggle_studio(false),
                     _ => {}

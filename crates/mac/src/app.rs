@@ -316,12 +316,16 @@ pub struct App {
     hover: Cell<Option<FileId>>,
     /// The loudness of videos changed and is not in the settings yet.
     film_sound_changed: Cell<bool>,
+    /// The video file that was started by itself, or is about to be. Once for each coming.
+    auto_played: Cell<Option<FileId>>,
+    /// The sound that plays because the one before it ended, whatever the setting for videos.
+    continued: Cell<Option<FileId>>,
     /// Keeps the display on during the slideshow.
     awake: RefCell<Option<Retained<ProtocolObject<dyn NSObjectProtocol>>>>,
     /// Applications in the menu that is open.
     apps: RefCell<Vec<PathBuf>>,
     /// Kinds of files in the open question about them, videos marked.
-    type_boxes: RefCell<Vec<(Retained<NSButton>, bool)>>,
+    type_boxes: RefCell<Vec<(Retained<NSButton>, setup::Sort)>>,
     /// Requests to copy the image, only the last one counts.
     copies: Cell<u32>,
     /// The last change of the window, and how many movements of the mouse came since then.
@@ -586,6 +590,8 @@ impl App {
             previews: Cell::new(0),
             hover: Cell::new(None),
             film_sound_changed: Cell::new(false),
+            auto_played: Cell::new(None),
+            continued: Cell::new(None),
             awake: RefCell::new(None),
             apps: RefCell::new(vec![]),
             type_boxes: RefCell::new(vec![]),
@@ -747,7 +753,7 @@ impl App {
                         && let Some(f) = files.first()
                     {
                         m.folder = f.path.parent().map(Path::to_path_buf);
-                        // Everything chosen has to be seen.
+                        // Everything chosen has to be seen, sounds among photos too.
                         m.kind = Kind::All;
                     }
                 }
@@ -1221,6 +1227,7 @@ impl App {
         }
         self.sync_empty();
         self.draw(0.0);
+        self.sync_autoplay();
         #[cfg(feature = "selftest")]
         if crate::selftest::hidden() {
             // Under the desktop picture. Nobody sees it and nothing loses the focus.
@@ -1267,6 +1274,8 @@ impl App {
             }
             m.visible = false;
             m.hud_until = None;
+            // A video that is there the next time has come on screen anew.
+            self.auto_played.set(None);
             m.refine_at = None;
             m.refined = None;
             if !m.view.locked() {
@@ -1368,6 +1377,7 @@ impl App {
         let Some(id) = current else {
             self.m.borrow_mut().shown = None;
             self.loader.set_shown(None);
+            self.sync_autoplay();
             return self.sync_empty();
         };
         let best = self.loader.best(id);
@@ -1427,6 +1437,7 @@ impl App {
         } else if changed && other {
             self.tell_outdated();
         }
+        self.sync_autoplay();
     }
 
     fn loaded(&'static self, e: Event) {
@@ -2314,7 +2325,7 @@ impl App {
             self.ui.empty.view.setHidden(!empty);
             self.sync_panels();
             if empty && self.m.borrow().folder.is_some() && self.m.borrow().visible {
-                let partial = !self.m.borrow().all.is_empty();
+                let partial = self.m.borrow().arrangement().is_partial();
                 self.message(
                     if partial {
                         tr().nothing_found
@@ -2379,7 +2390,7 @@ impl App {
             match c {
                 CropFree | Crop11 | Crop43 | Crop34 | Crop32 | Crop23 | Crop169 | Crop916 | CropSizes
                 | CropSwap | CropApply | CropCancel => return self.run_crop(c),
-                ZoomIn | ZoomOut | Full | Fit | Fill | Crop => {}
+                ZoomIn | ZoomOut | Full | Fit | Fill | FitWidth | FitHeight | Crop => {}
                 _ => self.end_crop(),
             }
         }
@@ -2388,7 +2399,7 @@ impl App {
                 ToolSelect | ToolHeal | ToolClone | ToolRedEye | ToolPen | ToolLine | ToolArrow | ToolBox
                 | ToolOval | ToolText | Ink0 | Ink1 | Ink2 | Ink3 | Ink4 | Ink5 | Ink6 | Ink7 | Filled
                 | StudioDone => return self.run_studio(c),
-                ZoomIn | ZoomOut | Full | Fit | Fill | Retouch | Draw => {}
+                ZoomIn | ZoomOut | Full | Fit | Fill | FitWidth | FitHeight | Retouch | Draw => {}
                 Undo | Redo => {
                     // What is just being drawn is the first thing to go.
                     self.end_typing(true);
@@ -2445,6 +2456,11 @@ impl App {
                 return self.configure(move |c| c.panel_blur = on);
             }
             AutoUpdate => return self.toggle_update_check(),
+            AutoPlay => {
+                let on = !self.cfg(|c| c.video_autoplay);
+                self.configure(move |c| c.video_autoplay = on);
+                return self.sync_autoplay();
+            }
             RememberEdits => return self.toggle_remembering(),
             StartLast => return self.set_start(StartIn::Last),
             StartPictures => return self.set_start(StartIn::Pictures),
@@ -2485,6 +2501,11 @@ impl App {
             ShowRaw => return self.show_kind(Kind::Raw),
             ShowDrawings => return self.show_kind(Kind::Drawings),
             ShowVideos => return self.show_kind(Kind::Videos),
+            ShowSounds => return self.show_kind(Kind::Sounds),
+            SoundContinue => {
+                let on = !self.cfg(|c| c.sound_continue);
+                return self.configure(move |c| c.sound_continue = on);
+            }
             Find => return self.start_search(),
             Parent => return self.open_parent(),
             _ => {}
@@ -2557,6 +2578,7 @@ impl App {
                 Full => m.view.zoom_to(1.0, center),
                 Fit => m.view.fit(),
                 Fill => m.view.fill(),
+                FitWidth | FitHeight => m.view.fit_side(c == FitWidth),
                 Lock => {
                     let on = !m.view.locked();
                     m.view.set_locked(on);
@@ -2566,6 +2588,8 @@ impl App {
             match c {
                 Fit => tr().whole_image.into(),
                 Fill => tr().fill_on.into(),
+                FitWidth => tr().fit_width_on.into(),
+                FitHeight => tr().fit_height_on.into(),
                 Lock => if m.view.locked() {
                     tr().zoom_locked
                 } else {
@@ -2889,6 +2913,9 @@ impl App {
         let on = match c {
             Fit => Some(m.view.mode() == Mode::Fit),
             Fill => Some(m.view.mode() == Mode::Fill),
+            FitWidth => Some(m.view.mode() == Mode::Width),
+            FitHeight => Some(m.view.mode() == Mode::Height),
+            AutoPlay => Some(m.cfg.video_autoplay),
             Lock => Some(m.view.locked()),
             PinTop => pin(Edge::Top),
             PinLeft => pin(Edge::Left),
@@ -2924,6 +2951,8 @@ impl App {
             ShowRaw => Some(m.kind == Kind::Raw),
             ShowDrawings => Some(m.kind == Kind::Drawings),
             ShowVideos => Some(m.kind == Kind::Videos),
+            ShowSounds => Some(m.kind == Kind::Sounds),
+            SoundContinue => Some(m.cfg.sound_continue),
             Adjust => Some(m.adjusting),
             Retouch => Some(m.studio.is_some() && m.tools.is_retouching()),
             Draw => Some(m.studio.is_some() && !m.tools.is_retouching()),
@@ -2942,18 +2971,18 @@ impl App {
             Undo => mine && m.can_undo(),
             Redo => mine && m.can_redo(),
             Open | WheelBrowses | WheelZooms | DeviceAuto | DeviceMouse | DeviceTrackpad | Memory2
-            | Memory4 | Memory8 | Blur | AutoUpdate | RememberEdits | KeepThumbs | StartLast
+            | Memory4 | Memory8 | Blur | AutoUpdate | AutoPlay | RememberEdits | KeepThumbs | StartLast
             | StartPictures | StartFolder | StartNothing | PhotoText | SettingsFile => true,
             SortName | SortDate | SortSize | SortType | SortReverse | ShowAll | ShowPictures | ShowRaw
-            | ShowDrawings | ShowVideos => true,
+            | ShowDrawings | ShowVideos | ShowSounds | SoundContinue => true,
             Window | Grid | Install | Update | FileTypes | Help | Find => m.visible && mine,
             Parent => m.visible && mine && m.around.up.is_some(),
             Next | Prev | First | Last => m.visible && mine && !(m.list.is_empty() && m.folders.is_empty()),
             Copy | Reveal => m.visible && mine && m.target().is_some(),
             Trash | Crop | Resize | Canvas | Retouch | Draw | RotateLeft | RotateRight | Play | Save
-            | Revert | Full | Fit | Fill | Lock | PinTop | PinLeft | PinRight | PinBottom | FlipAcross
-            | FlipDown | Adjust | AdjustReset | Auto | ToneColor | ToneMono | ToneSepia | Negative
-            | CopyImage | Print | OpenWith | Slideshow | History
+            | Revert | Full | Fit | Fill | FitWidth | FitHeight | Lock | PinTop | PinLeft | PinRight
+            | PinBottom | FlipAcross | FlipDown | Adjust | AdjustReset | Auto | ToneColor | ToneMono
+            | ToneSepia | Negative | CopyImage | Print | OpenWith | Slideshow | History
                 if m.marked().is_some() =>
             {
                 false
@@ -2961,7 +2990,7 @@ impl App {
             _ if Self::changes_picture(c)
                 && m.list
                     .current()
-                    .is_some_and(|f| svif_core::list::is_video(&f.file.path)) =>
+                    .is_some_and(|f| svif_core::list::is_played(&f.file.path)) =>
             {
                 false
             }
@@ -3013,7 +3042,7 @@ impl App {
         m.marked().is_none()
             && m.list
                 .current()
-                .is_some_and(|f| svif_core::list::is_video(&f.file.path))
+                .is_some_and(|f| svif_core::list::is_played(&f.file.path))
     }
 
     // ---- Keys -----------------------------------------------------------------------------------
@@ -3124,6 +3153,8 @@ impl App {
                     "a" => once(Full),
                     "b" => once(Fit),
                     "v" => once(Fill),
+                    "x" => once(FitWidth),
+                    "y" => once(FitHeight),
                     "k" => once(Lock),
                     "d" => once(PhotoText),
                     "l" => once(if shift { RotateRight } else { RotateLeft }),

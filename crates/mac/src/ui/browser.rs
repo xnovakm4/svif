@@ -325,6 +325,7 @@ impl Browser {
             Kind::Raw => Command::ShowRaw,
             Kind::Drawings => Command::ShowDrawings,
             Kind::Videos => Command::ShowVideos,
+            Kind::Sounds => Command::ShowSounds,
         };
         self.sort.selectItemWithTag(sort.tag());
         self.kind.selectItemWithTag(kind.tag());

@@ -84,6 +84,10 @@ const VIDEOS: &[&str] = &[
     "mp4", "m4v", "mov", "mkv", "webm", "avi", "wmv", "asf", "flv", "f4v", "mpg", "mpeg", "mpe", "vob",
     "mts", "m2ts", "m2t", "3gp", "3g2", "ogv", "rm", "rmvb", "mxf", "divx", "dv", "wtv",
 ];
+/// Listened to. Not "mp4" and "webm", which are videos first.
+const SOUNDS: &[&str] = &[
+    "mp3", "m4a", "m4b", "aac", "flac", "wav", "aif", "aiff", "aifc", "ogg", "oga", "opus", "wma", "mka",
+];
 /// A photo with one of these and a video of the same name next to it are one moving photo, as
 /// `motion::find` says.
 const MOVING: (&[&str], &[&str]) = (
@@ -100,18 +104,27 @@ pub enum Kind {
     Raw,
     Drawings,
     Videos,
+    Sounds,
 }
 
 impl Kind {
+    /// Sounds are only among the sounds: who looks at photos does not want to page through
+    /// the music that lies next to them.
     pub fn fits(self, p: &Path) -> bool {
         let list = match self {
-            Kind::All => return true,
+            Kind::All => return !is_sound(p),
+            Kind::Sounds => SOUNDS,
             Kind::Pictures => PICTURES,
             Kind::Raw => RAW,
             Kind::Drawings => DRAWINGS,
             Kind::Videos => VIDEOS,
         };
         list.contains(&&*extension(p))
+    }
+
+    /// The choice in which this file is seen, for one that the present choice hides.
+    pub fn showing(p: &Path) -> Kind {
+        if is_sound(p) { Kind::Sounds } else { Kind::All }
     }
 }
 
@@ -132,6 +145,8 @@ pub struct Arrangement {
     pub descending: bool,
     pub kind: Kind,
     pub search: String,
+    /// Sounds are seen with everything else: files that were opened together, not a folder.
+    pub sounds_too: bool,
 }
 
 impl Arrangement {
@@ -148,7 +163,10 @@ impl Arrangement {
     pub fn files(&self, files: &[FoundFile], order: &dyn NameOrder) -> Vec<FoundFile> {
         let mut v: Vec<FoundFile> = files
             .iter()
-            .filter(|f| self.kind.fits(&f.path) && self.finds(&file_name(&f.path), order))
+            .filter(|f| {
+                let fits = self.kind.fits(&f.path) || (self.sounds_too && self.kind == Kind::All);
+                fits && self.finds(&file_name(&f.path), order)
+            })
             .cloned()
             .collect();
         match self.by {
@@ -223,9 +241,27 @@ pub fn is_image(p: &Path) -> bool {
         })
 }
 
+/// What a folder lists: pictures, videos and sounds. Sounds are seen only when asked for.
+pub fn is_listed(p: &Path) -> bool {
+    is_image(p)
+        || (is_sound(p)
+            && p.file_name()
+                .is_some_and(|n| !n.to_string_lossy().starts_with('.')))
+}
+
 /// Played, not only looked at.
 pub fn is_video(p: &Path) -> bool {
     VIDEOS.contains(&&*extension(p))
+}
+
+/// A file with sound only: music or a recording.
+pub fn is_sound(p: &Path) -> bool {
+    SOUNDS.contains(&&*extension(p))
+}
+
+/// A video or a sound: it has a length and no pixels to change.
+pub fn is_played(p: &Path) -> bool {
+    is_video(p) || is_sound(p)
 }
 
 pub struct Listing {
@@ -263,7 +299,7 @@ pub fn read_folder(dir: &Path, order: &dyn NameOrder, opened: Option<&Path>) -> 
     let mut v: Vec<(String, FoundFile)> = Vec::new();
     for e in entries {
         let path = e.path();
-        if (!is_image(&path) || belongs(&path)) && wanted.as_deref() != Some(&path) {
+        if (!is_listed(&path) || belongs(&path)) && wanted.as_deref() != Some(&path) {
             continue;
         }
         // Follows symbolic links, unlike DirEntry::metadata.
@@ -524,6 +560,15 @@ mod tests {
         for ok in ["a.JPG", "x/b.heic", "c.Cr3"] {
             assert!(is_image(Path::new(ok)), "{ok}");
         }
+        for (name, listed) in [
+            ("d.MP3", true),
+            ("e.flac", true),
+            (".e.flac", false),
+            ("a.jpg", true),
+        ] {
+            let p = Path::new(name);
+            assert_eq!((is_listed(p), is_image(p)), (listed, name == "a.jpg"), "{name}");
+        }
         for no in ["a.txt", ".hidden.jpg", "jpg", "a.jpg.part", "._a.jpg"] {
             assert!(!is_image(Path::new(no)), "{no}");
         }
@@ -680,6 +725,26 @@ mod tests {
         assert_eq!(names(only(Kind::Raw, "")), "c");
         assert_eq!(names(only(Kind::Drawings, "")), "d");
         assert_eq!(names(only(Kind::Videos, "")), "");
+        // Sounds are listed, and seen only when asked for.
+        let song = [file("e.mp3", 5, 5)];
+        let seen = |kind| only(kind, "").files(&song, &Plain).len();
+        assert_eq!(
+            (seen(Kind::All), seen(Kind::Sounds), seen(Kind::Pictures)),
+            (0, 1, 0)
+        );
+        let together = |kind| Arrangement {
+            kind,
+            sounds_too: true,
+            ..Default::default()
+        };
+        let seen = |kind| together(kind).files(&song, &Plain).len();
+        assert_eq!(
+            (seen(Kind::All), seen(Kind::Sounds), seen(Kind::Pictures)),
+            (1, 1, 0)
+        );
+        let p = Path::new("x/e.MP3");
+        assert!(is_sound(p) && is_played(p) && !is_video(p) && Kind::showing(p) == Kind::Sounds);
+        assert!(Kind::showing(Path::new("a.jpg")) == Kind::All && Kind::All.fits(Path::new("a.xyz")));
         assert_eq!(names(only(Kind::All, "B")), "bd");
         assert_eq!(names(only(Kind::All, " svg  D ")), "d");
         assert_eq!(names(only(Kind::Raw, "b")), "");
@@ -731,6 +796,7 @@ mod tests {
                 descending,
                 kind: Kind::Raw,
                 search: search.into(),
+                sounds_too: false,
             };
             a.folders(&all, &Plain).into_iter().map(|f| f.name).collect()
         };

@@ -23,6 +23,7 @@ folder is not available, for example on a disconnected disk, Pictures opens inst
 | Cmd + wheel, or right button + wheel | zoom to the cursor |
 | + − | zoom in and out |
 | A, B, V | 100%, whole image, fill the screen |
+| X, Y | as wide as the screen, as high as the screen; a small image is enlarged |
 | K | keeps zoom and position for the next images |
 | D | details over the photo |
 | I | information panel |
@@ -50,9 +51,10 @@ it or press P to play the video with its sound. At the end, or after another cli
 
 ## Videos
 
-Videos are among the photos, with a picture from their first tenth. A video has the same round button in the upper right
-corner: click it or press P to play it. A bar at the bottom of the video shows where it is, and hides when the mouse
-rests.
+Videos are among the photos, with a picture from their first tenth. A video starts to play a moment after it comes on
+screen. Settings → **Play Videos and Sounds at Once** turns this off; then the round button in the upper right corner or P starts
+it. A bar at the bottom of the video shows where it is, and hides when the mouse rests. At its right end are the sizes:
+the whole video, its real size with the present zoom as a number, as wide as the screen and as high as the screen.
 
 | Key | What it does |
 | --- | --- |
@@ -61,12 +63,16 @@ rests.
 | ← → | 5 seconds back and forward, with Shift 30 seconds |
 | ↑ ↓ | louder and quieter |
 | M | sound off and on |
+| A, B | real size, whole video |
+| X, Y | as wide as the screen, as high as the screen |
+| + − | larger and smaller |
 | Esc | back to the picture of the video |
 
 While a video is open the arrows belong to it. Page Up and Page Down, the wheel and Esc followed by an arrow go to
-another file. A video can be made larger and moved like a photo, it cannot be edited. The view menu of the window with
-folders can show only videos. A `.mov` or `.mp4` that belongs to a photo of the same name is not listed, it is the
-video of that photo.
+another file. After Esc the video does not start by itself again until it is opened anew. A video can be made larger and
+moved like a photo, and the size chosen with X, Y or V holds for the next files. It cannot be edited. The view menu of
+the window with folders can show only videos. A `.mov` or `.mp4` that belongs to a photo of the same name is not listed,
+it is the video of that photo.
 
 In the window with folders a video moves in its thumbnail while it is marked, or while the mouse is over it: six short
 parts from different places of the video, one after another and then again, without sound. A video shorter than twelve
@@ -79,6 +85,21 @@ for 90 days, when there are too many, or when keeping thumbnails on the disk is 
 
 Videos with high dynamic range are shown without it. AV1 plays only on a Mac that decodes it by itself (M3 and
 newer).
+
+At the end of a video the left and right arrows go to the neighbouring files again.
+
+## Sounds
+
+Svif plays music and recordings too: MP3, M4A, AAC, FLAC, WAV, AIFF, Ogg, Opus, WMA and MKA. They are not among the
+photos, so that the wheel does not stop at every song that lies next to them. Choose **Sounds** in the view menu of the
+window with folders, or under Show Only in the menu, and the folder lists its sounds and nothing else. A sound opened
+from Finder or with Open switches to this choice by itself, and a photo opened later switches back.
+
+A sound shows its cover when the file has one, otherwise a drawn note. The details over the picture and the
+information panel name the title, the artist, the album and the year, when the file says them, and the length and the
+format. It plays like a video, with the same bar and the same keys; the bar stays on screen and has no buttons for
+the size. When a sound ends, the next sound of the folder plays. Settings → **Play the Next Sound at the End** turns
+this off. Sounds cannot be edited and nothing moves in their thumbnails.
 
 ## Window with folders
 
@@ -224,6 +245,7 @@ F and Cmd+W only hide Svif, the next photo then opens faster. Esc closes a panel
 - **Videos:** MP4, M4V, MOV, MKV, WebM, AVI, WMV, ASF, FLV, MPG, MPEG, M2TS, MTS, VOB, 3GP, OGV, MXF, DV and others,
   with H.264, HEVC, VP8, VP9, AV1, MPEG-1, 2 and 4, DivX and Xvid, WMV, ProRes, DNxHD, Theora, MJPEG and the usual
   kinds of sound. FFmpeg plays them, see [ffmpeg.md](ffmpeg.md).
+- **Sounds:** MP3, M4A, M4B, AAC, FLAC, WAV, AIFF, OGG, OGA, Opus, WMA and MKA, shown only when Sounds are chosen.
 
 ## Settings
 

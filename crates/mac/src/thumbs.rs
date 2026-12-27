@@ -469,6 +469,33 @@ impl Thumbs {
 
 /// Reads the EXIF data. Takes a few milliseconds, so never on the main thread.
 pub fn load_info(path: &Path) -> Option<Info> {
+    if svif_core::list::is_sound(path) {
+        let (f, song) = crate::media::sound_facts(path)?;
+        let m = std::fs::metadata(path).ok();
+        return Some(Info {
+            // Of its cover, or of the note drawn in its place.
+            size: Source::open(path).map(|s| s.orientation.apply(s.size)),
+            bytes: m.map_or(0, |m| m.len()),
+            kind: kind_name(path),
+            folder: folder_name(path),
+            video: Some(svif_core::info::Video {
+                seconds: f.duration,
+                frames_per_second: 0.0,
+                video: String::new(),
+                audio: f.audio,
+                song: Some(svif_core::info::Song {
+                    title: song.title,
+                    artist: song.artist,
+                    album: song.album,
+                    year: song.year,
+                    sample_rate: f.sample_rate.max(0) as u32,
+                    channels: f.channels.max(0) as u32,
+                    bit_rate: f.bit_rate.max(0) as u32,
+                }),
+            }),
+            ..Info::default()
+        });
+    }
     if svif_core::list::is_video(path) {
         let f = crate::media::facts(path)?;
         let m = std::fs::metadata(path).ok();
@@ -482,6 +509,7 @@ pub fn load_info(path: &Path) -> Option<Info> {
                 frames_per_second: f.frames_per_second,
                 video: f.video,
                 audio: f.audio,
+                song: None,
             }),
             ..Info::default()
         });

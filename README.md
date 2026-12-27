@@ -29,6 +29,7 @@ even after a restart.
 - Slideshow
 - Videos in photos with sound: Live Photos, Google and Samsung motion photos
 - Videos among the photos: MP4, MOV, MKV, AVI, WebM, WMV and others, played with FFmpeg
+- Music and recordings: MP3, M4A, FLAC, WAV, AIFF, Ogg, Opus, WMA, with covers, shown when asked for
 
 **Browsing folders**
 

@@ -533,7 +533,7 @@ impl Feed {
 }
 
 fn run(shared: &Shared, path: &std::path::Path, out: Out, event: &dyn Fn(Event)) {
-    let media = match Media::open(path, true) {
+    let media = match Media::open_played(path) {
         Ok(m) => m,
         Err(e) => return event(Event::Failed(e)),
     };
@@ -545,6 +545,16 @@ fn run(shared: &Shared, path: &std::path::Path, out: Out, event: &dyn Fn(Event))
     }
     let facts = media.facts.clone();
     event(Event::Opened(facts.clone()));
+    if !facts.pictures {
+        // Nothing would ever come for the pictures, and the clock would wait for them.
+        unsafe {
+            out.clock.removeRenderer_atTime_completionHandler(
+                ProtocolObject::from_ref(&*out.video),
+                kCMTimeInvalid,
+                None,
+            )
+        };
+    }
     // Without a sound the clock of the computer leads. A renderer of sound that gets nothing
     // would hold the video back.
     let audio = facts.sound.then(|| unsafe {
@@ -643,7 +653,8 @@ fn run(shared: &Shared, path: &std::path::Path, out: Out, event: &dyn Fn(Event))
         let now = if let Some(t) = start {
             // The picture comes first, then the clock, so that the sound does not run ahead.
             // A video whose pictures begin long after its sound starts with the sound.
-            if feed.first.is_some() || feed.done || !worked {
+            if feed.first.is_some() || feed.done || !worked || (!facts.pictures && feed.first_sound.is_some())
+            {
                 // Sound that begins before the pictures is heard too.
                 let t = match (feed.first, feed.first_sound) {
                     (Some(p), Some(s)) => p.min(s),
@@ -665,7 +676,8 @@ fn run(shared: &Shared, path: &std::path::Path, out: Out, event: &dyn Fn(Event))
             }
             read(&mut set)
         };
-        if !shown && start.is_none() && feed.first.is_some() {
+        // A sound has no first picture, it is there when it is heard.
+        if !shown && start.is_none() && (feed.first.is_some() || !facts.pictures) {
             shown = true;
             event(Event::Shown);
         }

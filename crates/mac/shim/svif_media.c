@@ -17,7 +17,9 @@
 
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
+#include <libavutil/avstring.h>
 #include <libavutil/avutil.h>
+#include <libavutil/dict.h>
 #include <libavutil/channel_layout.h>
 #include <libavutil/display.h>
 #include <libavutil/hwcontext.h>
@@ -38,6 +40,9 @@ _Static_assert(sizeof(SvifThumb) == 32, "SvifThumb");
 
 #define DEFAULT_FORMATS \
     "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts,mpeg,flv,asf,ogg,rm,mxf,dv,nut,wtv,ivf,gxf"
+
+#define DEFAULT_SOUND_FORMATS \
+    "mp3,flac,wav,aiff,aac,ogg,mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,asf"
 
 #define MAX_CONSECUTIVE_ERRORS 500
 #define MAX_AUDIO_FRAME_SAMPLES (1 << 20)
@@ -637,6 +642,11 @@ int svif_open(const char *path, const SvifOpenOptions *opts, SvifMedia **out,
     }
     if (o.max_side == 0 || o.max_side > SVIF_MAX_SIDE)
         o.max_side = SVIF_MAX_SIDE;
+    int audio_only = (o.flags & SVIF_OPEN_AUDIO_ONLY) != 0;
+    if (audio_only && (o.flags & SVIF_OPEN_NO_AUDIO)) {
+        set_err(err, errlen, "bad option value");
+        return SVIF_ERR_ARG;
+    }
 
     size_t plen = strlen(path);
     if (plen > 16384) {
@@ -691,7 +701,8 @@ int svif_open(const char *path, const SvifOpenOptions *opts, SvifMedia **out,
 
     m->fmt->interrupt_callback.callback = interrupt_cb;
     m->fmt->interrupt_callback.opaque = m;
-    const char *allow = o.format_allowlist ? o.format_allowlist : DEFAULT_FORMATS;
+    const char *allow = o.format_allowlist ? o.format_allowlist
+                      : audio_only ? DEFAULT_SOUND_FORMATS : DEFAULT_FORMATS;
     r = 0;
     if (strcmp(allow, "*") != 0)
         r = av_opt_set(m->fmt, "format_whitelist", allow, 0);
@@ -719,15 +730,18 @@ int svif_open(const char *path, const SvifOpenOptions *opts, SvifMedia **out,
         goto fail;
     }
 
-    int vi = av_find_best_stream(m->fmt, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
-    if (vi < 0 || (unsigned)vi >= m->fmt->nb_streams ||
-        (m->fmt->streams[vi]->disposition & AV_DISPOSITION_ATTACHED_PIC)) {
+    /* a file with sound only has no video track at all: vi, vs and vp stay empty */
+    int vi = audio_only ? -1 : av_find_best_stream(m->fmt, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
+    if (!audio_only && (vi < 0 || (unsigned)vi >= m->fmt->nb_streams ||
+        (m->fmt->streams[vi]->disposition & AV_DISPOSITION_ATTACHED_PIC))) {
         set_err(err, errlen, "no video stream");
         code = SVIF_ERR_NO_VIDEO;
         goto fail;
     }
-    AVStream *vs = m->fmt->streams[vi];
-    AVCodecParameters *vp = vs->codecpar;
+    AVStream *vs = audio_only ? NULL : m->fmt->streams[vi];
+    AVCodecParameters *vp = vs ? vs->codecpar : NULL;
+    if (!vp)
+        goto sound;
     if (vp->width <= 0 || vp->height <= 0) {
         set_err(err, errlen, "video size unknown");
         code = SVIF_ERR_NO_VIDEO;
@@ -754,6 +768,7 @@ int svif_open(const char *path, const SvifOpenOptions *opts, SvifMedia **out,
     m->v.idx = vi;
     m->v.tb = vs->time_base;
 
+sound:;
     int ai = -1;
     int audio_dropped = 0;
     if (!(o.flags & SVIF_OPEN_NO_AUDIO)) {
@@ -778,6 +793,11 @@ int svif_open(const char *path, const SvifOpenOptions *opts, SvifMedia **out,
                     audio_dropped = 1; /* audio exists but no decoder */
         }
     }
+    if (audio_only && m->a.idx < 0) {
+        set_err(err, errlen, audio_dropped ? "no decoder for the sound" : "no sound in the file");
+        code = SVIF_ERR_NO_VIDEO;
+        goto fail;
+    }
     for (unsigned i = 0; i < m->fmt->nb_streams; i++)
         if ((int)i != m->v.idx && (int)i != m->a.idx)
             m->fmt->streams[i]->discard = AVDISCARD_ALL;
@@ -792,31 +812,41 @@ int svif_open(const char *path, const SvifOpenOptions *opts, SvifMedia **out,
     double dur = 0.0;
     if (m->fmt->duration != AV_NOPTS_VALUE && m->fmt->duration > 0)
         dur = (double)m->fmt->duration / AV_TIME_BASE;
-    else if (vs->duration != AV_NOPTS_VALUE && vs->duration > 0)
+    else if (vs && vs->duration != AV_NOPTS_VALUE && vs->duration > 0)
         dur = (double)vs->duration * av_q2d(vs->time_base);
+    else if (!vs && m->fmt->streams[m->a.idx]->duration != AV_NOPTS_VALUE &&
+             m->fmt->streams[m->a.idx]->duration > 0)
+        dur = (double)m->fmt->streams[m->a.idx]->duration * av_q2d(m->a.tb);
     if (!isfinite(dur) || dur < 0 || dur > MAX_SECONDS)
         dur = 0.0;
     in->duration = dur;
-    AVRational fr = av_guess_frame_rate(m->fmt, vs, NULL);
-    m->fps = (fr.num > 0 && fr.den > 0) ? av_q2d(fr) : 0.0;
-    if (!isfinite(m->fps) || m->fps > 1000.0)
-        m->fps = 0.0;
-    in->frame_rate = m->fps;
-    AVRational sar = av_guess_sample_aspect_ratio(m->fmt, vs, NULL);
-    if (sar.num <= 0 || sar.den <= 0)
-        sar = (AVRational){1, 1};
-    in->sar_num = sar.num;
-    in->sar_den = sar.den;
-    in->rotation = rotation_of(vp);
-    in->coded_width = vp->width;
-    in->coded_height = vp->height;
-    display_size(vp->width, vp->height, sar, in->rotation, &in->width, &in->height);
-    const AVPixFmtDescriptor *pd = av_pix_fmt_desc_get(vp->format);
-    in->bit_depth = pd ? pd->comp[0].depth : 0;
-    in->color_matrix = vp->color_space;
-    in->color_primaries = vp->color_primaries;
-    in->color_transfer = vp->color_trc;
-    in->full_range = vp->color_range == AVCOL_RANGE_JPEG;
+    in->sar_num = in->sar_den = 1;
+    if (vs) {
+        AVRational fr = av_guess_frame_rate(m->fmt, vs, NULL);
+        m->fps = (fr.num > 0 && fr.den > 0) ? av_q2d(fr) : 0.0;
+        if (!isfinite(m->fps) || m->fps > 1000.0)
+            m->fps = 0.0;
+        in->frame_rate = m->fps;
+        AVRational sar = av_guess_sample_aspect_ratio(m->fmt, vs, NULL);
+        if (sar.num <= 0 || sar.den <= 0)
+            sar = (AVRational){1, 1};
+        in->sar_num = sar.num;
+        in->sar_den = sar.den;
+        in->rotation = rotation_of(vp);
+        in->coded_width = vp->width;
+        in->coded_height = vp->height;
+        display_size(vp->width, vp->height, sar, in->rotation, &in->width, &in->height);
+        const AVPixFmtDescriptor *pd = av_pix_fmt_desc_get(vp->format);
+        in->bit_depth = pd ? pd->comp[0].depth : 0;
+        in->color_matrix = vp->color_space;
+        in->color_primaries = vp->color_primaries;
+        in->color_transfer = vp->color_trc;
+        in->full_range = vp->color_range == AVCOL_RANGE_JPEG;
+        copy_name(in->video_codec, sizeof(in->video_codec), avcodec_get_name(vp->codec_id));
+        copy_name(in->pix_fmt, sizeof(in->pix_fmt), pd ? pd->name : "");
+    }
+    if (m->fmt->bit_rate > 0 && m->fmt->bit_rate <= INT32_MAX)
+        in->bit_rate = (int32_t)m->fmt->bit_rate;
     in->seekable = m->fmt->pb ? !!(m->fmt->pb->seekable & AVIO_SEEKABLE_NORMAL) : 0;
     in->audio_dropped = audio_dropped;
     in->has_audio = m->a.idx >= 0;
@@ -828,8 +858,6 @@ int svif_open(const char *path, const SvifOpenOptions *opts, SvifMedia **out,
         copy_name(in->audio_codec, sizeof(in->audio_codec), avcodec_get_name(ap->codec_id));
     }
     copy_name(in->format_name, sizeof(in->format_name), m->fmt->iformat ? m->fmt->iformat->name : "");
-    copy_name(in->video_codec, sizeof(in->video_codec), avcodec_get_name(vp->codec_id));
-    copy_name(in->pix_fmt, sizeof(in->pix_fmt), pd ? pd->name : "");
 
     *out = m;
     return SVIF_OK;
@@ -1264,6 +1292,37 @@ int svif_seek(SvifMedia *m, double t, uint32_t flags, double *reached)
     if (t > MAX_SECONDS)
         t = MAX_SECONDS;
 
+    if (m->v.idx < 0) {
+        /* sound only: to the packet at or before t, sound before t is dropped */
+        if (m->a.idx < 0)
+            return SVIF_ERR_ARG;
+        double s = t;
+        if (m->info.duration > 0 && s > m->info.duration)
+            s = m->info.duration;
+        int64_t us = llrint((s + m->start) * (double)AV_TIME_BASE);
+        int64_t ts = av_rescale_q(us, AV_TIME_BASE_Q, m->a.tb);
+        int e = av_seek_frame(m->fmt, m->a.idx, ts, AVSEEK_FLAG_BACKWARD);
+        if (e < 0)
+            e = avformat_seek_file(m->fmt, m->a.idx, INT64_MIN, ts, INT64_MAX, 0);
+        if (e < 0) {
+            MERR(m, "seek failed: %s", averr(e, tmp, sizeof(tmp)));
+            return aborted(m) ? SVIF_ERR_ABORTED : SVIF_ERR_SEEK;
+        }
+        reset_state(m);
+        e = fill_head(m, &m->a, 1);
+        if (e < 0)
+            return e;
+        if (e != FILL_READY) {
+            if (reached)
+                *reached = m->info.duration;
+            return SVIF_EOF;
+        }
+        m->a_trim = t;
+        if (reached)
+            *reached = m->a.head_pts > t ? m->a.head_pts : t;
+        return SVIF_OK;
+    }
+
     /* Some containers (MPEG-TS, MPEG-PS) land after the requested time or
      * find nothing near the end. Step the request back a few times until the
      * first decoded frame is at or before t (or we are at the start). */
@@ -1338,6 +1397,49 @@ int svif_seek(SvifMedia *m, double t, uint32_t flags, double *reached)
     m->a_trim = m->v.head_pts < t ? m->v.head_pts : t;
     if (reached)
         *reached = m->v.head_pts;
+    return SVIF_OK;
+}
+
+/* ---------- what a sound file says about itself ---------- */
+
+int svif_cover(const SvifMedia *m, const uint8_t **data, size_t *len)
+{
+    if (!m || !data || !len)
+        return SVIF_ERR_ARG;
+    *data = NULL;
+    *len = 0;
+    const AVStream *best = NULL;
+    for (unsigned i = 0; i < m->fmt->nb_streams; i++) {
+        const AVStream *s = m->fmt->streams[i];
+        if (!(s->disposition & AV_DISPOSITION_ATTACHED_PIC) || !s->attached_pic.data ||
+            s->attached_pic.size <= 0)
+            continue;
+        const AVDictionaryEntry *e = av_dict_get(s->metadata, "comment", NULL, 0);
+        int front = e && e->value && !av_strcasecmp(e->value, "Cover (front)");
+        if (!best || front)
+            best = s;
+        if (front)
+            break;
+    }
+    if (!best)
+        return SVIF_EOF;
+    *data = best->attached_pic.data;
+    *len = (size_t)best->attached_pic.size;
+    return SVIF_OK;
+}
+
+int svif_tag(const SvifMedia *m, const char *key, char *out, size_t outlen)
+{
+    if (!m || !key || !out || !outlen)
+        return SVIF_ERR_ARG;
+    out[0] = 0;
+    const AVDictionaryEntry *e = av_dict_get(m->fmt->metadata, key, NULL, 0);
+    /* Ogg keeps them with the track */
+    if ((!e || !e->value || !e->value[0]) && m->a.idx >= 0)
+        e = av_dict_get(m->fmt->streams[m->a.idx]->metadata, key, NULL, 0);
+    if (!e || !e->value || !e->value[0])
+        return SVIF_EOF;
+    copy_name(out, outlen, e->value);
     return SVIF_OK;
 }
 

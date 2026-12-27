@@ -41,7 +41,7 @@ enum Shows {
         end: Retained<ProtocolObject<dyn NSObjectProtocol>>,
     },
     /// A video file, decoded by FFmpeg.
-    File(Film),
+    File(Box<Film>),
 }
 
 struct Film {
@@ -64,6 +64,9 @@ const BAR_TIME: f64 = 2.5;
 /// One press of an arrow, and with Shift.
 const JUMP: (f64, f64) = (5.0, 30.0);
 
+/// A video starts by itself this long after it came on screen. Not each one on the way through
+/// a folder.
+const AUTO: f64 = 0.25;
 /// How the photo and its video change into each other.
 const BLEND: f64 = 0.22;
 /// How long a video may take to open, for example from a disk that sleeps or from the network.
@@ -751,7 +754,7 @@ impl App {
         else {
             return;
         };
-        if svif_core::list::is_video(&path) {
+        if svif_core::list::is_played(&path) {
             return self.play_film(id, path);
         }
         in_background(move || {
@@ -916,7 +919,7 @@ impl App {
         serial.store(n, Ordering::Release);
         *self.playing.borrow_mut() = Some(Playing {
             layer,
-            shows: Shows::File(Film {
+            shows: Shows::File(Box::new(Film {
                 player,
                 facts: None,
                 whole,
@@ -925,7 +928,7 @@ impl App {
                 stirred: now(),
                 dragging: false,
                 target: 0.0,
-            }),
+            })),
             id,
             turn: Orientation::default(),
             copy: None,
@@ -963,6 +966,10 @@ impl App {
                     p.turn = turn;
                     ui::still(|| place_turned(&p.layer, f.whole, turn));
                 }
+                if !facts.pictures {
+                    // Nothing comes over the cover of a sound.
+                    self.ui.video.setHidden(true);
+                }
                 self.film(|f| f.facts = Some(facts));
                 if lost {
                     self.hud(tr().video_no_sound);
@@ -977,8 +984,16 @@ impl App {
                 self.film_tick(serial);
             }
             Event::Ended => {
-                self.film(|f| f.ended = true);
+                // The next one comes after a sound that played to its end, not after one
+                // that was moved there while it stood or with the slider still held.
+                let sound = self.film(|f| {
+                    f.ended = true;
+                    f.facts.as_ref().is_some_and(|x| !x.pictures) && f.player.is_playing() && !f.dragging
+                });
                 self.sync_motion();
+                if sound == Some(true) && self.cfg(|c| c.sound_continue) {
+                    after(0.0, move |a| a.next_sound(serial));
+                }
             }
             Event::Failed(why) => {
                 self.stop_video();
@@ -986,6 +1001,23 @@ impl App {
             }
         }
         self.sync_film();
+    }
+
+    /// The sound ended by itself: the next one in the list plays, when it is a sound too.
+    fn next_sound(&'static self, serial: u64) {
+        let here = self.playing.borrow().as_ref().is_some_and(|p| p.serial == serial)
+            && self.film(|f| f.ended) == Some(true);
+        let next = {
+            let m = self.m.borrow();
+            let i = m.list.index() + 1;
+            let e = m.list.entries().get(i).filter(|_| here && m.marked().is_none());
+            e.filter(|e| svif_core::list::is_sound(e.path()))
+                .map(|e| (i, e.id))
+        };
+        if let Some((i, id)) = next {
+            self.continued.set(Some(id));
+            self.select(i);
+        }
     }
 
     /// Keeps the bar of the video up to date while it plays.
@@ -1085,6 +1117,9 @@ impl App {
         match e.keyCode() {
             49 if !e.isARepeat() => self.pause_film(),
             49 => {}
+            // At its end the arrows go to the other files again. Not a key that was held to
+            // get there.
+            123 | 124 if self.film(|f| f.ended) == Some(true) => return e.isARepeat(),
             123 => self.film_jump(-far),
             124 => self.film_jump(far),
             // Turning it up is a wish to hear something.
@@ -1105,12 +1140,21 @@ impl App {
     /// Shows the bar of the video as the video is.
     pub(super) fn sync_film(&self) {
         let (volume, muted) = self.cfg(|c| (c.video_volume, c.video_muted));
+        let (zoom, mode) = {
+            let m = self.m.borrow();
+            (m.view.zoom(), m.view.mode())
+        };
         let state = self.film(|f| {
             let playing = f.player.is_playing() && !f.ended;
             let length = f.facts.as_ref().map_or(0.0, |x| x.duration);
             (
-                // Never in the way of a video that plays and nobody touches.
-                f.shown && (!playing || f.dragging || now() - f.stirred < BAR_TIME),
+                // Never in the way of a video that plays and nobody touches. A sound has
+                // nothing to be in the way of.
+                f.shown
+                    && (!playing
+                        || f.dragging
+                        || now() - f.stirred < BAR_TIME
+                        || f.facts.as_ref().is_some_and(|x| !x.pictures)),
                 crate::ui::film::State {
                     at: if f.ended && length > 0.0 {
                         length
@@ -1123,6 +1167,11 @@ impl App {
                     muted,
                     sound: f.facts.as_ref().is_none_or(|x| x.sound),
                     dragging: f.dragging,
+                    pictures: f.facts.as_ref().is_none_or(|x| x.pictures),
+                    zoom,
+                    whole: mode == Mode::Fit,
+                    width: mode == Mode::Width,
+                    height: mode == Mode::Height,
                 },
             )
         });
@@ -1135,6 +1184,63 @@ impl App {
                 self.ui.film.view.setHidden(false);
             }
             _ => self.ui.film.view.setHidden(true),
+        }
+    }
+
+    /// A video file starts by itself, once for every time it comes on screen: not again
+    /// after Esc, and not while the thumbnails or a slideshow are there.
+    pub(super) fn sync_autoplay(&'static self) {
+        let (current, on) = {
+            let m = self.m.borrow();
+            let c = m.list.current().filter(|_| m.marked().is_none());
+            let c = c.filter(|c| svif_core::list::is_played(&c.file.path));
+            (c.map(|c| c.id), m.cfg.video_autoplay)
+        };
+        // One that follows the sound before it plays in any case.
+        let on = on || (current.is_some() && self.continued.get() == current);
+        if self.auto_played.get() == current {
+            return;
+        }
+        // Another file came, the one before does not count any more.
+        self.auto_played.set(None);
+        if self.continued.get() != current {
+            self.continued.set(None);
+        }
+        let Some(id) = current.filter(|_| on) else {
+            return;
+        };
+        if self.playing.borrow().is_some() {
+            // The user was faster.
+            self.auto_played.set(current);
+        } else if self.auto_wanted(id) {
+            self.auto_played.set(current);
+            after(AUTO, move |a| a.autoplay(id));
+        }
+    }
+
+    /// The still picture of this video is on screen, nothing plays over it and nothing asks
+    /// the user a question.
+    fn auto_wanted(&self, id: FileId) -> bool {
+        let seen = !NSApplication::sharedApplication(self.mtm).isHidden()
+            && !self.ui.window.isMiniaturized()
+            && self.ui.window.attachedSheet().is_none();
+        seen && self.playing.borrow().is_none() && self.video_place(id).is_some()
+    }
+
+    fn autoplay(&'static self, id: FileId) {
+        let file = {
+            let m = self.m.borrow();
+            let on = m.cfg.video_autoplay || self.continued.get() == Some(id);
+            let c = m.list.current().filter(|c| c.id == id && on);
+            c.map(|c| c.file.path.clone())
+        };
+        // When something is over it just now, P or its button starts it.
+        if let Some(f) = file.filter(|_| self.auto_played.get() == Some(id) && self.auto_wanted(id)) {
+            self.play_film(id, f);
+        }
+        // Only this once. Coming back to it later is up to the setting.
+        if self.continued.get() == Some(id) {
+            self.continued.set(None);
         }
     }
 
@@ -1290,6 +1396,47 @@ impl App {
     }
 
     /// Where a video file is, its length, and whether it stands at its end.
+    /// In memory only, the file of the settings stays.
+    #[cfg(feature = "selftest")]
+    pub fn set_autoplay_for_test(&self, on: bool) {
+        self.m.borrow_mut().cfg.video_autoplay = on;
+    }
+
+    /// The setting here and in its file.
+    #[cfg(feature = "selftest")]
+    pub fn autoplay_for_test(&self) -> (bool, bool) {
+        let file = std::fs::read_to_string(&self.settings).map(|t| Config::parse(&t));
+        (
+            self.cfg(|c| c.video_autoplay),
+            file.map_or(true, |c| c.video_autoplay),
+        )
+    }
+
+    /// The zoom that makes the picture as wide as the screen, and as high.
+    #[cfg(feature = "selftest")]
+    pub fn sides_for_test(&self) -> (f64, f64) {
+        let m = self.m.borrow();
+        (m.view.side_zoom(true), m.view.side_zoom(false))
+    }
+
+    /// Only sounds are listed, the bar of a sound has no buttons for the size, and the
+    /// details over the picture.
+    #[cfg(feature = "selftest")]
+    pub fn sound_for_test(&self) -> (bool, bool, String) {
+        let m = self.m.borrow();
+        let info = m.list.current().and_then(|c| m.infos.get(&c.id));
+        (
+            m.kind == Kind::Sounds,
+            self.ui.film.sizes_hidden(),
+            svif_core::info::Info::overlay("", 1, 1, info),
+        )
+    }
+
+    #[cfg(feature = "selftest")]
+    pub fn film_sizes_for_test(&self) -> (String, bool, bool, bool) {
+        self.ui.film.sizes()
+    }
+
     #[cfg(feature = "selftest")]
     pub fn film_for_test(&self) -> Option<(f64, f64, bool)> {
         self.film(|f| {

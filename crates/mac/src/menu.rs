@@ -71,6 +71,8 @@ fn settings(parent: &NSMenu, mtm: MainThreadMarker) {
     plain(&s, tr().update_auto, AutoUpdate);
     plain(&s, tr().remember_edits, RememberEdits);
     plain(&s, tr().keep_thumbs, KeepThumbs);
+    plain(&s, tr().autoplay, AutoPlay);
+    plain(&s, tr().sound_continue, SoundContinue);
     rule(&s, mtm);
     let start = sub(&s, mtm, tr().start_in);
     plain(&start, tr().start_last, StartLast);
@@ -158,19 +160,27 @@ pub fn use_language() {
 }
 
 pub const SORTS: [Command; 4] = [SortName, SortDate, SortSize, SortType];
-pub const KINDS: [Command; 5] = [ShowAll, ShowPictures, ShowRaw, ShowDrawings, ShowVideos];
+pub const KINDS: [Command; 6] = [
+    ShowAll,
+    ShowPictures,
+    ShowRaw,
+    ShowDrawings,
+    ShowVideos,
+    ShowSounds,
+];
 
 /// Names for the menu and for the bar over the thumbnails.
 pub fn sort_names() -> [&'static str; 4] {
     [tr().sort_name, tr().sort_date, tr().sort_size, tr().sort_type]
 }
-pub fn kind_names() -> [&'static str; 5] {
+pub fn kind_names() -> [&'static str; 6] {
     [
         tr().show_all,
         tr().show_pictures,
         tr().show_raw,
         tr().show_drawings,
         tr().show_videos,
+        tr().show_sounds,
     ]
 }
 
@@ -280,6 +290,8 @@ pub fn main_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
     plain(&view, tr().actual_size, Full);
     plain(&view, tr().whole_image, Fit);
     plain(&view, tr().fill, Fill);
+    plain(&view, tr().fit_width, FitWidth);
+    plain(&view, tr().fit_height, FitHeight);
     plain(&view, tr().lock_zoom, Lock);
     rule(&view, mtm);
     plain(&view, tr().panel_thumbs, PinTop);
@@ -331,6 +343,8 @@ pub fn context_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
     plain(&m, tr().whole_image, Fit);
     plain(&m, tr().actual_size, Full);
     plain(&m, tr().fill, Fill);
+    plain(&m, tr().fit_width, FitWidth);
+    plain(&m, tr().fit_height, FitHeight);
     plain(&m, tr().lock_zoom, Lock);
     rule(&m, mtm);
     changes(&m);

@@ -12,14 +12,23 @@ const REPOSITORY: &str = "https://github.com/xnovakm4/svif";
 /// The only group whose name has to be translated.
 const RAW: &str = "RAW";
 
-/// Videos among `GROUPS` start here.
+/// Videos among `GROUPS` start here, and sounds after them.
 const VIDEOS: usize = 10;
+const SOUNDS: usize = 14;
+
+/// What a kind of files is. Each has its button, and its application to go back to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Sort {
+    Picture,
+    Video,
+    Sound,
+}
 /// Rows of the question.
 const ROWS: usize = 5;
 
 /// Kinds of files offered in the question, with the extensions that belong to them. Pictures
-/// first, then videos.
-const GROUPS: [(&str, &[&str]); 14] = [
+/// first, then videos, then sounds.
+const GROUPS: [(&str, &[&str]); 17] = [
     ("JPEG", &["jpg"]),
     ("HEIC, HEIF", &["heic", "heif", "heics"]),
     ("PNG", &["png"]),
@@ -40,6 +49,9 @@ const GROUPS: [(&str, &[&str]); 14] = [
     ("AVI, MKV, WebM", &["avi", "mkv", "webm"]),
     ("MPEG", &["mpg", "mpeg", "vob", "mts", "m2ts"]),
     ("WMV, FLV, 3GP", &["wmv", "asf", "flv", "f4v", "3gp", "3g2"]),
+    ("MP3, AAC, M4A", &["mp3", "aac", "m4a"]),
+    ("FLAC, WAV, AIFF", &["flac", "wav", "aiff", "aifc"]),
+    ("Ogg, Opus, WMA", &["ogg", "opus", "wma", "mka"]),
 ];
 
 /// The bundle this program runs from. None for a bare executable.
@@ -346,6 +358,18 @@ fn player(identifier: &str) -> Option<Retained<NSURL>> {
         id.is_some_and(|i| i != ID && i != "com.apple.QuickTimePlayerX")
     });
     other.or(quicktime)
+}
+
+/// The application that gets a kind of sound when Svif gives it up: Music for what it plays,
+/// otherwise what would get a video.
+fn music(identifier: &str) -> Option<Retained<NSURL>> {
+    let w = NSWorkspace::sharedWorkspace();
+    let t = UTType::typeWithIdentifier(&NSString::from_str(identifier))?;
+    let music = w.URLsForApplicationsToOpenContentType(&t).into_iter().find(|u| {
+        let id = files::path(u).and_then(|p| self::identifier(&p));
+        id.is_some_and(|i| i == "com.apple.Music")
+    });
+    music.or_else(|| player(identifier))
 }
 
 fn opens(t: &UTType) -> bool {
@@ -702,14 +726,22 @@ impl App {
                 22.0,
             ));
             view.addSubview(&b);
-            boxes.push((b, types, i >= VIDEOS));
+            let sort = match i {
+                i if i >= SOUNDS => Sort::Sound,
+                i if i >= VIDEOS => Sort::Video,
+                _ => Sort::Picture,
+            };
+            boxes.push((b, types, sort));
         }
         // Everything of a kind at once.
         let mut x = 0.0;
-        for (tag, text) in [tr().types_all_pictures, tr().types_all_videos, tr().types_none]
-            .into_iter()
-            .enumerate()
-        {
+        let all = [
+            tr().types_all_pictures,
+            tr().types_all_videos,
+            tr().types_all_sounds,
+            tr().types_none,
+        ];
+        for (tag, text) in all.into_iter().enumerate() {
             let b = unsafe {
                 NSButton::buttonWithTitle_target_action(
                     &ns(text),
@@ -739,13 +771,13 @@ impl App {
                 return;
             }
             // Only what the user really switched.
-            let todo: Vec<(String, bool, bool)> = boxes
+            let todo: Vec<(String, bool, Sort)> = boxes
                 .iter()
                 .filter(|(b, ..)| b.state() != NSControlStateValueMixed)
-                .flat_map(|(b, types, video)| {
+                .flat_map(|(b, types, sort)| {
                     let on = b.state() == NSControlStateValueOn;
                     let other = types.iter().filter(move |t| t.1 != on);
-                    other.map(move |t| (t.0.identifier().to_string(), on, *video))
+                    other.map(move |t| (t.0.identifier().to_string(), on, *sort))
                 })
                 .collect();
             if !todo.is_empty() {
@@ -754,14 +786,13 @@ impl App {
         });
     }
 
-    /// A button below the kinds of files: 0 turns all pictures on, 1 all videos, 2 everything
-    /// off.
+    /// A button below the kinds of files: 0 turns all pictures on, 1 all videos, 2 all sounds,
+    /// 3 everything off.
     pub fn choose_types(&self, button: isize) {
-        for (b, video) in self.type_boxes.borrow().iter() {
-            let state = match button {
-                0 if !video => NSControlStateValueOn,
-                1 if *video => NSControlStateValueOn,
-                2 => NSControlStateValueOff,
+        for (b, sort) in self.type_boxes.borrow().iter() {
+            let state = match (button, sort) {
+                (0, Sort::Picture) | (1, Sort::Video) | (2, Sort::Sound) => NSControlStateValueOn,
+                (3, _) => NSControlStateValueOff,
                 _ => continue,
             };
             b.setAllowsMixedState(false);
@@ -772,15 +803,14 @@ impl App {
     /// The names of the kinds that are turned on in the question.
     #[cfg(feature = "selftest")]
     pub fn types_for_test(&self) -> Vec<String> {
-        let on = |b: &&(Retained<NSButton>, bool)| b.0.state() == NSControlStateValueOn;
+        let on = |b: &&(Retained<NSButton>, Sort)| b.0.state() == NSControlStateValueOn;
         let boxes = self.type_boxes.borrow();
         boxes.iter().filter(on).map(|b| b.0.title().to_string()).collect()
     }
 
-    /// One after another, because the system may ask about each of them. The last field says
-    /// a video.
-    fn assign(&'static self, mut todo: Vec<(String, bool, bool)>, failed: usize) {
-        let Some((t, on, video)) = todo.pop() else {
+    /// One after another, because the system may ask about each of them.
+    fn assign(&'static self, mut todo: Vec<(String, bool, Sort)>, failed: usize) {
+        let Some((t, on, sort)) = todo.pop() else {
             return self.message(
                 &if failed == 0 {
                     tr().types_done.to_string()
@@ -795,10 +825,10 @@ impl App {
             bundle().and_then(|p| files::url(&p))
         } else {
             // What opens them on a new Mac.
-            if video {
-                player(&t)
-            } else {
-                w.URLForApplicationWithBundleIdentifier(ns_string!("com.apple.Preview"))
+            match sort {
+                Sort::Video => player(&t),
+                Sort::Sound => music(&t),
+                Sort::Picture => w.URLForApplicationWithBundleIdentifier(ns_string!("com.apple.Preview")),
             }
         };
         let (Some(app), Some(t)) = (app, UTType::typeWithIdentifier(&NSString::from_str(&t))) else {

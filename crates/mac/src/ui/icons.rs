@@ -9,6 +9,8 @@ pub const MINUS: &str = "M4.5 10h11";
 pub const PLUS: &str = "M4.5 10h11M10 4.5v11";
 pub const FIT: &str = "M3 5.5h14v9H3zM6.5 8h7v4h-7z";
 pub const FILL: &str = "M3 5.5h14v9H3zM6 12l2-2M14 8l-2 2";
+pub const WIDTH: &str = "M3 5.5h14v9H3zM6 10h8M7.5 8.5 6 10l1.5 1.5M12.5 8.5 14 10l-1.5 1.5";
+pub const HEIGHT: &str = "M3 5.5h14v9H3zM10 7.5v5M8.5 9 10 7.5 11.5 9M8.5 11l1.5 1.5 1.5-1.5";
 pub const LOCK: &str = "M5 9.5h10v7H5zM7 9.5V7a3 3 0 0 1 6 0v2.5";
 pub const HELP: &str = "M7.4 7.6a2.7 2.7 0 1 1 3.9 2.4c-.9.5-1.3 1-1.3 2M10 15v.1";
 pub const ROT_L: &str = "M4 4.5v4h4M4.4 8.5a6.3 6.3 0 1 1-.4 4";
@@ -83,6 +85,8 @@ mod tests {
             PLUS,
             FIT,
             FILL,
+            WIDTH,
+            HEIGHT,
             LOCK,
             HELP,
             ROT_L,

@@ -121,6 +121,7 @@ impl App {
         self.sync_motion();
         // The history comes back.
         self.sync_panels();
+        self.sync_autoplay();
         true
     }
 

@@ -133,6 +133,11 @@ commands!(
     ShowVideos,
     Find,
     Parent,
+    FitWidth,
+    FitHeight,
+    AutoPlay,
+    ShowSounds,
+    SoundContinue,
 );
 
 impl Command {

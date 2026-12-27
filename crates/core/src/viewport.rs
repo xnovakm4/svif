@@ -8,6 +8,9 @@ use crate::geom::{Point, Rect, Size};
 pub enum Mode {
     Fit,
     Fill,
+    /// As wide as the screen, or as high. Unlike `Fit`, a small image is enlarged.
+    Width,
+    Height,
     Free,
 }
 
@@ -72,6 +75,15 @@ impl Viewport {
         (self.screen.w / self.image.w)
             .max(self.screen.h / self.image.h)
             .min(self.max_zoom)
+    }
+    /// The zoom at which the image is as wide as the screen, or as high.
+    pub fn side_zoom(&self, width: bool) -> f64 {
+        let z = if width {
+            self.screen.w / self.image.w
+        } else {
+            self.screen.h / self.image.h
+        };
+        z.clamp(self.min_zoom(), self.max_zoom)
     }
     pub fn min_zoom(&self) -> f64 {
         self.fit_zoom().min(self.min_zoom)
@@ -177,10 +189,8 @@ impl Viewport {
             self.zoom = self.zoom.clamp(self.min_zoom(), self.max_zoom);
             self.settle_mode();
             self.center_on(self.anchor);
-        } else if self.mode == Mode::Fill {
-            self.fill();
         } else {
-            self.fit();
+            self.again();
         }
     }
 
@@ -197,10 +207,28 @@ impl Viewport {
             return;
         }
         match self.mode {
-            Mode::Fit => self.fit(),
-            Mode::Fill => self.fill(),
             Mode::Free => self.center_on(f),
+            _ => self.again(),
         }
+    }
+
+    /// The same way of filling the screen for another image or another screen.
+    fn again(&mut self) {
+        match self.mode {
+            Mode::Fill => self.fill(),
+            Mode::Width => self.fit_side(true),
+            Mode::Height => self.fit_side(false),
+            Mode::Fit | Mode::Free => self.fit(),
+        }
+    }
+
+    /// As wide as the screen, or as high, with the middle of the image in the middle.
+    pub fn fit_side(&mut self, width: bool) {
+        let f = Point::new(0.5, 0.5);
+        self.zoom = self.side_zoom(width);
+        self.mode = if width { Mode::Width } else { Mode::Height };
+        self.center_on(f);
+        self.anchor = f;
     }
 
     pub fn fit(&mut self) {
@@ -253,7 +281,8 @@ impl Viewport {
     }
 
     pub fn toggle_detail(&mut self, at: Point) {
-        if self.is_zoomed() || self.mode != Mode::Fit {
+        // By what is seen: the width or the height of the screen often is the whole image.
+        if (self.zoom / self.fit_zoom() - 1.0).abs() > 1e-3 {
             self.fit()
         } else {
             self.zoom_to(self.detail_zoom(), at)
@@ -299,6 +328,35 @@ mod tests {
     fn under(v: &Viewport, p: Point) -> Point {
         let r = v.image_rect();
         Point::new((p.x - r.x) / v.zoom(), (p.y - r.y) / v.zoom())
+    }
+
+    #[test]
+    fn as_wide_or_as_high_as_the_screen() {
+        // A small video on a wide screen: its height fills it first.
+        let mut v = vp(3440., 1440., 1280., 720.);
+        assert_eq!(v.zoom(), 1.0);
+        v.fit_side(false);
+        assert_eq!((v.mode(), v.zoom()), (Mode::Height, 2.0));
+        let r = v.image_rect();
+        assert_eq!((r.y, r.h, r.x), (0.0, 1440.0, (3440.0 - 2560.0) / 2.0));
+        v.fit_side(true);
+        assert_eq!(v.mode(), Mode::Width);
+        let r = v.image_rect();
+        assert_eq!((r.x, r.w), (0.0, 3440.0));
+        assert!((r.y + r.h / 2.0 - 720.0).abs() < 1e-9 && v.can_pan() && !v.can_pan_x());
+        // It holds for the next image and for another screen.
+        v.set_image(Size::new(1920., 1080.));
+        assert_eq!((v.mode(), v.image_rect().w), (Mode::Width, 3440.0));
+        v.set_screen(Size::new(1920., 1200.));
+        assert_eq!((v.mode(), v.zoom()), (Mode::Width, 1.0));
+        // A large photo gets smaller, and never past the largest zoom.
+        v.set_image(Size::new(8000., 100.));
+        assert_eq!(v.zoom(), 0.24);
+        v.fit_side(false);
+        assert_eq!(v.zoom(), 12.0f64.min(v.max_zoom()));
+        // Any other zoom leaves it.
+        v.zoom_by(0.5, Point::new(960., 600.));
+        assert_eq!(v.mode(), Mode::Free);
     }
 
     #[test]

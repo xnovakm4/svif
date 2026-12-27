@@ -45,7 +45,7 @@ struct SvifInfo {
     full_range: i32,
     seekable: i32,
     audio_dropped: i32,
-    reserved: i32,
+    bit_rate: i32,
     format_name: [c_char; 32],
     video_codec: [c_char; 32],
     audio_codec: [c_char; 32],
@@ -82,6 +82,7 @@ const END: i32 = 1;
 const ERR_SEEK: i32 = -9;
 const NO_AUDIO: u32 = 1;
 const HARDWARE: u32 = 2;
+const SOUND_ONLY: u32 = 8;
 const EXACT: u32 = 1;
 const KIND_VIDEO: i32 = 1;
 const BGRA: i32 = 0;
@@ -109,6 +110,8 @@ unsafe extern "C" {
     ) -> i32;
     fn svif_seek(m: *mut SvifMedia, t: f64, flags: u32, reached: *mut f64) -> i32;
     fn svif_abort(m: *mut SvifMedia);
+    fn svif_cover(m: *const SvifMedia, data: *mut *const u8, len: *mut usize) -> i32;
+    fn svif_tag(m: *const SvifMedia, key: *const c_char, out: *mut c_char, len: usize) -> i32;
     fn svif_last_error(m: *const SvifMedia) -> *const c_char;
     fn svif_thumbnail(
         path: *const c_char,
@@ -124,6 +127,9 @@ unsafe extern "C" {
     fn svif_ffmpeg_version() -> *const c_char;
     fn svif_ffmpeg_license() -> *const c_char;
 }
+
+/// A cover larger than this is not a cover.
+const MAX_COVER: usize = 64 << 20;
 
 /// The largest side of a picture taken from a video.
 pub const MAX_PICTURE: i32 = 4096;
@@ -167,6 +173,13 @@ pub struct Facts {
     /// Quarter turns clockwise that show the decoded picture upright.
     pub quarters: u8,
     pub sound: bool,
+    /// It has pictures. A file with sound only has none, and its size is one pixel.
+    pub pictures: bool,
+    /// Of the sound in the file: samples in a second and channels. Zero without sound.
+    pub sample_rate: i32,
+    pub channels: i32,
+    /// Bits in a second of the whole file, zero when not known.
+    pub bit_rate: i32,
     /// There is a sound that cannot be played.
     pub sound_lost: bool,
     pub can_seek: bool,
@@ -239,6 +252,41 @@ impl Media {
         Media::open_with(path, if sound { 0 } else { NO_AUDIO }, 0)
     }
 
+    /// A file with sound only. A picture inside is its cover, not a video.
+    pub fn open_sound(path: &Path) -> Result<Media, String> {
+        Media::open_with(path, SOUND_ONLY, 0)
+    }
+
+    /// What is played: a video with its sound, or a sound.
+    pub fn open_played(path: &Path) -> Result<Media, String> {
+        if svif_core::list::is_sound(path) {
+            Media::open_sound(path)
+        } else {
+            Media::open(path, true)
+        }
+    }
+
+    /// What the file says about itself under this name, like "title" or "artist".
+    pub fn tag(&self, key: &str) -> Option<String> {
+        let key = CString::new(key).ok()?;
+        let mut out = [0 as c_char; 512];
+        let r = unsafe { svif_tag(self.handle.0.as_ptr(), key.as_ptr(), out.as_mut_ptr(), out.len()) };
+        let text = name(&out);
+        let text = text.trim();
+        (r == OK && !text.is_empty()).then(|| text.to_string())
+    }
+
+    /// The picture stored in the file, as the bytes of a JPEG or PNG file.
+    pub fn cover(&self) -> Option<Vec<u8>> {
+        let (mut data, mut len) = (std::ptr::null(), 0usize);
+        let r = unsafe { svif_cover(self.handle.0.as_ptr(), &mut data, &mut len) };
+        if r != OK || data.is_null() || len == 0 || len > MAX_COVER {
+            return None;
+        }
+        // Ours as long as the file is open.
+        Some(unsafe { std::slice::from_raw_parts(data, len) }.to_vec())
+    }
+
     /// For small pictures in a hurry: without sound, decoded by the chip where it can, and
     /// otherwise by a few threads only, which keep fewer large pictures waiting.
     pub fn open_light(path: &Path) -> Result<Media, String> {
@@ -276,6 +324,10 @@ impl Media {
             coded: (i.coded_width, i.coded_height),
             quarters: ((i.rotation / 90).rem_euclid(4)) as u8,
             sound: i.has_audio != 0,
+            pictures: flags & SOUND_ONLY == 0,
+            sample_rate: i.src_sample_rate,
+            channels: i.src_channels,
+            bit_rate: i.bit_rate,
             sound_lost: i.audio_dropped != 0,
             can_seek: i.seekable != 0,
             container: name(&i.format_name),
@@ -410,6 +462,36 @@ pub fn facts(path: &Path) -> Option<Facts> {
     Media::open(path, true).ok().map(|m| m.facts.clone())
 }
 
+/// What a file with sound says about itself.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Song {
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub year: Option<String>,
+}
+
+/// What a sound is and how long, and what it says about itself.
+pub fn sound_facts(path: &Path) -> Option<(Facts, Song)> {
+    let m = Media::open_sound(path).ok()?;
+    let song = Song {
+        title: m.tag("title"),
+        artist: m.tag("artist").or_else(|| m.tag("album_artist")),
+        album: m.tag("album"),
+        // "2019-05-03" too.
+        year: m
+            .tag("date")
+            .or_else(|| m.tag("year"))
+            .map(|d| d.chars().take(4).collect()),
+    };
+    Some((m.facts.clone(), song))
+}
+
+/// The cover inside a file with sound.
+pub fn cover(path: &Path) -> Option<Vec<u8>> {
+    Media::open_sound(path).ok()?.cover()
+}
+
 /// One picture of a video, upright: from a tenth of its length, where there usually is more to
 /// see than at the very start. The longer side is at most `side` pixels.
 pub fn picture(path: &Path, side: i32) -> Option<CFRetained<CGImage>> {
@@ -493,6 +575,66 @@ const _: () = {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `SVIF_CLIPS=folder cargo test -p svif clips_sound -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn clips_sound() {
+        let Some(dir) = std::env::var_os("SVIF_CLIPS") else {
+            return;
+        };
+        let mut files: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        files.sort();
+        for f in files.iter().filter(|f| svif_core::list::is_sound(f)) {
+            let name = f.file_name().unwrap().to_string_lossy().into_owned();
+            let (facts, song) = sound_facts(f).unwrap_or_else(|| panic!("{name}: does not open"));
+            assert!(
+                facts.sound && !facts.pictures && facts.duration > 0.0,
+                "{name}: {facts:?}"
+            );
+            let mut m = Media::open_sound(f).unwrap();
+            // All of it, then from the middle.
+            let mut heard = 0.0;
+            while let Some(i) = m.next().unwrap() {
+                match i {
+                    Item::Sound { samples, .. } => heard += samples.len() as f64 / 2.0 / RATE as f64,
+                    Item::Picture { .. } => panic!("{name}: a picture in a sound"),
+                }
+            }
+            assert!(
+                (heard - facts.duration).abs() < 0.2,
+                "{name}: {heard} of {}",
+                facts.duration
+            );
+            let half = facts.duration / 2.0;
+            let reached = m
+                .seek(half, true)
+                .unwrap_or_else(|e| panic!("{name}: no jump: {e}"));
+            let first = match m.next().unwrap() {
+                Some(Item::Sound { at, .. }) => at,
+                _ => panic!("{name}: nothing after the jump"),
+            };
+            // ASF knows only some places to jump to.
+            let near = if name.ends_with(".wma") { 0.3 } else { 0.05 };
+            assert!(
+                (first - half).abs() < near,
+                "{name}: {first} after a jump to {half} ({reached:?})"
+            );
+            println!(
+                "{name}: {:.2} s, {} {} Hz x{} {} b/s, cover {:?}, {song:?}",
+                facts.duration,
+                facts.audio,
+                facts.sample_rate,
+                facts.channels,
+                facts.bit_rate,
+                m.cover().map(|c| c.len()),
+            );
+        }
+    }
 
     #[test]
     fn pictures_turn() {

@@ -59,6 +59,45 @@ enum Stored {
     Pixels(CFRetained<CGImageSource>),
     Vector(Vector),
     Video(std::path::PathBuf),
+    /// A sound without a cover: a drawn note stands for it.
+    Note,
+}
+
+/// The side of the picture that stands for a sound without a cover.
+const NOTE: f64 = 1024.0;
+
+/// Two joined notes on a dark square.
+fn note(side: usize) -> Option<CFRetained<CGImage>> {
+    let side = side.max(16);
+    let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))?;
+    let info = CGImageAlphaInfo::NoneSkipLast.0;
+    let c = unsafe { CGBitmapContextCreate(std::ptr::null_mut(), side, side, 8, 0, Some(&space), info) }?;
+    let c = Some(&*c);
+    let s = side as f64;
+    let rect =
+        |x: f64, y: f64, w: f64, h: f64| CGRect::new(CGPoint::new(x * s, y * s), CGSize::new(w * s, h * s));
+    CGContext::set_rgb_fill_color(c, 0.13, 0.14, 0.16, 1.0);
+    CGContext::fill_rect(c, rect(0.0, 0.0, 1.0, 1.0));
+    CGContext::set_rgb_fill_color(c, 0.62, 0.65, 0.70, 1.0);
+    // Heads, stems and the beam that joins them, which rises to the right.
+    for (x, y) in [(0.36, 0.30), (0.64, 0.36)] {
+        CGContext::fill_ellipse_in_rect(c, rect(x - 0.085, y - 0.062, 0.17, 0.124));
+        CGContext::fill_rect(c, rect(x + 0.06, y, 0.025, 0.39));
+    }
+    CGContext::begin_path(c);
+    for (i, (x, y)) in [(0.42, 0.70), (0.725, 0.76), (0.725, 0.67), (0.42, 0.61)]
+        .into_iter()
+        .enumerate()
+    {
+        if i == 0 {
+            CGContext::move_to_point(c, x * s, y * s);
+        } else {
+            CGContext::add_line_to_point(c, x * s, y * s);
+        }
+    }
+    CGContext::close_path(c);
+    CGContext::fill_path(c);
+    CGBitmapContextCreateImage(c)
 }
 
 pub struct Source {
@@ -94,11 +133,32 @@ impl Source {
                 content: Stored::Video(path.to_path_buf()),
             });
         }
-        let url = CFURL::from_file_path(path)?;
         let no = CFBoolean::new(false);
-        let source = unsafe {
-            CGImageSource::with_url(&url, Some(&dict(&[(kCGImageSourceShouldCache, no.as_ref())])))
-        }?;
+        let options = dict(&[(unsafe { kCGImageSourceShouldCache }, no.as_ref())]);
+        let source = if svif_core::list::is_sound(path) {
+            // Its cover is the picture, when it has one that can be read.
+            let cover = crate::media::cover(path).and_then(|bytes| unsafe {
+                let s = CGImageSource::with_data(&CFData::from_bytes(&bytes), Some(&options))?;
+                let p = s.properties_at_index(0, None)?;
+                let side = |k| get_f64(&p, k).is_some_and(|v| v >= 1.0);
+                (side(kCGImagePropertyPixelWidth) && side(kCGImagePropertyPixelHeight)).then_some(s)
+            });
+            match cover {
+                Some(s) => s,
+                None => {
+                    return Some(Source {
+                        props: dict(&[]),
+                        format: Format::Other,
+                        size: Size::new(NOTE, NOTE),
+                        orientation: Orientation::from_exif(1),
+                        content: Stored::Note,
+                    });
+                }
+            }
+        } else {
+            let url = CFURL::from_file_path(path)?;
+            unsafe { CGImageSource::with_url(&url, Some(&options)) }?
+        };
         let props = unsafe { source.properties_at_index(0, None) }?;
         let (w, h) = unsafe {
             (
@@ -133,7 +193,11 @@ impl Source {
         Some(Source {
             content: Stored::Pixels(source),
             props,
-            format,
+            // The quick way for PNG reads the file itself, which is no picture here.
+            format: match format {
+                Format::Png if svif_core::list::is_sound(path) => Format::Other,
+                f => f,
+            },
             size: Size::new(w, h),
             orientation: Orientation::from_exif(o as i64),
         })
@@ -181,6 +245,7 @@ impl Source {
                 let side = self.size.w.max(self.size.h) / reduce.max(1) as f64;
                 return crate::media::picture(p, side.ceil() as i32);
             }
+            Stored::Note => return note((NOTE / reduce.max(1) as f64) as usize),
         };
         let no = CFBoolean::new(false);
         let yes = CFBoolean::new(true);
@@ -213,7 +278,7 @@ impl Source {
     pub fn full_image(&self) -> Option<CFRetained<CGImage>> {
         match &self.content {
             Stored::Pixels(s) => unsafe { s.image_at_index(0, None) },
-            Stored::Vector(_) | Stored::Video(_) => self.image(1),
+            Stored::Vector(_) | Stored::Video(_) | Stored::Note => self.image(1),
         }
     }
 
@@ -230,6 +295,7 @@ impl Source {
                 );
             }
             Stored::Video(p) => return crate::media::picture(p, side),
+            Stored::Note => return note(side.clamp(16, NOTE as i32) as usize),
         };
         let yes = CFBoolean::new(true);
         let side = CFNumber::new_i32(side);

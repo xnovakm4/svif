@@ -71,13 +71,26 @@
 			</array>
 		</dict>
 		<dict>
+			<key>CFBundleTypeName</key><string>Sound</string>
+			<key>CFBundleTypeRole</key><string>Viewer</string>
+			<key>LSHandlerRank</key><string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.mp3</string><string>com.apple.m4a-audio</string><string>public.mpeg-4-audio</string>
+				<string>public.aac-audio</string><string>org.xiph.flac</string>
+				<string>com.microsoft.waveform-audio</string><string>public.aiff-audio</string>
+				<string>public.aifc-audio</string><string>org.xiph.ogg-audio</string>
+				<string>com.microsoft.windows-media-wma</string><string>org.matroska.mka</string>
+			</array>
+		</dict>
+		<dict>
 			<key>CFBundleTypeName</key><string>Folder</string>
 			<key>CFBundleTypeRole</key><string>Viewer</string>
 			<key>LSHandlerRank</key><string>Alternate</string>
 			<key>LSItemContentTypes</key><array><string>public.folder</string></array>
 		</dict>
 	</array>
-	<!-- macOS does not know Matroska by itself. -->
+	<!-- macOS does not know Matroska and Ogg by itself. -->
 	<key>UTImportedTypeDeclarations</key>
 	<array>
 		<dict>
@@ -88,6 +101,27 @@
 			<dict>
 				<key>public.filename-extension</key><array><string>mkv</string></array>
 				<key>public.mime-type</key><array><string>video/x-matroska</string></array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeIdentifier</key><string>org.matroska.mka</string>
+			<key>UTTypeDescription</key><string>Matroska audio</string>
+			<key>UTTypeConformsTo</key><array><string>public.audio</string></array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key><array><string>mka</string></array>
+				<key>public.mime-type</key><array><string>audio/x-matroska</string></array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeIdentifier</key><string>org.xiph.ogg-audio</string>
+			<key>UTTypeDescription</key><string>Ogg audio</string>
+			<key>UTTypeConformsTo</key><array><string>public.audio</string></array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array><string>ogg</string><string>oga</string><string>opus</string></array>
+				<key>public.mime-type</key><array><string>audio/ogg</string></array>
 			</dict>
 		</dict>
 	</array>

@@ -13,8 +13,10 @@ use svif_core::info::clock;
 use svif_core::lang::tr;
 
 const HEIGHT: f64 = 46.0;
-const WIDEST: f64 = 620.0;
-const NARROWEST: f64 = 460.0;
+const WIDEST: f64 = 800.0;
+const NARROWEST: f64 = 640.0;
+/// The buttons of the size at the right end: three with a picture and the one with the number.
+const SIZES: f64 = 3.0 * 38.0 + 58.0;
 /// The slider of the place counts in these.
 pub const STEPS: f64 = 10_000.0;
 
@@ -30,6 +32,13 @@ pub struct State {
     pub sound: bool,
     /// The user holds the slider, it is not moved under the hand.
     pub dragging: bool,
+    /// Not a sound, which has no size to change.
+    pub pictures: bool,
+    /// How large the video is, and which of the ways to fill the screen holds.
+    pub zoom: f64,
+    pub whole: bool,
+    pub width: bool,
+    pub height: bool,
 }
 
 pub struct FilmBar {
@@ -43,6 +52,10 @@ pub struct FilmBar {
     loud: Retained<Button>,
     silent: Retained<Button>,
     volume: Retained<NSSlider>,
+    whole: Retained<Button>,
+    percent: Retained<Button>,
+    wide: Retained<Button>,
+    high: Retained<Button>,
 }
 
 impl FilmBar {
@@ -58,6 +71,18 @@ impl FilmBar {
         let pause = button(icons::PAUSE, Command::Play, &tip(tr().film_pause, tr().key_space));
         let loud = button(icons::SOUND, Command::Mute, tr().film_mute);
         let silent = button(icons::SILENT, Command::Mute, tr().film_unmute);
+        let whole = button(icons::FIT, Command::Fit, &tip(tr().film_whole, "B"));
+        let wide = button(icons::WIDTH, Command::FitWidth, &tip(tr().fit_width, "X"));
+        let high = button(icons::HEIGHT, Command::FitHeight, &tip(tr().fit_height, "Y"));
+        let percent = Button::new(
+            mtm,
+            Look::Text,
+            "",
+            Command::Full,
+            &tip(tr().actual_size, "A"),
+            rect(0.0, 5.0, 56.0, 36.0),
+        );
+        content.addSubview(&percent);
         let text = || {
             let l = label(mtm, &digits(12.0, Weight::Medium), &ink());
             content.addSubview(&l);
@@ -99,6 +124,10 @@ impl FilmBar {
             loud,
             silent,
             volume,
+            whole,
+            percent,
+            wide,
+            high,
         }
     }
 
@@ -115,11 +144,13 @@ impl FilmBar {
         }
         // From the left: the button and the time. From the right: loudness and the length.
         let quiet = self.volume.isHidden() && self.loud.isHidden() && self.silent.isHidden();
-        let right = if quiet {
-            12.0
-        } else {
-            8.0 + 36.0 + 6.0 + 70.0 + 12.0
-        };
+        let sizes = if self.whole.isHidden() { 0.0 } else { SIZES };
+        let right = sizes
+            + if quiet {
+                12.0
+            } else {
+                8.0 + 36.0 + 6.0 + 70.0 + 12.0
+            };
         for b in [&self.play, &self.pause] {
             b.setFrameOrigin(NSPoint::new(6.0, 5.0));
         }
@@ -134,10 +165,23 @@ impl FilmBar {
         for b in [&self.loud, &self.silent] {
             b.setFrameOrigin(NSPoint::new(w - right + 8.0, 5.0));
         }
-        self.volume.setFrame(rect(w - 12.0 - 70.0, 11.0, 70.0, 24.0));
+        self.volume
+            .setFrame(rect(w - sizes - 12.0 - 70.0, 11.0, 70.0, 24.0));
+        let x = w - 6.0 - SIZES;
+        self.whole.setFrameOrigin(NSPoint::new(x + 2.0, 5.0));
+        self.percent.setFrameOrigin(NSPoint::new(x + 40.0, 5.0));
+        self.wide.setFrameOrigin(NSPoint::new(x + 98.0, 5.0));
+        self.high.setFrameOrigin(NSPoint::new(x + 136.0, 5.0));
     }
 
     pub fn set(&self, s: &State) {
+        self.percent.set_text(&crate::app::percent(s.zoom));
+        for b in [&self.whole, &self.percent, &self.wide, &self.high] {
+            b.setHidden(!s.pictures);
+        }
+        self.whole.set_on(s.whole);
+        self.wide.set_on(s.width);
+        self.high.set_on(s.height);
         self.play.setHidden(s.playing);
         self.pause.setHidden(!s.playing);
         set_text(&self.at, &clock(s.at));
@@ -167,6 +211,25 @@ impl FilmBar {
         if (self.volume.doubleValue() - v).abs() > 0.001 {
             self.volume.setDoubleValue(v);
         }
+    }
+
+    #[cfg(feature = "selftest")]
+    pub fn sizes_hidden(&self) -> bool {
+        [&self.whole, &self.percent, &self.wide, &self.high]
+            .iter()
+            .all(|b| b.isHidden())
+    }
+
+    /// The number on the button of the size, and which of the others are on.
+    #[cfg(feature = "selftest")]
+    pub fn sizes(&self) -> (String, bool, bool, bool) {
+        let on = |b: &Button| b.state() == NSControlStateValueOn;
+        (
+            self.percent.title().to_string(),
+            on(&self.whole),
+            on(&self.wide),
+            on(&self.high),
+        )
     }
 
     #[cfg(feature = "selftest")]

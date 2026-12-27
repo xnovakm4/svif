@@ -73,12 +73,13 @@ fn is_guarded(p: &Path, entered: &HashSet<PathBuf>) -> bool {
 }
 
 impl Model {
-    fn arrangement(&self) -> Arrangement {
+    pub(super) fn arrangement(&self) -> Arrangement {
         Arrangement {
             by: self.cfg.sort_by,
             descending: self.cfg.sort_descending,
             kind: self.kind,
             search: self.search.clone(),
+            sounds_too: self.fixed,
         }
     }
 
@@ -131,8 +132,8 @@ impl Model {
     /// The first listing. The opened file has to be seen whatever the filter is.
     pub(super) fn adopt_all(&mut self, files: Vec<FoundFile>, opened: Option<usize>) {
         let path = opened.and_then(|i| files.get(i)).map(|f| f.path.clone());
-        if path.as_ref().is_some_and(|p| !self.kind.fits(p)) {
-            self.kind = Kind::All;
+        if let Some(p) = path.as_ref().filter(|p| !self.kind.fits(p)) {
+            self.kind = Kind::showing(p);
         }
         self.all = files;
         let files = self.arranged();
@@ -179,7 +180,7 @@ impl Model {
         for (i, f) in self.all.iter().enumerate() {
             let p = &f.path;
             // Also the video of a photo that was opened by itself, a listing leaves it out.
-            let unusual = !svif_core::list::is_image(p) || svif_core::list::is_companion(p);
+            let unusual = !svif_core::list::is_listed(p) || svif_core::list::is_companion(p);
             if unusual && !files.iter().any(|g| g.path == *p) && p.exists() {
                 files.insert(i.min(files.len()), f.clone());
             }
@@ -268,7 +269,7 @@ impl App {
         {
             let mut m = self.m.borrow_mut();
             if !m.list.entries().iter().any(|e| e.path() == p) {
-                m.kind = Kind::All;
+                m.kind = Kind::showing(p);
                 m.search.clear();
                 m.arrange();
             }
@@ -365,6 +366,10 @@ impl App {
     pub(super) fn sync_browser(&'static self) {
         let on = self.m.borrow().grid;
         self.stop_video();
+        if on {
+            // A video chosen among the thumbnails plays when it is opened from there.
+            self.auto_played.set(None);
+        }
         self.sync_preview();
         // Hiding a view with the cursor would leave the keyboard nowhere.
         self.focus_photos();
