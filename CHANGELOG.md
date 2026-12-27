@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.7.0
 
 - Videos: MP4, MOV, MKV, AVI, WebM, WMV, FLV, MPEG and others are listed among the photos with a picture and a
   thumbnail, and play with sound after P or a click on the round button. A bar shows the place and the loudness; Space
