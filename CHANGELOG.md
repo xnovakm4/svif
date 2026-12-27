@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.7.1
 
 - What a video shows in its thumbnail is kept as a small video next to the kept thumbnails, after it played once. The
   next time only that small one plays: it starts at once and takes little of the processor, also for a 4K video and on
