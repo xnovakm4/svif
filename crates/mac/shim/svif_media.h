@@ -70,6 +70,16 @@ extern "C" {
 /* Item kinds. */
 #define SVIF_KIND_VIDEO 1
 #define SVIF_KIND_AUDIO 2
+#define SVIF_KIND_TEXT  3   /* a line of subtitles, see svif_text_choose */
+
+/* Subtitles kept as text: how many tracks are listed and how many lines wait. */
+#define SVIF_MAX_TEXTS 32
+#define SVIF_CUES      64
+#define SVIF_CUE_BYTES 4096
+
+/* Track flags. */
+#define SVIF_TEXT_DEFAULT 1u
+#define SVIF_TEXT_FORCED  2u
 
 /* Item flags. */
 #define SVIF_ITEM_KEYFRAME 1u
@@ -125,6 +135,9 @@ typedef struct SvifItem {
     int32_t  nb_frames;       /* audio: sample frames (each = 2 floats: left, right) */
     int32_t  reserved;
     const float *samples;     /* audio: shim-owned, valid until the next svif_next/svif_seek/svif_close */
+    const char *text;         /* text: one event as the decoder gives it, an ASS "Dialogue" line without
+                               * its times (ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text);
+                               * zero-terminated, valid until the next svif_next/svif_seek/svif_text_choose/svif_close */
 } SvifItem;
 
 typedef struct SvifPicture {
@@ -219,6 +232,21 @@ int svif_cover(const SvifMedia *m, const uint8_t **data, size_t *len);
  * "genre", "track"... Zero-terminated UTF-8 as stored, cut to outlen - 1
  * bytes. SVIF_EOF (and an empty string) if the file does not say. */
 int svif_tag(const SvifMedia *m, const char *key, char *out, size_t outlen);
+
+/* Subtitles stored in the file as text (SubRip, ASS, WebVTT, MPEG-4 timed
+ * text). Pictures of subtitles (DVD, Blu-ray) are not listed. */
+int svif_texts(const SvifMedia *m);
+
+/* Language ("cze", "en") and title of track i as the file says, empty if it
+ * does not. *flags (may be NULL) gets SVIF_TEXT_*. */
+int svif_text_info(const SvifMedia *m, int32_t i, char *lang, size_t langlen,
+                   char *title, size_t titlelen, uint32_t *flags);
+
+/* Read track i from now on: its lines come from svif_next as SVIF_KIND_TEXT
+ * items as soon as they are read from the file, which is before their time.
+ * Lines read already are forgotten, and those of the place where the file is
+ * being read are missed; seek to get them. i < 0 reads none. */
+int svif_text_choose(SvifMedia *m, int32_t i);
 
 /* Make a running or future call on this handle return SVIF_ERR_ABORTED as soon
  * as possible. Safe from any thread. Sticky: afterwards only svif_close is

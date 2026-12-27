@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Subtitles of videos: from a file next to the video (.srt, .vtt, .ass, .ssa, .sub) or kept inside it as text
+  (Matroska, MP4). T or a button in the bar goes through them and turns them off, Settings > Show Subtitles is for
+  all videos. Old files in Windows-1250 are read right. Subtitles stored as pictures are not shown.
+
 ## 0.8.1
 
 - A video or a sound that does not play has its bar on screen, to be started from. The round button in the upper

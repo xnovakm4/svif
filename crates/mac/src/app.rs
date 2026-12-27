@@ -282,6 +282,7 @@ struct Ui {
     video: Retained<ui::widgets::Plain>,
     motion: MotionButton,
     film: ui::film::FilmBar,
+    words: ui::film::Words,
     tip: Tip,
     crop: Crop,
     studio: StudioBar,
@@ -443,6 +444,7 @@ impl App {
                 },
                 motion: MotionButton::new(mtm),
                 film: ui::film::FilmBar::new(mtm),
+                words: ui::film::Words::new(mtm),
                 tip: Tip::new(mtm),
                 crop: Crop::new(mtm),
                 studio: StudioBar::new(mtm),
@@ -458,9 +460,10 @@ impl App {
                 timer,
             }
         };
-        let views: [&NSView; 22] = [
+        let views: [&NSView; 23] = [
             &ui.metal,
             &ui.video,
+            &ui.words.view,
             &ui.text.view,
             &ui.motion.view,
             &ui.film.view,
@@ -2462,6 +2465,8 @@ impl App {
                 return self.configure(move |c| c.panel_blur = on);
             }
             AutoUpdate => return self.toggle_update_check(),
+            Subtitles => return self.toggle_texts(),
+            NextSubtitles => return self.next_text(),
             AutoPlay => {
                 let on = !self.cfg(|c| c.video_autoplay);
                 self.configure(move |c| c.video_autoplay = on);
@@ -2923,6 +2928,7 @@ impl App {
             FitWidth => Some(m.view.mode() == Mode::Width),
             FitHeight => Some(m.view.mode() == Mode::Height),
             AutoPlay => Some(m.cfg.video_autoplay),
+            Subtitles => Some(m.cfg.video_subtitles),
             Lock => Some(m.view.locked()),
             PinTop => pin(Edge::Top),
             PinLeft => pin(Edge::Left),
@@ -2979,8 +2985,8 @@ impl App {
             Undo => mine && m.can_undo(),
             Redo => mine && m.can_redo(),
             Open | WheelBrowses | WheelZooms | DeviceAuto | DeviceMouse | DeviceTrackpad | Memory2
-            | Memory4 | Memory8 | Blur | AutoUpdate | AutoPlay | RememberEdits | KeepThumbs | StartLast
-            | StartPictures | StartFolder | StartNothing | PhotoText | SettingsFile => true,
+            | Memory4 | Memory8 | Blur | AutoUpdate | AutoPlay | Subtitles | RememberEdits | KeepThumbs
+            | StartLast | StartPictures | StartFolder | StartNothing | PhotoText | SettingsFile => true,
             SortName | SortDate | SortSize | SortType | SortReverse | ShowAll | ShowPictures | ShowRaw
             | ShowDrawings | ShowVideos | ShowSounds | ShowSupported | SoundContinue => true,
             Window | Grid | Install | Update | FileTypes | Help | Find => m.visible && mine,
@@ -3178,6 +3184,7 @@ impl App {
                     "m" => once(if shift { FlipDown } else { FlipAcross }),
                     "e" => once(if shift { Auto } else { Adjust }),
                     "w" => once(OpenWith),
+                    "t" if self.is_video() => once(NextSubtitles),
                     "t" => once(Slideshow),
                     "g" => once(Grid),
                     "i" => once(PinRight),

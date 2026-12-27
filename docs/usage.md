@@ -64,10 +64,19 @@ the whole video, its real size with the present zoom as a number, as wide as the
 | ← → | 5 seconds back and forward, with Shift 30 seconds |
 | ↑ ↓ | louder and quieter |
 | M | sound off and on |
+| T | the next subtitles, and none after the last ones |
 | A, B | real size, whole video |
 | X, Y | as wide as the screen, as high as the screen |
 | + − | larger and smaller |
 | Esc | back to the picture of the video |
+
+Subtitles are shown when the video has them: in a file next to it with the same name (`film.srt` or `film.cs.srt`
+for `film.mkv`; SubRip, WebVTT, SubStation Alpha and MicroDVD, that is `.srt`, `.vtt`, `.ass`, `.ssa` and `.sub`), or
+kept inside it as text, as Matroska and MP4 files have them. A file next to the video comes first, then the language
+that the system is read in. T or the button in the bar goes to the next ones and after the last ones turns them off;
+Settings → **Show Subtitles** turns them on or off for all videos. Old files written in Windows-1250 are read right when
+Czech or another language of Central Europe is among the first languages of the system. Subtitles stored as pictures,
+as on DVD and Blu-ray discs, are not shown, and neither are the colours and places that a file asks for.
 
 While a video is open the arrows belong to it. Page Up and Page Down, the wheel and Esc followed by an arrow go to
 another file. After Esc the video does not start by itself again until it is opened anew. A video can be made larger and

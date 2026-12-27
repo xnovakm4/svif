@@ -262,6 +262,11 @@ film_unmute = Sound On
 film_place = Place in the video
 film_volume = Volume
 film_whole = Whole Video
+film_texts = Subtitles
+subtitles = Show Subtitles
+subtitles_on = Subtitles: {name}
+subtitles_off = Subtitles off
+subtitles_none = This video has no subtitles
 key_space = Space
 not_for_video = Videos and sounds can only be played
 

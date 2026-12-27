@@ -35,7 +35,7 @@
 /* crates/mac/src/media.rs declares the same structures and checks the same sizes. */
 _Static_assert(sizeof(SvifOpenOptions) == 32, "SvifOpenOptions");
 _Static_assert(sizeof(SvifInfo) == 232, "SvifInfo");
-_Static_assert(sizeof(SvifItem) == 48, "SvifItem");
+_Static_assert(sizeof(SvifItem) == 56, "SvifItem");
 _Static_assert(sizeof(SvifThumb) == 32, "SvifThumb");
 
 #define DEFAULT_FORMATS \
@@ -102,6 +102,18 @@ struct SvifMedia {
     double a_clock;
     int a_clock_valid, a_tail_done;
     double a_trim;           /* drop audio before this time; NAN = off */
+
+    /* subtitles as text */
+    int texts[SVIF_MAX_TEXTS]; /* stream indexes */
+    int n_texts;
+    int text_idx;            /* the stream being read, -1 = none */
+    AVCodecContext *text_dec;
+    struct {
+        double pts, dur;
+        char *text;
+    } cue[SVIF_CUES];        /* read and not handed out yet, a ring */
+    int cue_head, cue_n;
+    char *cue_out;           /* the one handed out last */
 
     SvifStats st;
     SvifInfo info;
@@ -246,6 +258,120 @@ static int accept_frame(SvifMedia *m, Track *t)
     return 0;
 }
 
+/* ---------- subtitles ---------- */
+
+static void cues_clear(SvifMedia *m)
+{
+    while (m->cue_n > 0) {
+        av_freep(&m->cue[m->cue_head].text);
+        m->cue_head = (m->cue_head + 1) % SVIF_CUES;
+        m->cue_n--;
+    }
+    m->cue_head = 0;
+    av_freep(&m->cue_out);
+}
+
+/* One packet of the chosen track. It is decoded at once and its lines wait for
+ * svif_next. A full ring loses its oldest line. Errors only lose the line. */
+static void read_text(SvifMedia *m, const AVPacket *p)
+{
+    AVSubtitle sub;
+    int got = 0;
+    if (!m->text_dec || p->size <= 0 || p->size > (1 << 20))
+        return;
+    memset(&sub, 0, sizeof(sub));
+    if (avcodec_decode_subtitle2(m->text_dec, &sub, &got, p) < 0 || !got)
+        return;
+    AVRational tb = m->fmt->streams[m->text_idx]->time_base;
+    int64_t pt = p->pts != AV_NOPTS_VALUE ? p->pts : p->dts;
+    double at = pt != AV_NOPTS_VALUE ? (double)pt * av_q2d(tb) - m->start : NAN;
+    double dur = p->duration > 0 ? (double)p->duration * av_q2d(tb) : 0;
+    if (sub.end_display_time != UINT32_MAX && sub.end_display_time > sub.start_display_time)
+        dur = (double)(sub.end_display_time - sub.start_display_time) / 1000.0;
+    at += (double)sub.start_display_time / 1000.0;
+    if (isfinite(at) && fabs(at) <= MAX_SECONDS && isfinite(dur) && dur >= 0) {
+        for (unsigned i = 0; i < sub.num_rects; i++) {
+            const AVSubtitleRect *r = sub.rects[i];
+            if (!r || r->type != SUBTITLE_ASS || !r->ass)
+                continue;
+            char *text = av_strndup(r->ass, SVIF_CUE_BYTES - 1);
+            if (!text)
+                break;
+            if (m->cue_n == SVIF_CUES) {
+                av_freep(&m->cue[m->cue_head].text);
+                m->cue_head = (m->cue_head + 1) % SVIF_CUES;
+                m->cue_n--;
+            }
+            int at_i = (m->cue_head + m->cue_n) % SVIF_CUES;
+            m->cue[at_i].pts = at;
+            m->cue[at_i].dur = dur > 86400.0 ? 0 : dur;
+            m->cue[at_i].text = text;
+            m->cue_n++;
+        }
+    }
+    avsubtitle_free(&sub);
+}
+
+static int is_text_stream(const AVStream *s)
+{
+    if (s->codecpar->codec_type != AVMEDIA_TYPE_SUBTITLE)
+        return 0;
+    const AVCodecDescriptor *d = avcodec_descriptor_get(s->codecpar->codec_id);
+    return d && (d->props & AV_CODEC_PROP_TEXT_SUB) && avcodec_find_decoder(s->codecpar->codec_id);
+}
+
+int svif_texts(const SvifMedia *m)
+{
+    return m ? m->n_texts : 0;
+}
+
+int svif_text_info(const SvifMedia *m, int32_t i, char *lang, size_t langlen,
+                   char *title, size_t titlelen, uint32_t *flags)
+{
+    if (!m || i < 0 || i >= m->n_texts || !lang || !langlen || !title || !titlelen)
+        return SVIF_ERR_ARG;
+    const AVStream *s = m->fmt->streams[m->texts[i]];
+    const AVDictionaryEntry *e = av_dict_get(s->metadata, "language", NULL, 0);
+    copy_name(lang, langlen, e && e->value ? e->value : "");
+    e = av_dict_get(s->metadata, "title", NULL, 0);
+    copy_name(title, titlelen, e && e->value ? e->value : "");
+    if (flags)
+        *flags = (s->disposition & AV_DISPOSITION_DEFAULT ? SVIF_TEXT_DEFAULT : 0) |
+                 (s->disposition & AV_DISPOSITION_FORCED ? SVIF_TEXT_FORCED : 0);
+    return SVIF_OK;
+}
+
+int svif_text_choose(SvifMedia *m, int32_t i)
+{
+    if (!m || i >= m->n_texts)
+        return SVIF_ERR_ARG;
+    m->err[0] = 0;
+    if (m->text_idx >= 0)
+        m->fmt->streams[m->text_idx]->discard = AVDISCARD_ALL;
+    m->text_idx = -1;
+    avcodec_free_context(&m->text_dec);
+    cues_clear(m);
+    if (i < 0)
+        return SVIF_OK;
+    AVStream *s = m->fmt->streams[m->texts[i]];
+    const AVCodec *codec = avcodec_find_decoder(s->codecpar->codec_id);
+    AVCodecContext *c = codec ? avcodec_alloc_context3(codec) : NULL;
+    if (!c) {
+        MERR(m, "no decoder for the subtitles");
+        return SVIF_ERR;
+    }
+    c->pkt_timebase = s->time_base;
+    if (avcodec_parameters_to_context(c, s->codecpar) < 0 || avcodec_open2(c, codec, NULL) < 0) {
+        avcodec_free_context(&c);
+        MERR(m, "the subtitles cannot be read");
+        return SVIF_ERR;
+    }
+    m->text_dec = c;
+    m->text_idx = m->texts[i];
+    s->discard = AVDISCARD_DEFAULT;
+    return SVIF_OK;
+}
+
 /*
  * Make sure track t has a decoded head frame.
  * FILL_READY / FILL_EOF / FILL_STARVED (the other track's packet queue is full
@@ -349,6 +475,11 @@ static int fill_head(SvifMedia *m, Track *t, int seeking)
                 m->st.demux_error = 1;
                 MERR(m, "read stopped: %s", averr(r, tmp, sizeof(tmp)));
             }
+            continue;
+        }
+        if (m->text_idx >= 0 && m->pkt->stream_index == m->text_idx) {
+            read_text(m, m->pkt);
+            av_packet_unref(m->pkt);
             continue;
         }
         Track *dst = NULL;
@@ -472,6 +603,9 @@ static void reset_state(SvifMedia *m)
 {
     reset_track(&m->v);
     reset_track(&m->a);
+    cues_clear(m);
+    if (m->text_dec)
+        avcodec_flush_buffers(m->text_dec);
     m->demux_eof = 0;
     av_frame_unref(m->cur);
     av_frame_unref(m->sw);
@@ -590,6 +724,8 @@ void svif_close(SvifMedia *m)
     q_clear(&m->a.q);
     avcodec_free_context(&m->v.dec);
     avcodec_free_context(&m->a.dec);
+    avcodec_free_context(&m->text_dec);
+    cues_clear(m);
     av_frame_free(&m->v.head);
     av_frame_free(&m->a.head);
     av_frame_free(&m->cur);
@@ -660,7 +796,7 @@ int svif_open(const char *path, const SvifOpenOptions *opts, SvifMedia **out,
         return SVIF_ERR_NOMEM;
     }
     atomic_init(&m->abort_flag, 0);
-    m->v.idx = m->a.idx = -1;
+    m->v.idx = m->a.idx = m->text_idx = -1;
 #ifdef SVIF_TEST_QUEUE_CAP /* test builds only: tiny queues to exercise starvation */
     m->v.q.cap = SVIF_TEST_QUEUE_CAP;
     m->a.q.cap = SVIF_TEST_QUEUE_CAP;
@@ -801,6 +937,10 @@ sound:;
     for (unsigned i = 0; i < m->fmt->nb_streams; i++)
         if ((int)i != m->v.idx && (int)i != m->a.idx)
             m->fmt->streams[i]->discard = AVDISCARD_ALL;
+    m->text_idx = -1;
+    for (unsigned i = 0; i < m->fmt->nb_streams && m->n_texts < SVIF_MAX_TEXTS && m->v.idx >= 0; i++)
+        if (is_text_stream(m->fmt->streams[i]))
+            m->texts[m->n_texts++] = (int)i;
 
     /* static information */
     SvifInfo *in = &m->info;
@@ -925,6 +1065,18 @@ int svif_next(SvifMedia *m, SvifItem *item)
     }
 
     for (int guard = 0; guard < 1000000; guard++) {
+        if (m->cue_n > 0) {
+            av_freep(&m->cue_out);
+            m->cue_out = m->cue[m->cue_head].text;
+            m->cue[m->cue_head].text = NULL;
+            item->kind = SVIF_KIND_TEXT;
+            item->pts = m->cue[m->cue_head].pts;
+            item->duration = m->cue[m->cue_head].dur;
+            item->text = m->cue_out;
+            m->cue_head = (m->cue_head + 1) % SVIF_CUES;
+            m->cue_n--;
+            return SVIF_OK;
+        }
         int rv = fill_head(m, &m->v, 0);
         if (rv < 0)
             return rv;
@@ -970,6 +1122,8 @@ int svif_next(SvifMedia *m, SvifItem *item)
             if (rv == FILL_STARVED)
                 m->st.order_breaks++;
         } else if (rv == FILL_EOF && ra == FILL_EOF) {
+            if (m->cue_n > 0)
+                continue; /* lines read with the last packets of the file */
             return SVIF_EOF;
         } else {
             continue; /* one side starved, the other just made room: try again */

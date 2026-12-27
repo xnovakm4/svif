@@ -324,7 +324,7 @@ fn play(
         }
         let at = match m.next() {
             Ok(Some(Item::Picture { at, .. })) => at,
-            Ok(Some(Item::Sound { .. })) => continue,
+            Ok(Some(Item::Sound { .. } | Item::Words { .. })) => continue,
             // Damaged from here on: the next part may be fine.
             Ok(None) | Err(_) => break,
         };

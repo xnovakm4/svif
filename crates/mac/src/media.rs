@@ -63,6 +63,7 @@ struct SvifItem {
     nb_frames: i32,
     reserved: i32,
     samples: *const f32,
+    text: *const c_char,
 }
 
 #[repr(C)]
@@ -85,6 +86,7 @@ const HARDWARE: u32 = 2;
 const SOUND_ONLY: u32 = 8;
 const EXACT: u32 = 1;
 const KIND_VIDEO: i32 = 1;
+const KIND_TEXT: i32 = 3;
 const BGRA: i32 = 0;
 const NV12: i32 = 1;
 
@@ -110,6 +112,17 @@ unsafe extern "C" {
     ) -> i32;
     fn svif_seek(m: *mut SvifMedia, t: f64, flags: u32, reached: *mut f64) -> i32;
     fn svif_abort(m: *mut SvifMedia);
+    fn svif_texts(m: *const SvifMedia) -> i32;
+    fn svif_text_info(
+        m: *const SvifMedia,
+        i: i32,
+        lang: *mut c_char,
+        langlen: usize,
+        title: *mut c_char,
+        titlelen: usize,
+        flags: *mut u32,
+    ) -> i32;
+    fn svif_text_choose(m: *mut SvifMedia, i: i32) -> i32;
     fn svif_cover(m: *const SvifMedia, data: *mut *const u8, len: *mut usize) -> i32;
     fn svif_tag(m: *const SvifMedia, key: *const c_char, out: *mut c_char, len: usize) -> i32;
     fn svif_last_error(m: *const SvifMedia) -> *const c_char;
@@ -242,6 +255,9 @@ pub enum Item {
     },
     /// Left and right samples in turns, at `media::RATE`.
     Sound { at: f64, samples: Vec<f32> },
+    /// A line of the subtitles chosen with `choose_text`, as `subtitles::dialogue` reads it.
+    /// It comes when it is read from the file, before its time. Zero length is not known.
+    Words { at: f64, length: f64, text: String },
 }
 
 /// Samples of sound in a second, whatever the file has.
@@ -264,6 +280,35 @@ impl Media {
         } else {
             Media::open(path, true)
         }
+    }
+
+    /// Subtitles kept inside the file as text: the language and the title of each as the file
+    /// says, and whether the file wants it shown.
+    pub fn texts(&self) -> Vec<(String, String, bool)> {
+        let n = unsafe { svif_texts(self.handle.0.as_ptr()) };
+        (0..n)
+            .filter_map(|i| {
+                let (mut lang, mut title, mut flags) = ([0 as c_char; 32], [0 as c_char; 128], 0u32);
+                let r = unsafe {
+                    svif_text_info(
+                        self.handle.0.as_ptr(),
+                        i,
+                        lang.as_mut_ptr(),
+                        lang.len(),
+                        title.as_mut_ptr(),
+                        title.len(),
+                        &mut flags,
+                    )
+                };
+                (r == OK).then(|| (name(&lang), name(&title), flags & 3 != 0))
+            })
+            .collect()
+    }
+
+    /// From now on `next` gives the lines of this one of `texts` too. None gives no lines.
+    pub fn choose_text(&mut self, i: Option<usize>) -> bool {
+        let i = i.map_or(-1, |i| i as i32);
+        unsafe { svif_text_choose(self.handle.0.as_ptr(), i) == OK }
     }
 
     /// What the file says about itself under this name, like "title" or "artist".
@@ -369,6 +414,19 @@ impl Media {
                 length: i.duration,
                 width: i.width,
                 height: i.height,
+            }));
+        }
+        if i.kind == KIND_TEXT {
+            let text = if i.text.is_null() {
+                String::new()
+            } else {
+                // Ours until the next call.
+                unsafe { CStr::from_ptr(i.text) }.to_string_lossy().into_owned()
+            };
+            return Ok(Some(Item::Words {
+                at: i.pts,
+                length: i.duration,
+                text,
             }));
         }
         let n = i.nb_frames.max(0) as usize * 2;
@@ -495,8 +553,21 @@ pub fn sound_facts(path: &Path) -> Option<(Facts, Song)> {
     Some((m.facts.clone(), song))
 }
 
+/// A name with every letter as one sign, however it was stored: "í" and not "i" with "´".
+pub fn composed(name: &str) -> String {
+    objc2_foundation::NSString::from_str(name)
+        .precomposedStringWithCanonicalMapping()
+        .to_string()
+}
+
+/// The languages the user reads, the dearest first: "en", "cs-CZ".
+pub fn languages() -> Vec<String> {
+    let all = objc2_foundation::NSLocale::preferredLanguages();
+    all.iter().take(8).map(|l| l.to_string()).collect()
+}
+
 /// Whoever reads in one of these languages has old files written in Windows-1250.
-fn central_reader() -> bool {
+pub fn central_reader() -> bool {
     let all = objc2_foundation::NSLocale::preferredLanguages();
     // The first few: further down are languages that are only understood.
     all.iter().take(3).any(|l| {
@@ -585,7 +656,7 @@ fn turned(bytes: Vec<u8>, w: usize, h: usize, stride: usize, quarters: u8) -> (V
 const _: () = {
     // The C side and this file have to mean the same bytes.
     assert!(size_of::<SvifInfo>() == 232);
-    assert!(size_of::<SvifItem>() == 48);
+    assert!(size_of::<SvifItem>() == 56);
     assert!(size_of::<SvifThumb>() == 32);
     assert!(size_of::<SvifOpenOptions>() == 32);
 };
@@ -620,7 +691,7 @@ mod tests {
             while let Some(i) = m.next().unwrap() {
                 match i {
                     Item::Sound { samples, .. } => heard += samples.len() as f64 / 2.0 / RATE as f64,
-                    Item::Picture { .. } => panic!("{name}: a picture in a sound"),
+                    Item::Picture { .. } | Item::Words { .. } => panic!("{name}: not a sound"),
                 }
             }
             assert!(
@@ -717,6 +788,7 @@ mod tests {
                         );
                     }
                     Item::Sound { samples: s, .. } => samples += s.len() / 2,
+                    Item::Words { .. } => {}
                 }
             }
             let reached = m.seek(facts.duration / 2.0, true).unwrap();

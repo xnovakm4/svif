@@ -20,6 +20,7 @@ use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+use svif_core::subtitles::{self, Cue, Track};
 
 /// Decoded pictures that wait for their turn may take this much memory.
 const WAITING_BYTES: usize = 192 << 20;
@@ -35,6 +36,12 @@ const AHEAD_SOUND: f64 = 2.0;
 const WAITING_SOUND: usize = 256;
 /// The clock of the video counts in these parts of a second.
 const TICKS: i32 = 90_000;
+/// A file with subtitles larger than this is something else.
+const SUBTITLES: u64 = 8 << 20;
+/// Lines of the subtitles inside a video that are kept: those around what is on screen.
+const LINES: usize = 512;
+/// A line that does not say how long it stays.
+const LINE_TIME: f64 = 4.0;
 
 pub enum Event {
     /// The file is open, playing begins.
@@ -43,6 +50,29 @@ pub enum Event {
     Shown,
     Ended,
     Failed(String),
+    /// The subtitles there are, and which of them is read. After the file is opened and after
+    /// every `set_text`. The last one says whether the files next to the video were looked
+    /// for already: until then only the tracks inside are known.
+    Texts(Vec<String>, Option<usize>, bool),
+    /// What the subtitles say now.
+    Words(Option<String>),
+}
+
+/// Which subtitles to read.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Text {
+    None,
+    /// The one that suits the reader best.
+    Best,
+    Track(usize),
+}
+
+/// Where the lines of a track come from.
+enum Source {
+    /// A file next to the video, read whole.
+    File(Vec<Cue>),
+    /// A track inside the video, its lines come as the video is read.
+    Inside(usize),
 }
 
 struct Control {
@@ -52,6 +82,7 @@ struct Control {
     volume: f32,
     muted: bool,
     quit: bool,
+    text: Option<Text>,
 }
 
 struct Shared {
@@ -88,7 +119,14 @@ unsafe impl Send for Out {}
 
 impl Player {
     /// Starts to play at once. `event` is called on the thread of the video.
-    pub fn new(path: PathBuf, volume: f32, muted: bool, event: impl Fn(Event) + Send + 'static) -> Player {
+    /// `text` are the subtitles to begin with.
+    pub fn new(
+        path: PathBuf,
+        volume: f32,
+        muted: bool,
+        text: Text,
+        event: impl Fn(Event) + Send + 'static,
+    ) -> Player {
         let shared = Arc::new(Shared {
             control: Mutex::new(Control {
                 seek: None,
@@ -96,6 +134,7 @@ impl Player {
                 volume,
                 muted,
                 quit: false,
+                text: Some(text),
             }),
             wake: Condvar::new(),
             position: AtomicU64::new(0),
@@ -163,6 +202,12 @@ impl Player {
     pub fn seek(&self, t: f64, exact: bool) {
         self.shared.control().seek = Some((t.max(0.0), exact));
         self.shared.set_position(t.max(0.0));
+        self.shared.wake.notify_all();
+    }
+
+    /// `Event::Texts` tells which one it came to be.
+    pub fn set_text(&self, text: Text) {
+        self.shared.control().text = Some(text);
         self.shared.wake.notify_all();
     }
 
@@ -345,6 +390,8 @@ struct Feed {
     first_sound: Option<f64>,
     /// Pictures and sound, each with its own count of time.
     joins: [Join; 2],
+    /// Lines of the subtitles inside the video that were read so far.
+    cues: Vec<Cue>,
 }
 
 /// Recordings joined into one file start their time again in the middle of it, or leave a
@@ -527,12 +574,28 @@ impl Feed {
                         self.pieces.push_back((s, at));
                     }
                 }
+                Some(Item::Words { at, length, text }) => {
+                    let text = subtitles::dialogue(&text);
+                    // In the time of the pictures it belongs to.
+                    let start = at + self.joins[0].shift;
+                    if !text.is_empty() {
+                        if self.cues.len() >= LINES {
+                            self.cues.remove(0);
+                        }
+                        let length = if length > 0.0 { length } else { LINE_TIME };
+                        self.cues.push(Cue {
+                            start,
+                            end: start + length,
+                            text,
+                        });
+                    }
+                }
             }
         }
     }
 }
 
-fn run(shared: &Shared, path: &std::path::Path, out: Out, event: &dyn Fn(Event)) {
+fn run(shared: &Arc<Shared>, path: &std::path::Path, out: Out, event: &dyn Fn(Event)) {
     let media = match Media::open_played(path) {
         Ok(m) => m,
         Err(e) => return event(Event::Failed(e)),
@@ -574,7 +637,28 @@ fn run(shared: &Shared, path: &std::path::Path, out: Out, event: &dyn Fn(Event))
         first: None,
         first_sound: None,
         joins: [Join::default(); 2],
+        cues: vec![],
     };
+    let (mut tracks, mut sources) = if facts.pictures {
+        inside(&feed.media)
+    } else {
+        Default::default()
+    };
+    // The files next to the video are looked for aside: a large folder on a slow disk must
+    // not hold the video back.
+    let mut beside = facts.pictures.then(|| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (shared, path, speed) = (shared.clone(), path.to_owned(), facts.frames_per_second);
+        let look = move || drop(tx.send(files(&path, speed, &|| shared.control().quit)));
+        drop(std::thread::Builder::new().name("subtitles".into()).spawn(look));
+        rx
+    });
+    let mut chosen: Option<usize> = None;
+    // The best ones were asked for, so better ones that turn up later are taken.
+    let mut best = false;
+    // Something of the file was read already.
+    let mut pumped = false;
+    let mut said: Option<String> = None;
     // The clock is set when the first picture after a jump is known.
     let mut start = Some(0.0);
     let (mut running, mut shown, mut ended) = (false, false, false);
@@ -600,13 +684,50 @@ fn run(shared: &Shared, path: &std::path::Path, out: Out, event: &dyn Fn(Event))
         }
     };
     let failed = loop {
-        let (seek, playing, level) = {
+        let (mut seek, playing, level, mut text) = {
             let mut c = shared.control();
             if c.quit {
                 break None;
             }
-            (c.seek.take(), c.playing, (c.volume, c.muted))
+            (c.seek.take(), c.playing, (c.volume, c.muted), c.text.take())
         };
+        let found = beside.as_ref().map(|rx| rx.try_recv());
+        if let Some(found) = found.filter(|f| !matches!(f, Err(std::sync::mpsc::TryRecvError::Empty))) {
+            beside = None;
+            let (t, s) = found.unwrap_or_default();
+            tracks.extend(t);
+            sources.extend(s);
+            // Chosen anew among all of them, or only told.
+            text = text.or(Some(if best {
+                Text::Best
+            } else {
+                chosen.map_or(Text::None, Text::Track)
+            }));
+        }
+        if let Some(text) = text {
+            best = text == Text::Best;
+            let was = chosen;
+            chosen = match text {
+                Text::None => None,
+                Text::Best => subtitles::pick(&tracks, &crate::media::languages()),
+                Text::Track(i) => Some(i).filter(|i| *i < sources.len()),
+            };
+            let inside = match chosen.map(|i| &sources[i]) {
+                Some(Source::Inside(i)) => Some(*i),
+                _ => None,
+            };
+            if chosen != was {
+                feed.cues.clear();
+                if !feed.media.choose_text(inside) {
+                    chosen = None;
+                } else if inside.is_some() && pumped && seek.is_none() {
+                    // The lines of this place were read before anybody wanted them.
+                    seek = Some((f64::from_bits(shared.position.load(Ordering::Relaxed)), true));
+                }
+            }
+            let names = tracks.iter().map(|t| t.name.clone()).collect();
+            event(Event::Texts(names, chosen, beside.is_none()));
+        }
         if let Some(a) = audio.as_deref().filter(|_| sound_set != Some(level)) {
             unsafe {
                 a.setVolume(level.0);
@@ -631,6 +752,7 @@ fn run(shared: &Shared, path: &std::path::Path, out: Out, event: &dyn Fn(Event))
                     ended = false;
                     feed.pictures.clear();
                     feed.pieces.clear();
+                    feed.cues.clear();
                     (feed.done, feed.first, feed.first_sound, feed.end) = (false, None, None, 0.0);
                     feed.joins = [Join::default(); 2];
                     // With nothing there the video is over.
@@ -646,6 +768,7 @@ fn run(shared: &Shared, path: &std::path::Path, out: Out, event: &dyn Fn(Event))
                 .map_or(t, |s| s.min(feed.first.unwrap_or(s))),
             None => read(&mut set),
         };
+        pumped = true;
         let worked = match feed.pump(&out, audio.as_deref(), at) {
             Ok(w) => w,
             Err(e) => break Some(e),
@@ -680,6 +803,15 @@ fn run(shared: &Shared, path: &std::path::Path, out: Out, event: &dyn Fn(Event))
         if !shown && start.is_none() && (feed.first.is_some() || !facts.pictures) {
             shown = true;
             event(Event::Shown);
+        }
+        let words = match chosen.map(|i| &sources[i]) {
+            Some(Source::File(cues)) => subtitles::at(cues, now),
+            Some(Source::Inside(_)) => subtitles::at(&feed.cues, now),
+            None => None,
+        };
+        if words != said {
+            said = words.clone();
+            event(Event::Words(words));
         }
         if now.is_finite() {
             let last = if facts.duration > 0.0 {
@@ -741,6 +873,74 @@ fn run(shared: &Shared, path: &std::path::Path, out: Out, event: &dyn Fn(Event))
     }
 }
 
+/// The subtitles kept inside a video.
+fn inside(media: &Media) -> (Vec<Track>, Vec<Source>) {
+    let (mut tracks, mut sources) = (vec![], vec![]);
+    for (i, (language, title, marked)) in media.texts().into_iter().enumerate() {
+        let name = match (language.is_empty() || language == "und", title.is_empty()) {
+            (true, true) => format!("{}", i + 1),
+            (true, false) => title,
+            (false, true) => language.clone(),
+            (false, false) => format!("{language} – {title}"),
+        };
+        tracks.push(Track {
+            name,
+            language: subtitles::language(&language),
+            file: false,
+            marked,
+        });
+        sources.push(Source::Inside(i));
+    }
+    (tracks, sources)
+}
+
+/// The files with subtitles next to a video, read whole. `speed` is pictures in a second.
+fn files(path: &std::path::Path, speed: f64, quit: &dyn Fn() -> bool) -> (Vec<Track>, Vec<Source>) {
+    let (mut tracks, mut sources) = (vec![], vec![]);
+    let folder = path.parent().unwrap_or(std::path::Path::new("."));
+    // A name is stored the way it was typed, "í" as one letter or as two.
+    let same = |s: &str| crate::media::composed(s).to_lowercase();
+    // Only names that begin like the video are worth keeping, the folder may be huge.
+    let stem = path.file_stem().map(|s| same(&s.to_string_lossy()));
+    let names: Vec<(String, String)> = std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .map(|n| (same(&n), n))
+        .filter(|n| stem.as_ref().is_some_and(|s| n.0.starts_with(s.as_str())))
+        .take(1000)
+        .collect();
+    let (Some(stem), false) = (stem, quit()) else {
+        return (tracks, sources);
+    };
+    let central = crate::media::central_reader();
+    let composed: Vec<String> = names.iter().map(|n| n.0.clone()).collect();
+    let video = std::path::PathBuf::from(format!("{stem}.video"));
+    for (lower, language) in subtitles::beside(&video, &composed).into_iter().take(16) {
+        let Some((_, name)) = names.iter().find(|n| n.0 == lower).filter(|_| !quit()) else {
+            break;
+        };
+        let file = folder.join(name);
+        let small = std::fs::metadata(&file).is_ok_and(|m| m.is_file() && m.len() <= SUBTITLES);
+        let Some(bytes) = small.then(|| std::fs::read(&file).ok()).flatten() else {
+            continue;
+        };
+        let kind = lower.rsplit('.').next().unwrap_or("");
+        let cues = subtitles::read(&bytes, kind, speed, central);
+        if !cues.is_empty() {
+            tracks.push(Track {
+                name: name.clone(),
+                language,
+                file: true,
+                marked: false,
+            });
+            sources.push(Source::File(cues));
+        }
+    }
+    (tracks, sources)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -763,7 +963,7 @@ mod tests {
         for f in files {
             let name = f.file_name().unwrap().to_string_lossy().into_owned();
             let (tx, rx) = mpsc::channel();
-            let p = Player::new(f.clone(), 1.0, true, move |e| drop(tx.send(e)));
+            let p = Player::new(f.clone(), 1.0, true, Text::None, move |e| drop(tx.send(e)));
             let facts = match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
                 Event::Opened(f) => f,
                 Event::Failed(e) => {
@@ -773,10 +973,13 @@ mod tests {
                 _ => panic!("{name}: another event first"),
             };
             let since = Instant::now();
-            assert!(
-                matches!(rx.recv_timeout(Duration::from_secs(9)), Ok(Event::Shown)),
-                "{name}: not shown"
-            );
+            let shown = loop {
+                match rx.recv_timeout(Duration::from_secs(9)) {
+                    Ok(Event::Texts(..) | Event::Words(_)) => {}
+                    other => break matches!(other, Ok(Event::Shown)),
+                }
+            };
+            assert!(shown, "{name}: not shown");
             // Pictures that begin later than the sound.
             let late = since.elapsed().as_secs_f64();
             wait(0.7);
@@ -834,6 +1037,79 @@ mod tests {
                 "{name}: {a:.2} {b:.2} | {c:.2} {d:.2} | end {e:.2} of {:.2} | {g:.2}",
                 facts.duration
             );
+        }
+    }
+
+    /// `SVIF_CLIPS=folder cargo test -p svif clips_texts -- --ignored --nocapture`: videos with
+    /// subtitles inside or next to them, a line every two seconds.
+    #[test]
+    #[ignore]
+    fn clips_texts() {
+        let Some(dir) = std::env::var_os("SVIF_CLIPS") else {
+            return;
+        };
+        let mut files: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| svif_core::list::is_video(p))
+            .collect();
+        files.sort();
+        for f in files {
+            let name = f.file_name().unwrap().to_string_lossy().into_owned();
+            let (tx, rx) = mpsc::channel();
+            let p = Player::new(f.clone(), 1.0, true, Text::Best, move |e| drop(tx.send(e)));
+            // What is said until `until` seconds went by, each with the place it came at.
+            let listen = |until: f64| {
+                let (since, mut said, mut tracks) = (Instant::now(), vec![], None);
+                while since.elapsed().as_secs_f64() < until {
+                    match rx.recv_timeout(Duration::from_millis(50)) {
+                        Ok(Event::Texts(names, chosen, true)) => tracks = Some((names, chosen)),
+                        Ok(Event::Words(Some(w))) => said.push((p.position(), w)),
+                        Ok(Event::Failed(e)) => panic!("{name}: {e}"),
+                        Ok(Event::Ended) => break,
+                        _ => {}
+                    }
+                }
+                (said, tracks)
+            };
+            let (said, tracks) = listen(12.0);
+            let (names, chosen) = tracks.expect("the tracks are told");
+            println!("{name}: {names:?}, reads {chosen:?}");
+            for (at, w) in &said {
+                println!("  {at:.2} {w:?}");
+            }
+            assert!(!names.is_empty() && chosen.is_some(), "{name}: no subtitles");
+            assert!(said.len() >= 5, "{name}: {} lines", said.len());
+            // Each line at its time: the first one from half a second on.
+            assert!(
+                (said[0].0 - 0.5).abs() < 0.3,
+                "{name}: the first line at {}",
+                said[0].0
+            );
+            assert!(
+                (said[2].0 - 4.5).abs() < 0.3,
+                "{name}: the third line at {}",
+                said[2].0
+            );
+            // Every track from the middle of a line, and then none.
+            for i in 0..names.len() {
+                p.seek(2.8, true);
+                p.set_playing(true);
+                p.set_text(Text::Track(i));
+                let (said, tracks) = listen(1.5);
+                assert_eq!(tracks.map(|t| t.1), Some(Some(i)), "{name}: track {i}");
+                println!("  track {i}: {said:?}");
+                assert!(
+                    said.first().is_some_and(|s| s.0 < 3.6),
+                    "{name}: track {i} says nothing in the middle of its line"
+                );
+            }
+            p.seek(2.8, true);
+            p.set_text(Text::None);
+            let (said, tracks) = listen(1.5);
+            assert_eq!(tracks.map(|t| t.1), Some(None), "{name}: none");
+            assert!(said.is_empty(), "{name}: {said:?} without subtitles");
         }
     }
 }

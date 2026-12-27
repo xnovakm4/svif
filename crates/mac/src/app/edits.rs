@@ -57,6 +57,16 @@ struct Film {
     /// The slider is being dragged, and where to.
     dragging: bool,
     target: f64,
+    /// The subtitles it has, which of them is read and which was the first of this round.
+    tracks: Vec<String>,
+    track: Option<usize>,
+    first_track: Option<usize>,
+    /// All of them are known, the files next to the video too.
+    tracks_known: bool,
+    /// The user asked for other subtitles and waits to hear which.
+    asked: bool,
+    /// What they say now.
+    words: Option<String>,
 }
 
 /// The bar of a video hides this long after the mouse stopped.
@@ -909,7 +919,12 @@ impl App {
         // looked at on this thread, later than that.
         let serial = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let known = serial.clone();
-        let player = Player::new(file, volume, muted, move |e| {
+        let text = if self.cfg(|c| c.video_subtitles) {
+            crate::player::Text::Best
+        } else {
+            crate::player::Text::None
+        };
+        let player = Player::new(file, volume, muted, text, move |e| {
             let known = known.clone();
             on_main(move |a| a.film_event(known.load(Ordering::Acquire), e));
         });
@@ -928,6 +943,12 @@ impl App {
                 stirred: now(),
                 dragging: false,
                 target: 0.0,
+                tracks: vec![],
+                track: None,
+                first_track: None,
+                tracks_known: false,
+                asked: false,
+                words: None,
             })),
             id,
             turn: Orientation::default(),
@@ -995,12 +1016,83 @@ impl App {
                     after(0.0, move |a| a.next_sound(serial));
                 }
             }
+            Event::Texts(tracks, chosen, all) => {
+                let asked = self.film(|f| {
+                    f.tracks_known = all;
+                    if f.track.is_none() {
+                        f.first_track = chosen;
+                    }
+                    if chosen.is_none() {
+                        f.words = None;
+                    }
+                    let name = chosen.and_then(|i| tracks.get(i).cloned());
+                    (f.tracks, f.track) = (tracks, chosen);
+                    f.stirred = now();
+                    std::mem::take(&mut f.asked).then_some(name)
+                });
+                if let Some(Some(name)) = asked {
+                    let on = name.is_some();
+                    if self.cfg(|c| c.video_subtitles) != on {
+                        self.configure(move |c| c.video_subtitles = on);
+                    }
+                    match name {
+                        Some(n) => self.hud(&fill(tr().subtitles_on, &[("name", &n)])),
+                        None => self.hud(tr().subtitles_off),
+                    }
+                }
+            }
+            Event::Words(words) => {
+                self.film(|f| f.words = words.filter(|_| f.track.is_some()));
+            }
             Event::Failed(why) => {
                 self.stop_video();
                 return self.message(&format!("{} ({why})", tr().video_failed), false);
             }
         }
         self.sync_film();
+    }
+
+    /// The next subtitles of the video that plays, and none after the last ones.
+    pub(super) fn next_text(&'static self) {
+        use crate::player::Text;
+        let asked = self.film(|f| {
+            if f.tracks.is_empty() {
+                // Not yet the time to say that there are none.
+                return !f.tracks_known;
+            }
+            let next = match f.track {
+                None => Text::Best,
+                Some(i) => {
+                    let next = (i + 1) % f.tracks.len();
+                    if Some(next) == f.first_track {
+                        Text::None
+                    } else {
+                        Text::Track(next)
+                    }
+                }
+            };
+            f.asked = true;
+            f.player.set_text(next);
+            true
+        });
+        match asked {
+            Some(true) => {}
+            Some(false) => self.hud(tr().subtitles_none),
+            None => {}
+        }
+    }
+
+    /// Subtitles for all videos or for none, and for the one that plays at once.
+    pub(super) fn toggle_texts(&'static self) {
+        use crate::player::Text;
+        let on = !self.cfg(|c| c.video_subtitles);
+        self.configure(move |c| c.video_subtitles = on);
+        self.film(|f| f.player.set_text(if on { Text::Best } else { Text::None }));
+    }
+
+    /// A video file is on, not a sound.
+    pub(super) fn is_video(&self) -> bool {
+        self.film(|f| f.facts.as_ref().is_none_or(|x| x.pictures)) == Some(true)
     }
 
     /// The sound ended by itself: the next one in the list plays, when it is a sound too.
@@ -1172,15 +1264,24 @@ impl App {
                     whole: mode == Mode::Fit,
                     width: mode == Mode::Width,
                     height: mode == Mode::Height,
+                    texts: !f.tracks.is_empty(),
+                    texts_on: f.track.is_some(),
                 },
+                f.words.clone(),
             )
         });
+        let (video, stage) = (self.ui.video.frame(), self.ui.stage.frame().size);
+        match &state {
+            Some((bar, _, words)) => {
+                let lift = crate::ui::film::lift(*bar, video.size.height.min(stage.height));
+                self.ui.words.set(words.as_deref(), video, stage, lift);
+            }
+            None => self.ui.words.view.setHidden(true),
+        }
         match state {
-            Some((true, s)) => {
+            Some((true, s, _)) => {
                 self.ui.film.set(&s);
-                self.ui
-                    .film
-                    .place(self.ui.video.frame(), self.ui.stage.frame().size);
+                self.ui.film.place(video, stage);
                 self.ui.film.view.setHidden(false);
             }
             _ => match self.standing() {
@@ -1220,6 +1321,8 @@ impl App {
             whole: mode == Mode::Fit,
             width: mode == Mode::Width,
             height: mode == Mode::Height,
+            texts: false,
+            texts_on: false,
         };
         Some((part, state))
     }
@@ -1352,6 +1455,7 @@ impl App {
         };
         self.ui.video.setHidden(true);
         self.ui.film.view.setHidden(true);
+        self.ui.words.view.setHidden(true);
         p.layer.removeFromSuperlayer();
         match p.shows {
             Shows::Photo { player, end, .. } => unsafe {
@@ -1467,6 +1571,18 @@ impl App {
             m.kind == Kind::Sounds,
             self.ui.film.sizes_hidden(),
             svif_core::info::Info::overlay("", 1, 1, info),
+        )
+    }
+
+    /// The subtitles of the video that plays, which are read, the setting, and what is on screen.
+    #[cfg(feature = "selftest")]
+    pub fn subtitles_for_test(&self) -> (Vec<String>, Option<usize>, bool, (bool, String, NSRect)) {
+        let (tracks, track) = self.film(|f| (f.tracks.clone(), f.track)).unwrap_or_default();
+        (
+            tracks,
+            track,
+            self.cfg(|c| c.video_subtitles),
+            self.ui.words.state(),
         )
     }
 

@@ -247,6 +247,7 @@ pub fn start(a: &'static App) -> bool {
         "film" => film(&mut s),
         "preview" => preview(&mut s),
         "sound" => sound(&mut s),
+        "subtitles" => subtitles(&mut s),
         "dialogs" => dialogs(&mut s),
         "adjust" => adjust(&mut s),
         "studio" => studio(&mut s),
@@ -1406,6 +1407,115 @@ fn film(s: &mut Vec<Step>) {
 
 /// A folder with sounds of three seconds and a photo, opened at the first sound, which has a
 /// cover and says who plays it.
+/// The opened file has to be a video with English and Czech subtitles inside, a line every
+/// two seconds from half a second on, followed by one with two files of subtitles next to it.
+fn subtitles(s: &mut Vec<Step>) {
+    // Waits until a line is on screen and hands it over.
+    fn line(a: &'static App, what: &str, wanted: fn(&str) -> bool) -> f64 {
+        let (_, _, _, (seen, words, at)) = a.subtitles_for_test();
+        if !(seen && wanted(&words)) && now() - T.get() < 7.0 {
+            return -0.05;
+        }
+        let v = a.probe();
+        check(
+            seen && wanted(&words),
+            format!("{what}: {words:?} at {at:?}, after {:.1} s", now() - T.get()),
+        );
+        check(
+            at.origin.y > v.frame.h / 2.0 && at.origin.x > 0.0 && at.size.width < v.frame.w,
+            "in the lower half of the screen",
+        );
+        0.0
+    }
+    s.push(Box::new(|_| {
+        T.set(now());
+        0.05
+    }));
+    s.push(Box::new(|a| {
+        line(a, "a line of the video is read", |w| {
+            w.contains("line") || w.contains("row")
+        })
+    }));
+    s.push(Box::new(|a| {
+        let (tracks, track, on, _) = a.subtitles_for_test();
+        check(
+            tracks.len() == 2 && track == Some(0) && on,
+            format!("the English ones of {tracks:?} to begin with"),
+        );
+        shoot(a, "words");
+        key(a, 17, "t", false, false);
+        T.set(now());
+        0.3
+    }));
+    s.push(Box::new(|a| {
+        line(a, "T goes to the Czech ones", |w| {
+            w.chars().any(|c| "řádekčý".contains(c) && !c.is_ascii())
+        })
+    }));
+    s.push(Box::new(|a| {
+        let (_, track, on, _) = a.subtitles_for_test();
+        check(track == Some(1) && on, "the second track is read");
+        shoot(a, "czech");
+        key(a, 17, "t", false, false);
+        0.6
+    }));
+    s.push(Box::new(|a| {
+        let (_, track, on, (seen, ..)) = a.subtitles_for_test();
+        check(
+            track.is_none() && !on && !seen,
+            "T after the last ones turns them off, for the next videos too",
+        );
+        key(a, 121, "", false, false);
+        T.set(now());
+        1.2
+    }));
+    s.push(Box::new(|a| {
+        let (tracks, track, _, (seen, ..)) = a.subtitles_for_test();
+        if tracks.is_empty() && now() - T.get() < 6.0 {
+            return -0.05;
+        }
+        check(
+            tracks == ["b beside.en.vtt", "b beside.srt"] && track.is_none() && !seen,
+            format!("the next video has files next to it, {tracks:?}, and shows none"),
+        );
+        key(a, 17, "t", false, false);
+        T.set(now());
+        0.3
+    }));
+    s.push(Box::new(|a| {
+        line(a, "T turns them on again", |w| {
+            w.contains("line") || w.contains("row")
+        })
+    }));
+    s.push(Box::new(|a| {
+        let (_, track, on, _) = a.subtitles_for_test();
+        check(track == Some(0) && on, "the file in English first");
+        key(a, 17, "t", false, false);
+        T.set(now());
+        0.3
+    }));
+    s.push(Box::new(|a| {
+        line(
+            a,
+            "an old file in the letters of Central Europe is read right",
+            |w| w.chars().any(|c| "řčýůžť".contains(c)),
+        )
+    }));
+    s.push(Box::new(|a| {
+        shoot(a, "file");
+        key(a, 53, "\u{1b}", false, false);
+        0.6
+    }));
+    s.push(Box::new(|a| {
+        let (.., (seen, ..)) = a.subtitles_for_test();
+        check(
+            !seen && !a.video_runs(),
+            "Esc takes the subtitles away with the video",
+        );
+        0.0
+    }));
+}
+
 fn sound(s: &mut Vec<Step>) {
     s.push(Box::new(|a| {
         let p = a.probe();

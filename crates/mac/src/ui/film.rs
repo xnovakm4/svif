@@ -39,6 +39,9 @@ pub struct State {
     pub whole: bool,
     pub width: bool,
     pub height: bool,
+    /// The video has subtitles, and they are shown.
+    pub texts: bool,
+    pub texts_on: bool,
 }
 
 pub struct FilmBar {
@@ -56,6 +59,7 @@ pub struct FilmBar {
     percent: Retained<Button>,
     wide: Retained<Button>,
     high: Retained<Button>,
+    texts: Retained<Button>,
 }
 
 impl FilmBar {
@@ -74,6 +78,8 @@ impl FilmBar {
         let whole = button(icons::FIT, Command::Fit, &tip(tr().film_whole, "B"));
         let wide = button(icons::WIDTH, Command::FitWidth, &tip(tr().fit_width, "X"));
         let high = button(icons::HEIGHT, Command::FitHeight, &tip(tr().fit_height, "Y"));
+        let texts = button(icons::TEXTS, Command::NextSubtitles, &tip(tr().film_texts, "T"));
+        texts.setHidden(true);
         let percent = Button::new(
             mtm,
             Look::Text,
@@ -128,6 +134,7 @@ impl FilmBar {
             percent,
             wide,
             high,
+            texts,
         }
     }
 
@@ -145,7 +152,9 @@ impl FilmBar {
         // From the left: the button and the time. From the right: loudness and the length.
         let quiet = self.volume.isHidden() && self.loud.isHidden() && self.silent.isHidden();
         let sizes = if self.whole.isHidden() { 0.0 } else { SIZES };
+        let texts = if self.texts.isHidden() { 0.0 } else { 38.0 };
         let right = sizes
+            + texts
             + if quiet {
                 12.0
             } else {
@@ -166,7 +175,9 @@ impl FilmBar {
             b.setFrameOrigin(NSPoint::new(w - right + 8.0, 5.0));
         }
         self.volume
-            .setFrame(rect(w - sizes - 12.0 - 70.0, 11.0, 70.0, 24.0));
+            .setFrame(rect(w - sizes - texts - 12.0 - 70.0, 11.0, 70.0, 24.0));
+        self.texts
+            .setFrameOrigin(NSPoint::new(w - sizes - texts - 4.0, 5.0));
         let x = w - 6.0 - SIZES;
         self.whole.setFrameOrigin(NSPoint::new(x + 2.0, 5.0));
         self.percent.setFrameOrigin(NSPoint::new(x + 40.0, 5.0));
@@ -182,6 +193,8 @@ impl FilmBar {
         self.whole.set_on(s.whole);
         self.wide.set_on(s.width);
         self.high.set_on(s.height);
+        self.texts.setHidden(!s.texts);
+        self.texts.set_on(s.texts_on);
         self.play.setHidden(s.playing);
         self.pause.setHidden(!s.playing);
         set_text(&self.at, &clock(s.at));
@@ -240,5 +253,85 @@ impl FilmBar {
             format!("{} / {}", self.at.stringValue(), self.length.stringValue()),
             self.place.doubleValue() / STEPS,
         )
+    }
+}
+
+/// What is being said in a video, at its bottom.
+pub struct Words {
+    pub view: Retained<Plain>,
+    text: Retained<NSTextField>,
+}
+
+impl Words {
+    pub fn new(mtm: MainThreadMarker) -> Words {
+        let view = Plain::new(mtm, rect(0.0, 0.0, 10.0, 10.0));
+        view.setWantsLayer(true);
+        if let Some(l) = view.layer() {
+            l.setBackgroundColor(Some(&grey(0.0, 0.62).CGColor()));
+            l.setCornerRadius(7.0);
+        }
+        let text = NSTextField::wrappingLabelWithString(ns_string!(""), mtm);
+        text.setSelectable(false);
+        text.setAlignment(NSTextAlignment::Center);
+        text.setTextColor(Some(&grey(255.0, 1.0)));
+        view.addSubview(&text);
+        view.setHidden(true);
+        Words { view, text }
+    }
+
+    /// Over the bottom of the video, which is at `video` in the stage of this size, `lift`
+    /// above its lower edge. The letters grow with the video.
+    pub fn set(&self, words: Option<&str>, video: NSRect, stage: NSSize, lift: f64) {
+        let left = video.origin.x.max(0.0);
+        let right = (video.origin.x + video.size.width).min(stage.width);
+        let top = video.origin.y.max(0.0);
+        let bottom = (video.origin.y + video.size.height).min(stage.height);
+        let Some(words) = words.filter(|_| right - left > 80.0 && bottom - top > 40.0) else {
+            return self.view.setHidden(true);
+        };
+        let size = ((bottom - top) * 0.05).clamp(14.0, 44.0).round();
+        if self.text.font().is_none_or(|f| f.pointSize() != size) {
+            self.text.setFont(Some(&font(size, Weight::Medium)));
+        }
+        set_text(&self.text, words);
+        let (side, over) = ((size * 0.6).round(), (size * 0.25).round());
+        let most = ((right - left) * 0.92 - 2.0 * side).max(60.0);
+        let fits = self
+            .text
+            .cell()
+            .map(|c| c.cellSizeForBounds(rect(0.0, 0.0, most, 10_000.0)));
+        let Some(fits) = fits else {
+            return self.view.setHidden(true);
+        };
+        let (w, h) = (fits.width.ceil().min(most), fits.height.ceil());
+        let frame = rect(
+            (left + (right - left - w - 2.0 * side) / 2.0).round(),
+            (bottom - lift - h - 2.0 * over).max(top).round(),
+            w + 2.0 * side,
+            h + 2.0 * over,
+        );
+        if self.view.frame() != frame {
+            self.view.setFrame(frame);
+            self.text.setFrame(rect(side, over, w, h));
+        }
+        self.view.setHidden(false);
+    }
+
+    #[cfg(feature = "selftest")]
+    pub fn state(&self) -> (bool, String, NSRect) {
+        (
+            !self.view.isHidden(),
+            self.text.stringValue().to_string(),
+            self.view.frame(),
+        )
+    }
+}
+
+/// How far over the lower edge of a video its subtitles are: over the bar when it is there.
+pub fn lift(bar: bool, height: f64) -> f64 {
+    if bar {
+        HEIGHT + 2.0 * GAP
+    } else {
+        (height * 0.04).max(GAP)
     }
 }
