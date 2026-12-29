@@ -16,7 +16,8 @@ impl App {
     pub(super) fn start_in_browser(&'static self) -> bool {
         let (start, chosen, open) = {
             let m = self.m.borrow();
-            (m.cfg.start_in, m.cfg.start_folder.clone(), m.folder.clone())
+            let open = m.folder.clone().filter(|p| !files::is_app_data(p));
+            (m.cfg.start_in, m.cfg.start_folder.clone(), open)
         };
         // Svif was only hidden with an empty folder.
         if start == StartIn::Nothing && open.is_none() {
@@ -39,6 +40,8 @@ impl App {
         in_background(move || {
             let last = std::fs::read(file).ok().filter(|b| !b.is_empty());
             let last = last.map(|b| PathBuf::from(std::ffi::OsString::from_vec(b)));
+            // Written by versions up to 0.9.1.
+            let last = last.filter(|p| !files::is_app_data(p));
             let home = std::env::home_dir().unwrap_or_default();
             let all = start.folders(last, &chosen, &home);
             let wanted = open.or_else(|| all.first().cloned());
@@ -80,6 +83,10 @@ impl App {
             let Some(d) = m.folder.clone().filter(|_| m.cfg.start_in == StartIn::Last) else {
                 return;
             };
+            // Only for a while there, and macOS would ask at every start.
+            if files::is_app_data(&d) {
+                return;
+            }
             // The disk with the last folder may be back the next time.
             if m.substitute.as_ref() == Some(&d) || m.last_folder.as_ref() == Some(&d) {
                 return;

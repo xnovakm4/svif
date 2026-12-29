@@ -116,9 +116,26 @@ pub fn path(u: &NSURL) -> Option<PathBuf> {
     Some(PathBuf::from(OsStr::from_bytes(c.to_bytes())))
 }
 
+/// Inside the data of another application, for example an attachment opened from a mail. macOS lets
+/// us read the file that was handed over, but asks the user, after every start again, as soon as
+/// the folder around it is read.
+pub fn is_app_data(p: &Path) -> bool {
+    std::env::home_dir().is_some_and(|h| is_app_data_of(p, &h))
+}
+
+fn is_app_data_of(p: &Path, home: &Path) -> bool {
+    let library = home.join("Library");
+    ["Containers", "Group Containers"]
+        .iter()
+        .any(|d| p.starts_with(library.join(d)))
+}
+
 /// The folder in its real spelling. The file itself is left alone, so that a link to a file
 /// elsewhere still opens the folder it lies in.
 pub fn normalize(p: &Path) -> PathBuf {
+    if is_app_data(p) {
+        return p.to_path_buf();
+    }
     match (p.parent(), p.file_name()) {
         (Some(dir), Some(name)) => {
             let dir = if dir.as_os_str().is_empty() {
@@ -296,6 +313,17 @@ mod tests {
         let p = d.join("Pl\u{e1}\u{17e}.jpg");
         assert!(url(&p).unwrap().isFileURL());
         std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn data_of_other_applications() {
+        let home = Path::new("/home/me");
+        let is = |p: &str| is_app_data_of(&home.join(p), home);
+        assert!(is("Library/Containers/com.example.Mail/Data/tmp/Temp/a.jpg"));
+        assert!(is("Library/Group Containers/ABC.mail/a.jpg"));
+        assert!(!is("Library/Containers of mine/a.jpg"));
+        assert!(!is("Library/Mobile Documents/a.jpg"));
+        assert!(!is("Pictures/a.jpg"));
     }
 
     #[test]

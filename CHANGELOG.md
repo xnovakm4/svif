@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.9.2
+
+- A picture opened from the data of another application, such as an attachment in Outlook, is shown alone. Its folder,
+  for which macOS asked for access again and again, is not read and not remembered for the next start.
+
 ## 0.9.1
 
 Fixes after a review of the whole application.

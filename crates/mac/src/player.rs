@@ -937,6 +937,10 @@ fn inside(media: &Media) -> (Vec<Track>, Vec<Source>) {
 /// The files with subtitles next to a video, read whole. `speed` is pictures in a second.
 fn files(path: &std::path::Path, speed: f64, quit: &dyn Fn() -> bool) -> (Vec<Track>, Vec<Source>) {
     let (mut tracks, mut sources) = (vec![], vec![]);
+    // Reading the folder would make macOS ask.
+    if crate::files::is_app_data(path) {
+        return (tracks, sources);
+    }
     let folder = path.parent().unwrap_or(std::path::Path::new("."));
     // A name is stored the way it was typed, "í" as one letter or as two.
     let same = |s: &str| crate::media::composed(s).to_lowercase();

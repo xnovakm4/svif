@@ -648,6 +648,8 @@ impl App {
         if paths.len() > 1 && !folder && paths.iter().all(|p| p.is_dir()) {
             return self.open_here(vec![first.clone()], false);
         }
+        // Reading the folder would make macOS ask, and the user wants to see this one file.
+        let alone = !folder && paths.len() == 1 && files::is_app_data(first) && !first.is_dir();
         // A text being typed still belongs to the photo on screen.
         self.end_studio();
         self.attach_display();
@@ -662,7 +664,7 @@ impl App {
             m.infos.clear();
             m.reading.clear();
             m.failed = false;
-            m.fixed = paths.len() > 1;
+            m.fixed = paths.len() > 1 || alone;
             m.search.clear();
             m.mark = None;
             m.anchor = None;
@@ -722,7 +724,7 @@ impl App {
             }
             // The image itself does not wait for the listing, which may ask for permission.
             self.files_changed();
-            if paths.len() > 1 {
+            if paths.len() > 1 || alone {
                 self.read_chosen(generation, paths);
             } else {
                 self.read_listing(generation, dir, file, folder);
