@@ -199,6 +199,10 @@ fn files(dir: &Path, end: &str) -> HashMap<String, Option<SystemTime>> {
 fn read(file: &Path) -> Option<(PathBuf, Past)> {
     let mut seen = locked(&SEEN);
     let made = made(file)?;
+    // The longest history of the most drawn photo is far under this. More is not a record.
+    if std::fs::metadata(file).ok()?.len() > 64 << 20 {
+        return None;
+    }
     let (p, past) = Past::parse(&std::fs::read_to_string(file).ok()?)?;
     let seen = seen.get_or_insert_default().entry(file.to_path_buf());
     seen.or_default().made = Some(made);
@@ -620,7 +624,9 @@ pub fn clean(dir: &Path) {
             let _ = std::fs::remove_file(dir.join(n));
         }
     }
-    for (n, t) in files(dir, &format!(".{ASIDE}")) {
+    // What was put aside, and what a write that never ended left behind.
+    let aside = files(dir, &format!(".{ASIDE}"));
+    for (n, t) in aside.into_iter().chain(files(dir, ".tmp")) {
         if t.zip(old).is_some_and(|(t, old)| t < old) {
             let _ = std::fs::remove_file(dir.join(n));
         }

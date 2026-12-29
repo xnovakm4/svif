@@ -220,6 +220,29 @@ pub fn is_companion(p: &Path) -> bool {
             .0
             .iter()
             .any(|e| p.with_extension(e).is_file() || p.with_extension(e.to_uppercase()).is_file())
+        && is_clip(p)
+}
+
+/// What Finder does not show is not listed either, unless it was opened by itself.
+pub fn is_unseen(p: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt;
+        const HIDDEN: u32 = 0x8000;
+        std::fs::symlink_metadata(p).is_ok_and(|m| m.st_flags() & HIDDEN != 0)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = p;
+        false
+    }
+}
+
+/// The video of a moving photo takes a few seconds. A whole film that only shares its name with
+/// a picture, like a downloaded video with its poster, is a file of its own.
+pub fn is_clip(p: &Path) -> bool {
+    const LONGEST: u64 = 64 << 20;
+    std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() <= LONGEST)
 }
 
 /// Leaves out the videos of moving photos, as a listing of the folder does.
@@ -231,7 +254,7 @@ pub fn without_companions(files: &mut Vec<PathBuf>) {
         .collect();
     files.retain(|p| {
         let ext = p.extension().and_then(|e| e.to_str());
-        !(ext.is_some_and(|e| MOVING.1.contains(&e)) && photos.contains(&p.with_extension("")))
+        !(ext.is_some_and(|e| MOVING.1.contains(&e)) && photos.contains(&p.with_extension("")) && is_clip(p))
     });
 }
 
@@ -297,12 +320,12 @@ pub fn read_folder(dir: &Path, order: &dyn NameOrder, opened: Option<&Path>) -> 
         .collect();
     let belongs = |p: &Path| {
         let ext = p.extension().and_then(|e| e.to_str());
-        ext.is_some_and(|e| MOVING.1.contains(&e)) && photos.contains(&p.with_extension(""))
+        ext.is_some_and(|e| MOVING.1.contains(&e)) && photos.contains(&p.with_extension("")) && is_clip(p)
     };
     let mut v: Vec<(String, FoundFile)> = Vec::new();
     for e in entries {
         let path = e.path();
-        if (!is_listed(&path) || belongs(&path)) && wanted.as_deref() != Some(&path) {
+        if (!is_listed(&path) || belongs(&path) || is_unseen(&path)) && wanted.as_deref() != Some(&path) {
             continue;
         }
         // Follows symbolic links, unlike DirEntry::metadata.
@@ -472,8 +495,27 @@ impl FileList {
             .find_map(|j| place.get(&j))
             .or_else(|| (0..old_current.min(old.len())).rev().find_map(|j| place.get(&j)));
         self.current = survivor.copied().unwrap_or(0);
+        // The current file under another name is still the one the user looks at.
+        let renamed = old
+            .get(old_current)
+            .filter(|_| !place.contains_key(&old_current))
+            .and_then(|e| {
+                let f = &e.file;
+                let is_it = |n: &&Entry| {
+                    f.inode != 0
+                        && n.file.inode == f.inode
+                        && (n.file.size, n.file.modified) == (f.size, f.modified)
+                        && !known.contains_key(n.path())
+                };
+                self.entries.iter().position(|n| is_it(&n)).map(|i| (i, e.id))
+            });
+        if let Some((i, id)) = renamed {
+            self.entries[i].id = id;
+            self.current = i;
+        }
         for (j, e) in old.into_iter().enumerate() {
-            if !place.contains_key(&j) {
+            // Not the renamed one: its number must not come back with the old name.
+            if !place.contains_key(&j) && !(renamed.is_some() && j == old_current) {
                 self.away.insert(e.file.path.clone(), e);
             }
         }
@@ -695,6 +737,37 @@ mod tests {
             size,
             inode: 0,
         }
+    }
+
+    #[test]
+    fn current_file_is_followed_to_its_new_name() {
+        let numbered = |name: &str, inode: u64| FoundFile {
+            inode,
+            ..file(name, inode, 10 * inode)
+        };
+        let mut l = FileList::default();
+        l.update(vec![
+            numbered("a.jpg", 1),
+            numbered("b.jpg", 2),
+            numbered("c.jpg", 3),
+        ]);
+        l.select(1);
+        let id = l.current().unwrap().id;
+        l.update(vec![
+            numbered("a.jpg", 1),
+            numbered("c.jpg", 3),
+            numbered("z.jpg", 2),
+        ]);
+        let now = l.current().unwrap();
+        assert_eq!((now.path(), now.id), (Path::new("/f/z.jpg"), id));
+        // The old name coming back is another file.
+        l.update(vec![
+            numbered("a.jpg", 1),
+            numbered("b.jpg", 9),
+            numbered("z.jpg", 2),
+        ]);
+        let ids: std::collections::HashSet<FileId> = l.entries().iter().map(|e| e.id).collect();
+        assert_eq!(ids.len(), 3);
     }
 
     #[test]

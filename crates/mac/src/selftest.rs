@@ -1264,7 +1264,10 @@ fn film(s: &mut Vec<Step>) {
         let (text, whole, on_wide, on_high) = a.film_sizes_for_test();
         check(
             z == high && a.video_runs() && on_high && !whole && !on_wide,
-            format!("Y as high, the bar says {text}"),
+            format!(
+                "Y as high, the bar says {text} ({z:.3} of {high:.3}, {whole} {on_wide} {on_high}, runs {})",
+                a.video_runs()
+            ),
         );
         shoot(a, "high");
         key(a, 0, "a", false, false);

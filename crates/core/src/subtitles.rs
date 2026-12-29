@@ -24,7 +24,7 @@ const MOST: usize = 100_000;
 
 /// The text of a file, whatever it is written in. Old ones say nothing about it: in the middle
 /// of Europe they are in Windows-1250, elsewhere in the Western letters.
-fn decode(bytes: &[u8], central: bool) -> String {
+pub fn decode(bytes: &[u8], central: bool) -> String {
     let wide = |from: fn([u8; 2]) -> u16| {
         let units: Vec<u16> = bytes[2..].as_chunks::<2>().0.iter().map(|c| from(*c)).collect();
         String::from_utf16_lossy(&units)

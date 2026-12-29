@@ -375,6 +375,8 @@ quit_saving = Ještě se ukládají kopie
 quit_saving_note = Fotky, které se neuloží, si úpravy ponechají.
 quit_after = Dokončit a ukončit
 quit_stop = Přestat a ukončit
+quit_anyway = Přesto ukončit
+quit_anyway_note = Kopie, která se ještě neuložila celá, bude chybět.
 
 ## Installing and updating
 install_only_app = Instalovat jde jen sestavená aplikace Svif.app
@@ -384,6 +386,7 @@ install_running_note = Ukonči druhý Svif a zkus to znovu.
 install_question = Nainstalovat Svif?
 install_note = Zkopíruje se do složky {folder}. Výchozí prohlížeč obrázků se tím nezmění.
 install_note_replace = Zkopíruje se do složky {folder} a nahradí starší verzi. Výchozí prohlížeč obrázků se tím nezmění.
+install_note_newer = Ve složce {folder} je novější verze {version}. Tato starší ji nahradí. Výchozí prohlížeč obrázků se tím nezmění.
 install_failed = Svif se nenainstaloval
 install_error = Instalace se nepovedla: {error}
 install_other = {path} je jiná aplikace, nic jsem nepřepsal
@@ -404,6 +407,7 @@ update_skip = Přeskočit tuto verzi
 update_show = Zobrazit
 update_to = Aktualizovat na Svif {version}
 update_loading = Stahuji novou verzi…
+update_wait = Instaluje se nová verze, chvilku počkej
 update_failed = Aktualizace se nepovedla
 download_failed = Stažení se nepovedlo
 download_broken = Stažený soubor je poškozený

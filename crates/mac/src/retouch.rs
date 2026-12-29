@@ -16,6 +16,8 @@ pub struct Work {
     w: usize,
     h: usize,
     row: usize,
+    /// The size of the picture it was made from, without padding.
+    made: (usize, usize),
     picture: Option<Pic>,
 }
 
@@ -78,6 +80,7 @@ impl Work {
             w,
             h,
             row,
+            made: (p.pixels.w as usize, p.pixels.h as usize),
             picture: None,
         })
     }
@@ -106,7 +109,9 @@ pub fn retouch(gpu: &Gpu, source: &Picture, old: Option<Work>, strokes: &[Arc<St
         };
         k.painter.paint(&mut s, strokes, scale)
     };
-    let mut again = old;
+    // The same photo is decoded at another size after the window changes. Work on the old one
+    // has other rows, painting into it by the new numbers would go out of its memory.
+    let mut again = old.filter(|k| k.made == (w, h));
     let r = again.as_mut().and_then(paint);
     let (mut work, r) = match (again, r) {
         (Some(k), Some(r)) => (k, r),

@@ -361,6 +361,9 @@ int svif_text_choose(SvifMedia *m, int32_t i)
         return SVIF_ERR;
     }
     c->pkt_timebase = s->time_base;
+    /* Old tracks are in Windows-1250 and the like. The decoder would throw such lines away;
+     * the caller finds out what they are written in. */
+    c->sub_charenc_mode = FF_SUB_CHARENC_MODE_IGNORE;
     if (avcodec_parameters_to_context(c, s->codecpar) < 0 || avcodec_open2(c, codec, NULL) < 0) {
         avcodec_free_context(&c);
         MERR(m, "the subtitles cannot be read");
@@ -565,8 +568,13 @@ static int convert_audio(SvifMedia *m, double *pts_out)
         return 0;
     }
     cap += 32;
-    if ((r = ensure_abuf(m, cap)) < 0)
-        return r;
+    if ((r = ensure_abuf(m, cap)) < 0) {
+        /* one block out of all bounds is left out like any other bad one */
+        if (r != SVIF_ERR_LIMIT)
+            return r;
+        m->st.decode_errors++;
+        return 0;
+    }
     uint8_t *outp[1] = { (uint8_t *)m->abuf };
     int n = swr_convert(m->swr, outp, cap, (const uint8_t *const *)f->extended_data, f->nb_samples);
     if (n < 0) {
@@ -867,7 +875,12 @@ int svif_open(const char *path, const SvifOpenOptions *opts, SvifMedia **out,
     }
 
     /* a file with sound only has no video track at all: vi, vs and vp stay empty */
-    int vi = audio_only ? -1 : av_find_best_stream(m->fmt, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
+    /* A track that this build can decode comes first. With none, the best one is taken, to
+     * say what is wrong with it. */
+    const AVCodec *can = NULL;
+    int vi = audio_only ? -1 : av_find_best_stream(m->fmt, AVMEDIA_TYPE_VIDEO, -1, -1, &can, 0);
+    if (!audio_only && (vi < 0 || (m->fmt->streams[vi]->disposition & AV_DISPOSITION_ATTACHED_PIC)))
+        vi = av_find_best_stream(m->fmt, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
     if (!audio_only && (vi < 0 || (unsigned)vi >= m->fmt->nb_streams ||
         (m->fmt->streams[vi]->disposition & AV_DISPOSITION_ATTACHED_PIC))) {
         set_err(err, errlen, "no video stream");
@@ -908,7 +921,9 @@ sound:;
     int ai = -1;
     int audio_dropped = 0;
     if (!(o.flags & SVIF_OPEN_NO_AUDIO)) {
-        ai = av_find_best_stream(m->fmt, AVMEDIA_TYPE_AUDIO, -1, vi, NULL, 0);
+        ai = av_find_best_stream(m->fmt, AVMEDIA_TYPE_AUDIO, -1, vi, &can, 0);
+        if (ai < 0)
+            ai = av_find_best_stream(m->fmt, AVMEDIA_TYPE_AUDIO, -1, vi, NULL, 0);
         if (ai >= 0 && (unsigned)ai < m->fmt->nb_streams) {
             AVStream *as = m->fmt->streams[ai];
             AVCodecParameters *ap = as->codecpar;
@@ -1636,8 +1651,16 @@ int svif_thumbnail(const char *path, double t, int32_t max_side, uint32_t flags,
         r = svif_seek(m, t, flags & SVIF_SEEK_EXACT, NULL);
         if (r == SVIF_ERR_ABORTED || r == SVIF_ERR_NOMEM)
             goto fail;
-        if (r == SVIF_EOF)
+        if (r == SVIF_EOF) {
             r = svif_seek(m, 0.0, 0, NULL); /* nothing at t: take the first frame */
+            if (r == SVIF_ERR_SEEK) {
+                /* it stands at the end and cannot go back: only a new start reads the beginning */
+                svif_close(m);
+                m = NULL;
+                if ((r = svif_open(path, &o, &m, err, errlen)) != SVIF_OK)
+                    return r;
+            }
+        }
         if (r != SVIF_OK && r != SVIF_ERR_SEEK && r != SVIF_EOF)
             goto fail;
         /* SVIF_ERR_SEEK: position unchanged, i.e. still at the start */

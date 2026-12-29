@@ -377,6 +377,8 @@ quit_saving = Copies are still being saved
 quit_saving_note = Photos that were not saved keep their changes.
 quit_after = Finish and Quit
 quit_stop = Stop and Quit
+quit_anyway = Quit Anyway
+quit_anyway_note = A copy that is not finished yet will be missing.
 
 ## Installing and updating
 install_only_app = Only the finished Svif.app can be installed
@@ -386,6 +388,7 @@ install_running_note = Quit the other Svif and try it again.
 install_question = Install Svif?
 install_note = It will be copied to {folder}. The default image viewer does not change.
 install_note_replace = It will be copied to {folder} and replace the older version. The default image viewer does not change.
+install_note_newer = In {folder} there is a newer version, {version}. This older one will replace it. The default image viewer does not change.
 install_failed = Svif was not installed
 install_error = The installation failed: {error}
 install_other = {path} is another application, nothing was replaced
@@ -406,6 +409,7 @@ update_skip = Skip This Version
 update_show = Show
 update_to = Update to Svif {version}
 update_loading = Downloading the new version…
+update_wait = The new version is being installed, wait a moment
 update_failed = The update failed
 download_failed = The download failed
 download_broken = The downloaded file is damaged

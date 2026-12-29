@@ -52,7 +52,8 @@ codesign --force --sign - Svif.app/Contents/Frameworks/*.dylib
 codesign --force --sign - Svif.app
 ```
 
-Svif is signed without the hardened runtime, so macOS loads libraries signed by anybody. After the application is signed
+Svif is signed with the hardened runtime and with the right to load libraries signed by anybody
+(`com.apple.security.cs.disable-library-validation`), so macOS loads yours as well. After the application is signed
 again by you it no longer updates itself, and an update installed by hand brings the libraries of Svif again.
 
 ## Updating FFmpeg

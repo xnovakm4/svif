@@ -48,7 +48,8 @@ pub enum Event {
     Opened(Facts),
     /// The first picture is on its way to the screen.
     Shown,
-    Ended,
+    /// With the number of jumps asked for by then. A later jump makes it old news.
+    Ended(u64),
     Failed(String),
     /// The subtitles there are, and which of them is read. After the file is opened and after
     /// every `set_text`. The last one says whether the files next to the video were looked
@@ -78,6 +79,8 @@ enum Source {
 struct Control {
     /// Where to go, and whether exactly there.
     seek: Option<(f64, bool)>,
+    /// How many times the application asked for a jump.
+    seeks: u64,
     playing: bool,
     volume: f32,
     muted: bool,
@@ -130,6 +133,7 @@ impl Player {
         let shared = Arc::new(Shared {
             control: Mutex::new(Control {
                 seek: None,
+                seeks: 0,
                 playing: true,
                 volume,
                 muted,
@@ -200,9 +204,18 @@ impl Player {
     /// `exact` shows the very picture of that time, which takes longer. Without it the nearest
     /// one before that can be shown at once, for dragging.
     pub fn seek(&self, t: f64, exact: bool) {
-        self.shared.control().seek = Some((t.max(0.0), exact));
+        {
+            let mut c = self.shared.control();
+            c.seek = Some((t.max(0.0), exact));
+            c.seeks += 1;
+        }
         self.shared.set_position(t.max(0.0));
         self.shared.wake.notify_all();
+    }
+
+    /// The number that `Event::Ended` must carry to still be true.
+    pub fn seeks(&self) -> u64 {
+        self.shared.control().seeks
     }
 
     /// `Event::Texts` tells which one it came to be.
@@ -389,7 +402,7 @@ struct Feed {
     /// And of the first sound.
     first_sound: Option<f64>,
     /// Pictures and sound, each with its own count of time.
-    joins: [Join; 2],
+    joins: Joins,
     /// Lines of the subtitles inside the video that were read so far.
     cues: Vec<Cue>,
 }
@@ -397,22 +410,37 @@ struct Feed {
 /// Recordings joined into one file start their time again in the middle of it, or leave a
 /// part of it out. The player needs time that goes on.
 #[derive(Clone, Copy, Default)]
-struct Join {
-    /// Added to the times of the file.
-    shift: f64,
+struct Joins {
+    /// Added to the times of the file, for pictures and for sound.
+    shift: [f64; 2],
     /// Where the last piece ended, in the time of the file.
-    end: Option<f64>,
+    end: [Option<f64>; 2],
+    /// How many joins each of them has met.
+    met: [u32; 2],
 }
 
-impl Join {
-    fn time(&mut self, at: f64, length: f64) -> f64 {
-        if let Some(end) = self.end
-            && (at < end - 1.0 || at > end + 10.0)
-        {
-            self.shift += end - at;
+impl Joins {
+    /// The time of a piece of pictures (0) or sound (1). Both must move by the same amount, or
+    /// they would part for good. A picture that stands for long while the sound goes on is no
+    /// join, and neither is a hole in the sound under moving pictures.
+    fn time(&mut self, i: usize, at: f64, length: f64) -> f64 {
+        let j = 1 - i;
+        if let Some(end) = self.end[i] {
+            let (back, gap) = (at < end - 1.0, at > end + 10.0);
+            if back || gap {
+                if self.met[j] > self.met[i] {
+                    // The other one has met the join already.
+                    (self.shift[i], self.met[i]) = (self.shift[j], self.met[j]);
+                } else if gap && self.end[j].is_some_and(|e| e >= at - 10.0) {
+                    // The other one went through that time, only this one has a hole.
+                } else {
+                    self.shift[i] += end - at;
+                    self.met[i] += 1;
+                }
+            }
         }
-        self.end = Some(at + length);
-        at + self.shift
+        self.end[i] = Some(at + length);
+        at + self.shift[i]
     }
 }
 
@@ -560,13 +588,13 @@ impl Feed {
                 }) => {
                     // One that cannot be shown is left out, the next one may be fine.
                     let length = if length > 0.0 { length } else { 0.04 };
-                    let at = self.joins[0].time(at, length);
+                    let at = self.joins.time(0, at, length);
                     if let Some(s) = self.picture(at, length, width, height) {
                         self.pictures.push_back((s, at + length));
                     }
                 }
                 Some(Item::Sound { at, samples }) => {
-                    let at = self.joins[1].time(at, samples.len() as f64 / 2.0 / RATE as f64);
+                    let at = self.joins.time(1, at, samples.len() as f64 / 2.0 / RATE as f64);
                     let piece = self.sounds.as_deref().and_then(|f| sound(&samples, at, f));
                     if let Some(s) = piece.filter(|_| audio.is_some()) {
                         self.end = self.end.max(at + samples.len() as f64 / 2.0 / RATE as f64);
@@ -577,7 +605,7 @@ impl Feed {
                 Some(Item::Words { at, length, text }) => {
                     let text = subtitles::dialogue(&text);
                     // In the time of the pictures it belongs to.
-                    let start = at + self.joins[0].shift;
+                    let start = at + self.joins.shift[0];
                     if !text.is_empty() {
                         if self.cues.len() >= LINES {
                             self.cues.remove(0);
@@ -636,7 +664,7 @@ fn run(shared: &Arc<Shared>, path: &std::path::Path, out: Out, event: &dyn Fn(Ev
         end: 0.0,
         first: None,
         first_sound: None,
-        joins: [Join::default(); 2],
+        joins: Joins::default(),
         cues: vec![],
     };
     let (mut tracks, mut sources) = if facts.pictures {
@@ -683,11 +711,16 @@ fn run(shared: &Arc<Shared>, path: &std::path::Path, out: Out, event: &dyn Fn(Ev
             None => now,
         }
     };
+    // The jumps of the application that were taken up.
+    let mut asked = 0;
     let failed = loop {
         let (mut seek, playing, level, mut text) = {
             let mut c = shared.control();
             if c.quit {
                 break None;
+            }
+            if c.seek.is_some() {
+                asked = c.seeks;
             }
             (c.seek.take(), c.playing, (c.volume, c.muted), c.text.take())
         };
@@ -740,7 +773,14 @@ fn run(shared: &Arc<Shared>, path: &std::path::Path, out: Out, event: &dyn Fn(Ev
             running = false;
             match feed.media.seek(t, exact) {
                 // It cannot jump and goes on from where it was, with what it has decoded.
-                Err(e) if e.is_empty() => shared.set_position(read(&mut set).max(0.0)),
+                Err(e) if e.is_empty() => {
+                    shared.set_position(read(&mut set).max(0.0));
+                    // The application took the jump for done. At the end it must hear again
+                    // that the video still stands there.
+                    if ended {
+                        event(Event::Ended(asked));
+                    }
+                }
                 Err(e) => break Some(e),
                 Ok(reached) => {
                     unsafe {
@@ -754,7 +794,7 @@ fn run(shared: &Arc<Shared>, path: &std::path::Path, out: Out, event: &dyn Fn(Ev
                     feed.pieces.clear();
                     feed.cues.clear();
                     (feed.done, feed.first, feed.first_sound, feed.end) = (false, None, None, 0.0);
-                    feed.joins = [Join::default(); 2];
+                    feed.joins = Joins::default();
                     // With nothing there the video is over.
                     feed.done = reached.is_none();
                     start = Some(reached.unwrap_or(facts.duration));
@@ -844,7 +884,7 @@ fn run(shared: &Arc<Shared>, path: &std::path::Path, out: Out, event: &dyn Fn(Ev
                 unsafe { out.clock.setRate(0.0) };
                 running = false;
             }
-            event(Event::Ended);
+            event(Event::Ended(asked));
         }
         let c = shared.control();
         if c.seek.is_none() && !c.quit {
@@ -946,6 +986,43 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
 
+    #[test]
+    fn pictures_and_sound_stay_together() {
+        // A picture stands for a minute while the sound goes on: nothing moves.
+        let mut j = Joins::default();
+        assert_eq!(j.time(0, 0.0, 0.04), 0.0);
+        for i in 0..60 {
+            assert_eq!(j.time(1, i as f64, 1.0), i as f64);
+        }
+        assert_eq!(j.time(0, 60.0, 0.04), 60.0);
+        assert_eq!(j.shift, [0.0, 0.0]);
+        // Both start again from zero: both go on from where they were, by the same amount.
+        assert_eq!(j.time(1, 0.0, 1.0), 60.0);
+        assert_eq!(j.time(0, 0.0, 0.04), 60.0);
+        assert_eq!(j.shift[0], j.shift[1]);
+        // An hour is left out of both.
+        let mut j = Joins::default();
+        j.time(0, 0.0, 1.0);
+        j.time(1, 0.0, 1.0);
+        assert_eq!(j.time(0, 3600.0, 1.0), 1.0);
+        assert_eq!(j.time(1, 3600.0, 1.0), 1.0);
+        // Pictures alone, and sound alone, through two joins.
+        for i in [0, 1] {
+            let mut j = Joins::default();
+            j.time(i, 5.0, 1.0);
+            assert_eq!(j.time(i, 100.0, 1.0), 6.0);
+            assert_eq!(j.time(i, 0.0, 1.0), 7.0);
+            assert_eq!(j.time(i, 1.0, 1.0), 8.0);
+        }
+        // Three recordings one after another, each from zero.
+        let mut j = Joins::default();
+        for part in 0..3 {
+            for i in [0, 1] {
+                assert_eq!(j.time(i, 0.0, 60.0), part as f64 * 60.0);
+            }
+        }
+    }
+
     /// `SVIF_CLIPS=folder cargo test -p svif clips_run -- --ignored --nocapture`, without sound.
     #[test]
     #[ignore]
@@ -1009,7 +1086,7 @@ mod tests {
             let left = facts.duration - d;
             let ended = loop {
                 match rx.recv_timeout(Duration::from_secs_f64(left + 3.0)) {
-                    Ok(Event::Ended) => break true,
+                    Ok(Event::Ended(_)) => break true,
                     Ok(Event::Failed(e)) => panic!("{name}: {e}"),
                     Ok(_) => {}
                     Err(_) => break false,
@@ -1067,7 +1144,7 @@ mod tests {
                         Ok(Event::Texts(names, chosen, true)) => tracks = Some((names, chosen)),
                         Ok(Event::Words(Some(w))) => said.push((p.position(), w)),
                         Ok(Event::Failed(e)) => panic!("{name}: {e}"),
-                        Ok(Event::Ended) => break,
+                        Ok(Event::Ended(_)) => break,
                         _ => {}
                     }
                 }

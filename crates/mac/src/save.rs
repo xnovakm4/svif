@@ -447,19 +447,36 @@ fn write(p: &Press, w: &Work, to: &Path) -> Result<PathBuf, String> {
     to.file_name().ok_or(tr().wrong_name)?;
     static COUNT: AtomicU64 = AtomicU64::new(0);
     let n = COUNT.fetch_add(1, Ordering::Relaxed);
-    // Short, a long name of the copy has to fit too.
-    let part = to.with_file_name(format!(".svif-{}-{n}", std::process::id()));
+    // Short, a long name of the copy has to fit too. Nobody can know it in advance.
+    let moment = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let part = to.with_file_name(format!(".svif-{}-{n}-{moment:x}", std::process::id()));
     let r = alone(p, w, |s| {
         let shown = s.orientation.apply(s.size);
         let deep = matches!(kind, "public.png" | "public.tiff");
         let image = render(&p.gpu, s, &w.edit, deep, kind != "public.jpeg").ok_or(tr().edit_failed)?;
+        // The file is made in memory and written here. Given a name, the system would write
+        // through a link that somebody prepared under it in a folder of theirs.
         let written = || -> Option<()> {
-            let url = CFURL::from_file_path(&part)?;
+            use std::io::Write;
+            let data = CFMutableData::new(None, 0)?;
             unsafe {
-                let d = CGImageDestination::with_url(&url, &CFString::from_str(kind), 1, None)?;
+                let d = CGImageDestination::with_data(&data, &CFString::from_str(kind), 1, None)?;
                 d.add_image(&image, metadata(s, w.edit.result(shown)).as_deref());
-                d.finalize().then_some(())
+                d.finalize().then_some(())?;
             }
+            // A new file only: never one that is there, and never through a link.
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&part)
+                .ok()?;
+            // Nobody changes the data any more. Not a copy, a large picture is there once already.
+            f.write_all(unsafe { data.as_bytes_unchecked() }).ok()?;
+            // Some disks cannot promise that it is down, that is no failure of the copy.
+            let _ = f.sync_all();
+            Some(())
         };
         written().ok_or(tr().cannot_write.into())
     });

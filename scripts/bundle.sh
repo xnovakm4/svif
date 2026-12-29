@@ -108,15 +108,18 @@ iconutil -c icns "$set" -o "$app/Contents/Resources/Svif.icns"
 
 name=${SVIF_SIGN_IDENTITY:-Svif Local Signing}
 hash=$(security find-identity -p codesigning | awk -v n="\"$name\"" 'index($0, n) { print $2; exit }')
-# The libraries first, the application seals them. No hardened runtime: it would refuse
-# libraries that somebody replaced, which the LGPL lets them do.
+# The libraries first, the application seals them. The hardened runtime keeps libraries named in
+# the environment out of the application. Libraries signed by somebody else stay allowed, the
+# LGPL lets everybody replace FFmpeg.
 if [[ -n $hash ]]; then
-  codesign --force --sign "$hash" --timestamp=none "$app"/Contents/Frameworks/*.dylib
-  codesign --force --sign "$hash" --identifier "$id" --timestamp=none "$app"
+  codesign --force --sign "$hash" --options runtime --timestamp=none "$app"/Contents/Frameworks/*.dylib
+  codesign --force --sign "$hash" --options runtime --entitlements scripts/entitlements.plist \
+    --identifier "$id" --timestamp=none "$app"
 else
   print "There is no certificate \"$name\" in the Keychain, using an ad-hoc signature."
-  codesign --force --sign - "$app"/Contents/Frameworks/*.dylib
-  codesign --force --sign - --identifier "$id" -r="designated => identifier \"$id\"" "$app"
+  codesign --force --sign - --options runtime "$app"/Contents/Frameworks/*.dylib
+  codesign --force --sign - --options runtime --entitlements scripts/entitlements.plist \
+    --identifier "$id" -r="designated => identifier \"$id\"" "$app"
 fi
 codesign --verify --strict --deep "$app"
 # It starts with the libraries from the bundle and they are the ones under the LGPL.

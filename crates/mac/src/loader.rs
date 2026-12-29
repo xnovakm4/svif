@@ -45,6 +45,10 @@ pub struct Loader {
 /// Memory for a picture made elsewhere.
 pub struct Room(Arc<Loader>);
 
+/// Drawings are walked by recursion, and what one element refers to nests deeper than the file
+/// shows. The usual stack of a thread would not be enough for the deepest ones.
+pub const STACK: usize = 32 << 20;
+
 impl Drop for Room {
     fn drop(&mut self) {
         self.0.lend(0);
@@ -86,6 +90,7 @@ impl Loader {
             // The first worker only takes the image on screen, so it is never stuck in a queue.
             std::thread::Builder::new()
                 .name(format!("decode {i}"))
+                .stack_size(STACK)
                 .spawn(move || l.work(i == 0))
                 .expect("a thread");
         }

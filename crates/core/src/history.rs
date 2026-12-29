@@ -283,11 +283,22 @@ fn numbers<const N: usize>(s: &str) -> Option<[f64; N]> {
 fn point(s: &str) -> Option<Point> {
     numbers(s).map(|[x, y]| Point::new(x, y))
 }
-fn rectangle(s: &str) -> Option<Rect> {
+fn drawn(s: &str) -> Option<Rect> {
     numbers(s).map(|[x, y, w, h]| Rect::new(x, y, w, h))
 }
+fn rectangle(s: &str) -> Option<Rect> {
+    // A part of a picture, not any four numbers: later code counts on a real rectangle.
+    const FAR: f64 = 1.0e7;
+    numbers(s)
+        .filter(|[x, y, w, h]| {
+            x.abs() < FAR && y.abs() < FAR && (1.0..FAR).contains(w) && (1.0..FAR).contains(h)
+        })
+        .map(|[x, y, w, h]| Rect::new(x, y, w, h))
+}
 fn size(s: &str) -> Option<Size> {
-    numbers(s).map(|[w, h]| Size::new(w, h))
+    numbers(s)
+        .filter(|v| v.iter().all(|s| (1.0..1.0e6).contains(s)))
+        .map(|[w, h]| Size::new(w, h))
 }
 fn color(s: &str) -> Option<[u8; 3]> {
     let mut p = s.split(',').map(|v| v.parse().ok());
@@ -373,11 +384,12 @@ fn mark<'a>(mut w: impl Iterator<Item = &'a str>) -> Option<Mark> {
         "pen" => Figure::Pen(w.map(point).collect::<Option<_>>()?),
         "line" => Figure::Line(point(w.next()?)?, point(w.next()?)?),
         "arrow" => Figure::Arrow(point(w.next()?)?, point(w.next()?)?),
-        "box" => Figure::Box(rectangle(w.next()?)?),
-        "oval" => Figure::Oval(rectangle(w.next()?)?),
+        // A box may be flat and letters small, unlike a part of the picture that is cut out.
+        "box" => Figure::Box(drawn(w.next()?)?),
+        "oval" => Figure::Oval(drawn(w.next()?)?),
         "text" => Figure::Text {
             at: point(w.next()?)?,
-            size: size(w.next()?)?,
+            size: numbers(w.next()?).map(|[w, h]| Size::new(w, h))?,
             text: String::from_utf8(unword(w.next()?)?).ok()?,
         },
         _ => return None,
@@ -503,7 +515,7 @@ fn state<'a>(
         match k {
             "flip" => e.flip = true,
             "turn" => e.turn = v.parse().ok().filter(|t| *t < 4)?,
-            "angle" => e.angle = numbers::<1>(v)?[0] as f32,
+            "angle" => e.angle = Some(numbers::<1>(v)?[0] as f32).filter(|a| a.abs() <= 360.0)?,
             "crop" => e.crop = Some(rectangle(v)?),
             "chosen" => {
                 let [x, y, w, h, a] = numbers(v)?;
@@ -526,6 +538,7 @@ fn state<'a>(
             }
         }
     }
+    e.look.settle();
     Some(e)
 }
 

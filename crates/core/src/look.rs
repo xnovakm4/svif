@@ -234,6 +234,22 @@ impl Look {
         }
     }
 
+    /// Values that did not come through `set`, from a file, are brought into their ranges.
+    pub fn settle(&mut self) {
+        for c in Control::ALL {
+            let v = self.values[c as usize];
+            let (low, high, start) = c.range();
+            self.values[c as usize] = if v.is_finite() { v.clamp(low, high) } else { start };
+        }
+        if self.get(Control::White) <= self.get(Control::Black) {
+            let (black, white) = (Control::Black.range().2, Control::White.range().2);
+            (
+                self.values[Control::Black as usize],
+                self.values[Control::White as usize],
+            ) = (black, white);
+        }
+    }
+
     /// From −1 to 1.
     fn part(&self, c: Control) -> f32 {
         self.get(c) / 100.0
@@ -361,6 +377,20 @@ impl Look {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn values_from_a_file_are_brought_into_range() {
+        let mut l = Look::default();
+        l.values[Control::Sharpness as usize] = -1.0e9;
+        l.values[Control::Exposure as usize] = f32::INFINITY;
+        l.values[Control::White as usize] = l.values[Control::Black as usize];
+        l.settle();
+        for c in Control::ALL {
+            let (low, high, _) = c.range();
+            assert!((low..=high).contains(&l.get(c)), "{c:?}");
+        }
+        assert!(l.get(Control::White) > l.get(Control::Black));
+    }
 
     fn look(v: &[(Control, f32)]) -> Look {
         let mut l = Look::default();

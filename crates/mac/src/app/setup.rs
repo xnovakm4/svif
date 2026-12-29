@@ -86,6 +86,9 @@ fn identifier(app: &Path) -> Option<String> {
     Some(NSBundle::bundleWithURL(&u)?.bundleIdentifier()?.to_string())
 }
 
+/// The application on the disk is being replaced right now.
+pub(super) static INSTALLING: AtomicBool = AtomicBool::new(false);
+
 /// Copies the bundle next to its place and then swaps them, so there is always a whole one.
 fn install(from: &Path, to: &Path) -> Result<(), String> {
     if to.exists() && identifier(to).as_deref() != Some(ID) {
@@ -113,6 +116,11 @@ fn install(from: &Path, to: &Path) -> Result<(), String> {
             fill(tr().install_error, &[("error", &e.localizedDescription())])
         })?;
     let had = to.exists();
+    // In one step where the disk can do it: quitting in the middle leaves a whole application.
+    if had && files::swap(&new, to).is_ok() {
+        clean(&new);
+        return Ok(());
+    }
     if had {
         std::fs::rename(to, &old).map_err(|e| {
             clean(&new);
@@ -220,7 +228,7 @@ fn look(
 pub(super) struct State {
     looking: bool,
     /// Being downloaded and installed.
-    working: bool,
+    pub(super) working: bool,
     new: Option<Version>,
     /// What the user has seen and when, in case it cannot be written down.
     told: Option<(Version, u64)>,
@@ -405,13 +413,22 @@ impl App {
         }
         let a = NSAlert::new(self.mtm);
         a.setMessageText(&ns(tr().install_question));
+        let there = version_of(&to).filter(|v| *v > running());
+        let newer = there
+            .map(|v| format!("{}.{}.{}", v[0], v[1], v[2]))
+            .unwrap_or_default();
         a.setInformativeText(&ns(&fill(
-            if to.exists() {
+            if there.is_some() {
+                tr().install_note_newer
+            } else if to.exists() {
                 tr().install_note_replace
             } else {
                 tr().install_note
             },
-            &[("folder", &short(to.parent().unwrap_or(&to)))],
+            &[
+                ("folder", &short(to.parent().unwrap_or(&to))),
+                ("version", &newer),
+            ],
         )));
         a.addButtonWithTitle(&ns(tr().install));
         a.addButtonWithTitle(&ns(tr().cancel))
@@ -602,7 +619,21 @@ impl App {
             in_background(move || {
                 let dir = std::env::temp_dir().join(format!("svif-update-{}", std::process::id()));
                 let _ = std::fs::remove_dir_all(&dir);
-                let r = download(&tag, &dir).and_then(|app| install(&app, &to));
+                // A new folder of this user only, not one that somebody else has put there.
+                let made = {
+                    use std::os::unix::fs::DirBuilderExt;
+                    std::fs::DirBuilder::new().mode(0o700).create(&dir)
+                };
+                let r = made
+                    .map_err(|e| fill(tr().install_error, &[("error", &e)]))
+                    .and_then(|()| download(&tag, &dir))
+                    .and_then(|app| {
+                        // Only this part must not be cut short by quitting.
+                        INSTALLING.store(true, Ordering::Relaxed);
+                        let r = install(&app, &to);
+                        INSTALLING.store(false, Ordering::Relaxed);
+                        r
+                    });
                 let _ = std::fs::remove_dir_all(&dir);
                 on_main(move |a| {
                     a.ui.hud.hide(false);

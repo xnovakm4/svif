@@ -81,8 +81,8 @@ as on DVD and Blu-ray discs, are not shown, and neither are the colours and plac
 While a video is open the arrows belong to it. Page Up and Page Down, the wheel and Esc followed by an arrow go to
 another file. After Esc the video does not start by itself again until it is opened anew. A video can be made larger and
 moved like a photo, and the size chosen with X, Y or V holds for the next files. It cannot be edited. The view menu of
-the window with folders can show only videos. A `.mov` or `.mp4` that belongs to a photo of the same name is not listed,
-it is the video of that photo.
+the window with folders can show only videos. A short `.mov` or `.mp4` that belongs to a photo of the same name is not listed,
+it is the video of that photo. One over 64 MB is a film of its own and is listed.
 
 In the window with folders a video moves in its thumbnail while it is marked, or while the mouse is over it: six short
 parts from different places of the video, one after another and then again, without sound. A video shorter than twelve

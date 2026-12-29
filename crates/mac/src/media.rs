@@ -420,8 +420,15 @@ impl Media {
             let text = if i.text.is_null() {
                 String::new()
             } else {
-                // Ours until the next call.
-                unsafe { CStr::from_ptr(i.text) }.to_string_lossy().into_owned()
+                // Ours until the next call. Old tracks are not in UTF-8, like old files.
+                let bytes = unsafe { CStr::from_ptr(i.text) }.to_bytes();
+                // A very long line is cut, maybe in the middle of a letter. That is not another
+                // way of writing.
+                let whole = match std::str::from_utf8(bytes) {
+                    Err(e) if e.error_len().is_none() => &bytes[..e.valid_up_to()],
+                    _ => bytes,
+                };
+                svif_core::subtitles::decode(whole, central_reader())
             };
             return Ok(Some(Item::Words {
                 at: i.pts,
@@ -545,7 +552,10 @@ pub fn sound_facts(path: &Path) -> Option<(Facts, Song)> {
     // All of them or none: one name in Western letters only says nothing.
     let names = [&song.title, &song.artist, &song.album];
     let western = |t: &&Option<String>| t.iter().flat_map(|t| t.chars()).all(|c| c as u32 <= 0xff);
-    if names.iter().all(western) && central_reader() {
+    // Only MP3 has old tags that do not say what they are written in. Elsewhere the letters
+    // are what they look like.
+    let old = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp3"));
+    if old && names.iter().all(western) && central_reader() {
         for t in [&mut song.title, &mut song.artist, &mut song.album] {
             *t = t.take().map(|t| svif_core::info::central(&t));
         }

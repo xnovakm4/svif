@@ -130,7 +130,9 @@ impl App {
     }
 
     pub(super) fn choose_start(&'static self) {
-        let p = NSOpenPanel::openPanel(self.mtm);
+        let Some(p) = self.open_panel(true) else {
+            return;
+        };
         p.setCanChooseFiles(false);
         p.setCanChooseDirectories(true);
         p.setPrompt(Some(&ns(tr().start_folder_use)));
@@ -144,6 +146,7 @@ impl App {
         }
         let panel = p.clone();
         p.beginWithCompletionHandler(&RcBlock::new(move |r: NSModalResponse| {
+            with(|a| a.panel_closed(&panel));
             let dir = panel.URL().and_then(|u| files::path(&u));
             if let Some(d) = dir.filter(|_| r == NSModalResponseOK) {
                 with(|a| {

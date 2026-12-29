@@ -176,6 +176,16 @@ pub fn trash(p: &Path) -> Result<Trashed, String> {
     Ok(Trashed::new(p.to_path_buf(), place))
 }
 
+/// The two exchange their names in one step, so that there is never a moment without one of them.
+pub fn swap(a: &Path, b: &Path) -> std::io::Result<()> {
+    let c = |p: &Path| CString::new(p.as_os_str().as_bytes()).map_err(std::io::Error::other);
+    let (a, b) = (c(a)?, c(b)?);
+    if unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_SWAP) } == 0 {
+        return Ok(());
+    }
+    Err(std::io::Error::last_os_error())
+}
+
 /// Fails when there already is something with the new name.
 pub fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
     let c = |p: &Path| CString::new(p.as_os_str().as_bytes()).map_err(std::io::Error::other);

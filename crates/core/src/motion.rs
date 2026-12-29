@@ -23,7 +23,7 @@ pub fn find(photo: &Path) -> Option<Motion> {
     }
     for e in ["mov", "MOV", "mp4", "MP4"] {
         let v = photo.with_extension(e);
-        if v.is_file() {
+        if crate::list::is_clip(&v) {
             return Some(Motion::Beside(v));
         }
     }
@@ -55,17 +55,23 @@ pub fn find(photo: &Path) -> Option<Motion> {
     cut(&mut f, start, size)
 }
 
+/// A photo with a video is not larger than this. More is not read into memory to look for one.
+const WHOLE: u64 = 256 << 20;
+/// A file has a few dozen boxes on top. One made of millions would keep the reader busy.
+const BOXES: usize = 4096;
+
 fn starts_video(f: &mut File, at: u64) -> bool {
     part(f, at, 8).is_some_and(|h| h.get(4..8) == Some(b"ftyp"))
 }
 
 /// The video without what follows it, phones add their own data to the end of the file.
 fn cut(f: &mut File, start: u64, end: u64) -> Option<Motion> {
-    let mut at = start;
+    let (mut at, mut boxes) = (start, 0);
     while let Some((kind, _, next)) = next_box(f, at, end)
         && kind.iter().all(|b| b.is_ascii_graphic() || *b == b' ')
+        && boxes < BOXES
     {
-        at = next;
+        (at, boxes) = (next, boxes + 1);
     }
     let end = if at > start { at } else { end };
     Some(Motion::Inside {
@@ -100,6 +106,9 @@ fn described(head: &[u8], size: u64) -> Option<u64> {
 }
 
 fn part(f: &mut File, at: u64, len: u64) -> Option<Vec<u8>> {
+    if len > WHOLE {
+        return None;
+    }
     f.seek(SeekFrom::Start(at)).ok()?;
     let mut v = Vec::new();
     f.take(len).read_to_end(&mut v).ok()?;
@@ -133,7 +142,8 @@ fn next_box(f: &mut File, at: u64, size: u64) -> Option<([u8; 4], u64, u64)> {
 /// One of the boxes of a HEIF holds the video.
 fn video_box(f: &mut File, size: u64) -> Option<(u64, u64)> {
     let mut at = 0;
-    while let Some((kind, start, end)) = next_box(f, at, size) {
+    for _ in 0..BOXES {
+        let (kind, start, end) = next_box(f, at, size)?;
         if &kind == b"mpvd" {
             return Some((start, end));
         }

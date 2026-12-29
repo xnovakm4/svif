@@ -177,11 +177,18 @@ impl Model {
 
     /// Files with unusual names were opened explicitly, a listing of the folder lacks them.
     pub(super) fn keep_unusual(&self, files: &mut Vec<FoundFile>) {
+        // Only those that the listing lacks are asked about on the disk, this runs often.
+        let listed: HashSet<PathBuf> = files.iter().map(|g| g.path.clone()).collect();
         for (i, f) in self.all.iter().enumerate() {
             let p = &f.path;
+            if listed.contains(p) {
+                continue;
+            }
             // Also the video of a photo that was opened by itself, a listing leaves it out.
-            let unusual = !svif_core::list::is_listed(p) || svif_core::list::is_companion(p);
-            if unusual && !files.iter().any(|g| g.path == *p) && p.exists() {
+            let unusual = !svif_core::list::is_listed(p)
+                || svif_core::list::is_companion(p)
+                || svif_core::list::is_unseen(p);
+            if unusual && p.exists() {
                 files.insert(i.min(files.len()), f.clone());
             }
         }
@@ -365,8 +372,9 @@ impl App {
     /// Makes the views match `grid`.
     pub(super) fn sync_browser(&'static self) {
         let on = self.m.borrow().grid;
-        self.stop_video();
         if on {
+            // Between the window and the whole screen a film plays on.
+            self.stop_video();
             // A video chosen among the thumbnails plays when it is opened from there.
             self.auto_played.set(None);
         }
@@ -599,6 +607,12 @@ impl App {
             Command::Next | Command::Prev | Command::First | Command::Last => {}
             Command::Copy if folder => self.copy(),
             Command::Reveal if folder => self.reveal(),
+            // No panel can be seen here, pinning one would only surprise later.
+            Command::PinTop
+            | Command::PinLeft
+            | Command::PinRight
+            | Command::PinBottom
+            | Command::AllPanels => {}
             // The photo that is not marked must not be touched.
             _ => return folder,
         }

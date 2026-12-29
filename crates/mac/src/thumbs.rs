@@ -61,8 +61,20 @@ const FOLDERS_AT_ONCE: usize = 2;
 // CGImage is immutable and reference counted atomically.
 unsafe impl Send for Thumb {}
 
+/// A picture of a kind that is decoded whole gets no thumbnail over this size: it would take
+/// gigabytes of memory, on several threads at once.
+const WHOLE_MP: f64 = 250.0;
+
 pub fn load_thumb(path: &Path, need: i32, large: &Mutex<()>) -> Option<Thumb> {
     let s = Source::open(path)?;
+    // These are decoded whole before they are made smaller, whatever they claim to be.
+    let whole = !matches!(
+        s.format,
+        Format::Jpeg { .. } | Format::Heif | Format::Raw | Format::Vector | Format::Video
+    );
+    if whole && s.megapixels() > WHOLE_MP {
+        return None;
+    }
     let _one = (s.format != Format::Vector && s.megapixels() > LARGE_MP)
         .then(|| large.lock().unwrap_or_else(|e| e.into_inner()));
     let shown = s.orientation.apply(s.size);
@@ -72,15 +84,22 @@ pub fn load_thumb(path: &Path, need: i32, large: &Mutex<()>) -> Option<Thumb> {
     if have < need as f64 * 0.9 && have * 1.1 < s.size.w.max(s.size.h) {
         image = s.thumbnail(need, true).unwrap_or(image);
     }
-    let (w, h) = (
-        CGImage::width(Some(&image)) as f64,
-        CGImage::height(Some(&image)) as f64,
-    );
+    let sides = |i: &CGImage| (CGImage::width(Some(i)) as f64, CGImage::height(Some(i)) as f64);
+    let (mut w, mut h) = sides(&image);
     if w < 1.0 || h < 1.0 {
         return None;
     }
     // Some cameras store thumbnails with black bars. The picture is in the middle.
     let ratio = shown.w / shown.h;
+    // A quite different shape is no bar: the stored thumbnail is of another picture, left
+    // there by a program that changed the photo.
+    if !(0.7..1.43).contains(&(w / h / ratio)) {
+        image = s.thumbnail(need.max(SIDE), true)?;
+        (w, h) = sides(&image);
+        if w < 1.0 || h < 1.0 {
+            return None;
+        }
+    }
     let (cw, ch) = match w / h / ratio {
         r if r > 1.02 => (h * ratio, h),
         r if r < 0.98 => (w, w / ratio),
@@ -353,6 +372,7 @@ impl Thumbs {
             };
             std::thread::Builder::new()
                 .name("thumbnails".into())
+                .stack_size(crate::loader::STACK)
                 .spawn(run)
                 .expect("a thread");
         }

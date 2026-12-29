@@ -522,6 +522,14 @@ fn draw_checked(
 /// Two to three times faster than the system decoder. None means: use that one instead.
 fn decode_png(path: &Path, pixels: &Buffer, w: usize, h: usize, row: usize) -> Option<()> {
     use zune_png::{PngDecoder, zune_core::bytestream::ZCursor, zune_core::options::DecoderOptions};
+    // A file much longer than its picture carries something else. It is not read into memory.
+    let most = (w as u64)
+        .saturating_mul(h as u64)
+        .saturating_mul(8)
+        .saturating_add(1 << 20);
+    if std::fs::metadata(path).ok()?.len() > most {
+        return None;
+    }
     let file = std::fs::read(path).ok()?;
     // Colour types RGB, palette and RGBA. The decoder does not notice a cut off file, so the
     // end marker is checked as well.

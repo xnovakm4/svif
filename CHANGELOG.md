@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.9.1
+
+Fixes after a review of the whole application.
+
+- Copy, paste, select all and undo work in the texts of the dialogs for saving, opening and sizes.
+- Subtitles kept inside a video in Windows-1250 show their lines with accents too.
+- A picture that stands for long while the sound goes on no longer puts pictures ahead of the sound.
+- A video keeps playing when Enter changes between the window and the whole screen.
+- A track of sound that cannot be played is passed over when the file has another one that can.
+- A long video that only shares its name with a picture is listed as a file of its own, over 64 MB.
+- Files hidden in Finder are not listed. The photo on screen stays on screen when it is renamed elsewhere.
+- Esc is not spent on panels that are not on screen. Undo while cropping only takes the rectangle away. The keys
+  for pinning panels do nothing among thumbnails. A second panel for opening does not come up over the first one.
+- A copy is written to a new file only and never through a link prepared in the folder.
+- Quitting is possible while a copy hangs on a disk that went away, and waits while a new version is installed.
+- A settings file with damaged letters no longer stops settings from being saved.
+- Limits for files made to do harm: huge pictures get no thumbnail, drawings nested deep have a larger stack,
+  values in remembered changes are brought into their ranges, photos with a video are searched within bounds.
+- The application is signed with the hardened runtime. Libraries of FFmpeg can still be replaced.
+- Install tells when the version in the Applications folder is newer.
+
 ## 0.9.0
 
 - Subtitles of videos: from a file next to the video (.srt, .vtt, .ass, .ssa, .sub) or kept inside it as text

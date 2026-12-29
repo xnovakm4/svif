@@ -319,6 +319,8 @@ pub struct App {
     film_sound_changed: Cell<bool>,
     /// The video file that was started by itself, or is about to be. Once for each coming.
     auto_played: Cell<Option<FileId>>,
+    /// The panel for choosing files while it is open, and whether it asks for the start folder.
+    choosing: RefCell<Option<(bool, Retained<NSOpenPanel>)>>,
     /// The sound that plays because the one before it ended, whatever the setting for videos.
     continued: Cell<Option<FileId>>,
     /// Keeps the display on during the slideshow.
@@ -402,7 +404,9 @@ fn settings_path() -> PathBuf {
 impl App {
     fn new(mtm: MainThreadMarker, gpu: Arc<Gpu>) -> App {
         let settings = settings_path();
-        let cfg = Config::parse(&std::fs::read_to_string(&settings).unwrap_or_default());
+        let cfg = Config::parse(&String::from_utf8_lossy(
+            &std::fs::read(&settings).unwrap_or_default(),
+        ));
         let loader = Loader::new(gpu.clone(), &cfg, Box::new(|e| on_main(move |a| a.loaded(e))));
         let waiting = Arc::new(AtomicBool::new(false));
         let thumbs = Thumbs::new(move |_| {
@@ -594,6 +598,7 @@ impl App {
             hover: Cell::new(None),
             film_sound_changed: Cell::new(false),
             auto_played: Cell::new(None),
+            choosing: RefCell::new(None),
             continued: Cell::new(None),
             awake: RefCell::new(None),
             apps: RefCell::new(vec![]),
@@ -739,6 +744,9 @@ impl App {
         let memory = self.memory();
         in_background(move || {
             let all = paths.iter().map(|p| files::normalize(p)).filter(|p| !p.is_dir());
+            // One file chosen twice is one file: two of a kind would get the same number.
+            let mut once = HashSet::new();
+            let all = all.filter(|p| once.insert(p.clone()));
             let mut files: Vec<FoundFile> = all.map(|p| found(&p)).collect();
             // Some of them may have been renamed since they were changed.
             let remembered = remember(memory, Some(&files));
@@ -2400,6 +2408,8 @@ impl App {
                 CropFree | Crop11 | Crop43 | Crop34 | Crop32 | Crop23 | Crop169 | Crop916 | CropSizes
                 | CropSwap | CropApply | CropCancel => return self.run_crop(c),
                 ZoomIn | ZoomOut | Full | Fit | Fill | FitWidth | FitHeight | Crop => {}
+                // Taking a step back takes back the rectangle, not also an older change.
+                Undo | Redo => return self.end_crop(),
                 _ => self.end_crop(),
             }
         }
@@ -2828,9 +2838,35 @@ impl App {
     }
 
     fn reveal(&self) {
-        if let Some(u) = self.m.borrow().target().and_then(|p| files::url(&p)) {
-            NSWorkspace::sharedWorkspace()
-                .activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&[u]));
+        // Finder comes forward during the call, the model must be free by then.
+        let Some(u) = self.m.borrow().target().and_then(|p| files::url(&p)) else {
+            return;
+        };
+        NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&[u]));
+    }
+
+    /// A new panel for choosing, or nothing when one is open already. That one comes forward:
+    /// behind a window over the whole screen it could not be reached.
+    pub(super) fn open_panel(&self, start: bool) -> Option<Retained<NSOpenPanel>> {
+        let open = self.choosing.borrow().clone();
+        if let Some((was, p)) = open {
+            if was == start {
+                p.makeKeyAndOrderFront(None);
+                return None;
+            }
+            // It asks about something else, and the new question takes its place.
+            unsafe { p.cancel(None) };
+        }
+        let p = NSOpenPanel::openPanel(self.mtm);
+        *self.choosing.borrow_mut() = Some((start, p.clone()));
+        Some(p)
+    }
+
+    /// The panel has been answered or closed.
+    pub(super) fn panel_closed(&self, p: &NSOpenPanel) {
+        let mut c = self.choosing.borrow_mut();
+        if c.as_ref().is_some_and(|(_, open)| std::ptr::eq(&**open, p)) {
+            *c = None;
         }
     }
 
@@ -2846,13 +2882,16 @@ impl App {
     }
 
     fn choose(&'static self) {
-        let p = NSOpenPanel::openPanel(self.mtm);
+        let Some(p) = self.open_panel(false) else {
+            return;
+        };
         p.setCanChooseFiles(true);
         p.setCanChooseDirectories(true);
         p.setAllowsMultipleSelection(true);
         p.setPrompt(Some(&ns(tr().open)));
         let panel = p.clone();
         p.beginWithCompletionHandler(&RcBlock::new(move |r: NSModalResponse| {
+            with(|a| a.panel_closed(&panel));
             if r == NSModalResponseOK {
                 let files: Vec<PathBuf> = panel.URLs().iter().filter_map(|u| files::path(&u)).collect();
                 with(|a| a.open(files));
@@ -2863,8 +2902,9 @@ impl App {
     fn configure(&'static self, f: impl Fn(&mut Config)) {
         // The user may have edited the file meanwhile. Those values apply after a restart,
         // but this change must not throw them away.
-        let on_disk = match std::fs::read_to_string(&self.settings) {
-            Ok(t) => Some(Config::parse(&t)),
+        // A damaged line is skipped like any other that says nothing, the rest counts.
+        let on_disk = match std::fs::read(&self.settings) {
+            Ok(t) => Some(Config::parse(&String::from_utf8_lossy(&t))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(_) => return self.message(tr().settings_failed, false),
         };
@@ -3218,13 +3258,18 @@ impl App {
         if self.stop_slides() {
             return;
         }
+        // With no photo there are no panels on the screen, and the key must not be spent on them.
+        let empty = self.m.borrow().list.is_empty();
         if self.is_adjusting() {
-            return self.end_adjust();
+            self.end_adjust();
+            if !empty {
+                return;
+            }
         }
         if self.ui.history.slide.open.get() {
             return self.toggle_history();
         }
-        let closed = {
+        let closed = !empty && {
             let mut m = self.m.borrow_mut();
             // In an ordinary window the thumbnails are a part of it.
             if m.windowed {
@@ -3975,10 +4020,59 @@ pub fn target(mtm: MainThreadMarker) -> &'static AnyObject {
     })
 }
 
+/// Copy, paste and the like for text in a sheet or a panel. The menu gives those keys to the photo,
+/// and a text outside the main window would never get them.
+fn text_key(mtm: MainThreadMarker, e: &NSEvent) -> bool {
+    let app = NSApplication::sharedApplication(mtm);
+    let Some(key) = app.keyWindow() else {
+        return false;
+    };
+    let main = with(|a| Retained::as_ptr(&a.ui.window) as *const AnyObject);
+    if main.is_none_or(|w| w == Retained::as_ptr(&key) as *const AnyObject) {
+        return false;
+    }
+    let mods = e.modifierFlags() & NSEventModifierFlags::DeviceIndependentFlagsMask;
+    let extra = NSEventModifierFlags::Control | NSEventModifierFlags::Option;
+    if !mods.contains(NSEventModifierFlags::Command) || mods.intersects(extra) {
+        return false;
+    }
+    let shift = mods.contains(NSEventModifierFlags::Shift);
+    let typed = e
+        .charactersIgnoringModifiers()
+        .map(|s| s.to_string().to_lowercase());
+    let action = match (typed.as_deref(), shift) {
+        (Some("c"), false) => sel!(copy:),
+        (Some("x"), false) => sel!(cut:),
+        (Some("v"), false) => sel!(paste:),
+        (Some("a"), false) => sel!(selectAll:),
+        (Some("z"), false) => sel!(undo:),
+        (Some("z"), true) => sel!(redo:),
+        _ => return false,
+    };
+    // Nobody takes it: the key goes on as before.
+    unsafe { app.sendAction_to_from(action, None, None) }
+}
+
+fn serve_text_keys(mtm: MainThreadMarker) {
+    let block = RcBlock::new(move |e: NonNull<NSEvent>| -> *mut NSEvent {
+        // The event lives for the whole call.
+        if text_key(mtm, unsafe { e.as_ref() }) {
+            std::ptr::null_mut()
+        } else {
+            e.as_ptr()
+        }
+    });
+    // It serves until the application ends.
+    let monitor =
+        unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &block) };
+    std::mem::forget(monitor);
+}
+
 fn start(mtm: MainThreadMarker) {
     if APP.with(|a| a.get().is_some()) {
         return;
     }
+    serve_text_keys(mtm);
     let Some(gpu) = Gpu::new() else {
         let a = NSAlert::new(mtm);
         a.setMessageText(&ns(tr().needs_metal));

@@ -660,6 +660,23 @@ impl App {
         self.refresh_strip();
     }
 
+    /// A copy is being written. On a disk that went away it never ends, and the way out of the
+    /// application must stay open.
+    fn quit_while_saving(&'static self) -> bool {
+        if cfg!(feature = "selftest") {
+            self.message(tr().still_saving, false);
+            return false;
+        }
+        self.cancel_input();
+        let a = NSAlert::new(self.mtm);
+        a.setMessageText(&ns(tr().quit_saving));
+        a.setInformativeText(&ns(tr().quit_anyway_note));
+        a.addButtonWithTitle(&ns(tr().quit_stay))
+            .setKeyEquivalent(ns_string!("\u{1b}"));
+        a.addButtonWithTitle(&ns(tr().quit_anyway));
+        a.runModal() - NSAlertFirstButtonReturn == 1
+    }
+
     /// Only once nothing would be lost, or after the user agreed.
     pub(super) fn may_quit(&'static self) -> bool {
         // Unfinished work counts as well.
@@ -667,6 +684,12 @@ impl App {
         self.studio_up();
         if self.m.borrow().batch.is_some() {
             return self.finish_batch();
+        }
+        // The application on the disk is being replaced, which takes a moment. A download can
+        // be left at any time.
+        if super::setup::INSTALLING.load(std::sync::atomic::Ordering::Relaxed) {
+            self.message(tr().update_wait, false);
+            return false;
         }
         let (n, first, saving) = {
             let m = self.m.borrow();
@@ -677,8 +700,7 @@ impl App {
                 .cloned();
             (m.precious(), first, !m.saving.is_empty())
         };
-        if saving {
-            self.message(tr().still_saving, false);
+        if saving && !self.quit_while_saving() {
             return false;
         }
         // They are there after the next start, so there is nothing to ask about.
@@ -1004,7 +1026,9 @@ impl App {
                 self.film(|f| (f.shown, f.stirred) = (true, now()));
                 self.film_tick(serial);
             }
-            Event::Ended => {
+            // The user has jumped elsewhere since: the video is not at its end any more.
+            Event::Ended(asked) if self.film(|f| f.player.seeks()) != Some(asked) => {}
+            Event::Ended(_) => {
                 // The next one comes after a sound that played to its end, not after one
                 // that was moved there while it stood or with the slider still held.
                 let sound = self.film(|f| {
