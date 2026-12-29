@@ -67,8 +67,22 @@ struct Film {
     asked: bool,
     /// What they say now.
     words: Option<String>,
+    /// The tracks of sound it has and which of them plays.
+    voices: Vec<String>,
+    voice: Option<usize>,
+    /// The user asked for another one and waits to hear which.
+    voice_asked: bool,
+    /// What its place is remembered under.
+    key: Option<(String, u64, u64)>,
+    /// It was sent to where it was left the last time, and this was not told yet.
+    resumed: Option<f64>,
 }
 
+/// Tags in the menu of tracks: no subtitles and the subtitles after it, and the tracks of sound.
+const TEXT_TAG: usize = 1;
+const VOICE_TAG: usize = 1000;
+/// As many of them are offered.
+const TRACKS: usize = 64;
 /// The bar of a video hides this long after the mouse stopped.
 const BAR_TIME: f64 = 2.5;
 /// One press of an arrow, and with Shift.
@@ -83,6 +97,16 @@ const BLEND: f64 = 0.22;
 const PATIENCE: f64 = 60.0;
 
 impl Model {
+    /// A video or a sound is the file on screen. It has its own bar, and the panels of
+    /// photos stay away.
+    pub(super) fn film_current(&self) -> bool {
+        self.marked().is_none()
+            && self
+                .list
+                .current()
+                .is_some_and(|c| svif_core::list::is_played(&c.file.path))
+    }
+
     pub(super) fn edit(&self, id: FileId) -> Edit {
         self.list
             .position(id)
@@ -950,6 +974,16 @@ impl App {
             let known = known.clone();
             on_main(move |a| a.film_event(known.load(Ordering::Acquire), e));
         });
+        let key = {
+            let m = self.m.borrow();
+            let c = m.list.current().filter(|c| c.id == id && m.cfg.video_resume);
+            c.and_then(|c| svif_core::places::key(&c.file.path, c.file.size, c.file.modified))
+        };
+        // Told when the file is open and can jump there.
+        let resumed = key.as_ref().and_then(|k| self.places().get(k));
+        if let Some(at) = resumed {
+            player.seek(at, true);
+        }
         let layer: &CALayer = &player.layer;
         let layer = layer.retain();
         let n = self.lay_video(&layer, part, whole, Orientation::default());
@@ -970,6 +1004,11 @@ impl App {
                 first_track: None,
                 tracks_known: false,
                 asked: false,
+                voices: vec![],
+                voice: None,
+                voice_asked: false,
+                key,
+                resumed,
                 words: None,
             })),
             id,
@@ -1013,9 +1052,18 @@ impl App {
                     // Nothing comes over the cover of a sound.
                     self.ui.video.setHidden(true);
                 }
-                self.film(|f| f.facts = Some(facts));
+                let resumed = self.film(|f| {
+                    let at = f
+                        .resumed
+                        .take()
+                        .filter(|at| facts.can_seek && *at < facts.duration);
+                    f.facts = Some(facts);
+                    at
+                });
                 if lost {
                     self.hud(tr().video_no_sound);
+                } else if let Some(Some(at)) = resumed {
+                    self.hud(&fill(tr().resumed, &[("time", &svif_core::info::clock(at))]));
                 }
             }
             Event::Shown => {
@@ -1068,6 +1116,17 @@ impl App {
             Event::Words(words) => {
                 self.film(|f| f.words = words.filter(|_| f.track.is_some()));
             }
+            Event::Sounds(voices, chosen) => {
+                let asked = self.film(|f| {
+                    let name = chosen.and_then(|i| voices.get(i).cloned());
+                    (f.voices, f.voice) = (voices, chosen);
+                    f.stirred = now();
+                    std::mem::take(&mut f.voice_asked).then_some(name)
+                });
+                if let Some(Some(Some(name))) = asked {
+                    self.hud(&fill(tr().sound_on, &[("name", &name)]));
+                }
+            }
             Event::Failed(why) => {
                 self.stop_video();
                 return self.message(&format!("{} ({why})", tr().video_failed), false);
@@ -1103,6 +1162,139 @@ impl App {
             Some(true) => {}
             Some(false) => self.hud(tr().subtitles_none),
             None => {}
+        }
+    }
+
+    /// The video that plays is not remembered when it is left.
+    pub(super) fn forget_place(&self) {
+        self.film(|f| f.key = None);
+    }
+
+    fn places(&self) -> svif_core::places::Places {
+        let file = super::places_path(&self.settings);
+        // A file of this kind is small. Something huge under its name is not read.
+        let small = std::fs::metadata(&file).is_ok_and(|m| m.is_file() && m.len() <= 1 << 20);
+        let text = if small {
+            std::fs::read(file).unwrap_or_default()
+        } else {
+            vec![]
+        };
+        svif_core::places::Places::parse(&String::from_utf8_lossy(&text))
+    }
+
+    /// Where this video is left, for the next time. One that was seen to its end starts
+    /// from the beginning again.
+    fn keep_place(&self, f: &Film) {
+        let (Some(key), Some(facts)) = (&f.key, &f.facts) else {
+            return;
+        };
+        let at = if f.ended {
+            facts.duration
+        } else {
+            f.player.position()
+        };
+        let at = svif_core::places::worth(at, facts.duration, facts.pictures);
+        let mut places = self.places();
+        if places.set(key, at) {
+            let file = super::places_path(&self.settings);
+            if let Some(dir) = file.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            memory::replace(&file, &places.text());
+        }
+    }
+
+    /// These subtitles of the video that plays, or none.
+    fn set_text(&'static self, track: Option<usize>) {
+        use crate::player::Text;
+        self.film(|f| {
+            if track != f.track && track.is_none_or(|i| i < f.tracks.len()) {
+                f.asked = true;
+                f.player.set_text(track.map_or(Text::None, Text::Track));
+            }
+        });
+    }
+
+    /// The next track of sound of what plays, around.
+    pub(super) fn next_voice(&'static self) {
+        let next = self.film(|f| match f.voices.len() {
+            0 => None,
+            1 => Some(None),
+            n => Some(Some(f.voice.map_or(0, |i| i + 1) % n)),
+        });
+        match next.flatten() {
+            Some(Some(i)) => self.set_voice(i),
+            Some(None) => self.hud(tr().sound_one),
+            None => {}
+        }
+    }
+
+    fn set_voice(&'static self, track: usize) {
+        self.film(|f| {
+            if Some(track) != f.voice && track < f.voices.len() {
+                f.voice_asked = true;
+                f.player.set_track(track);
+            }
+        });
+    }
+
+    /// A menu at the cursor with the subtitles of the video that plays, or with its tracks
+    /// of sound.
+    pub(super) fn ask_track(&'static self, sound: bool) {
+        let Some((names, chosen)) = self.film(|f| {
+            if sound {
+                (f.voices.clone(), f.voice)
+            } else {
+                (f.tracks.clone(), f.track)
+            }
+        }) else {
+            return;
+        };
+        if names.is_empty() {
+            return;
+        }
+        // The choice is for this video. Another one may play by the time it is made.
+        let serial = self.playing.borrow().as_ref().map_or(0, |p| p.serial);
+        self.track_menu.set(serial);
+        let m = NSMenu::new(self.mtm);
+        let add = |name: &str, tag: usize, on: bool| {
+            let i = unsafe {
+                m.addItemWithTitle_action_keyEquivalent(
+                    &NSString::from_str(name),
+                    Some(sel!(svifTrack:)),
+                    ns_string!(""),
+                )
+            };
+            i.setTag(tag as isize);
+            unsafe { i.setTarget(Some(target(self.mtm))) };
+            if on {
+                i.setState(NSControlStateValueOn);
+            }
+        };
+        if !sound {
+            add(tr().texts_none, TEXT_TAG, chosen.is_none());
+            m.addItem(&NSMenuItem::separatorItem(self.mtm));
+        }
+        let first = if sound { VOICE_TAG } else { TEXT_TAG + 1 };
+        for (i, name) in names.iter().take(TRACKS).enumerate() {
+            add(name, first + i, chosen == Some(i));
+        }
+        m.popUpMenuPositioningItem_atLocation_inView(None, NSEvent::mouseLocation(), None);
+        // The bar stays while the choice is told.
+        self.film(|f| f.stirred = now());
+    }
+
+    /// What was chosen in the menu of `ask_track`.
+    pub fn choose_track(&'static self, tag: isize) {
+        let serial = self.playing.borrow().as_ref().map_or(0, |p| p.serial);
+        if serial != self.track_menu.get() {
+            return;
+        }
+        match usize::try_from(tag) {
+            Ok(TEXT_TAG) => self.set_text(None),
+            Ok(t) if t > TEXT_TAG && t <= TEXT_TAG + TRACKS => self.set_text(Some(t - TEXT_TAG - 1)),
+            Ok(t) if (VOICE_TAG..VOICE_TAG + TRACKS).contains(&t) => self.set_voice(t - VOICE_TAG),
+            _ => {}
         }
     }
 
@@ -1260,6 +1452,18 @@ impl App {
             let m = self.m.borrow();
             (m.view.zoom(), m.view.mode())
         };
+        // The mouse on the bar or at the lower edge holds the bar, as it holds a panel.
+        let held = {
+            let (p, stage) = (self.m.borrow().cursor, self.ui.stage.frame().size);
+            let bar = self.ui.film.view.frame();
+            let inside = p.x >= 0.0 && p.x <= stage.width && p.y >= 0.0 && p.y <= stage.height;
+            let on_bar = !self.ui.film.view.isHidden()
+                && p.x >= bar.origin.x
+                && p.x <= bar.origin.x + bar.size.width
+                && p.y >= bar.origin.y;
+            let under = p.x >= bar.origin.x && p.x <= bar.origin.x + bar.size.width;
+            inside && (on_bar || (under && p.y >= stage.height - 4.0))
+        };
         let state = self.film(|f| {
             let playing = f.player.is_playing() && !f.ended;
             let length = f.facts.as_ref().map_or(0.0, |x| x.duration);
@@ -1269,6 +1473,7 @@ impl App {
                 f.shown
                     && (!playing
                         || f.dragging
+                        || held
                         || now() - f.stirred < BAR_TIME
                         || f.facts.as_ref().is_some_and(|x| !x.pictures)),
                 crate::ui::film::State {
@@ -1290,11 +1495,17 @@ impl App {
                     height: mode == Mode::Height,
                     texts: !f.tracks.is_empty(),
                     texts_on: f.track.is_some(),
+                    voices: f.voices.len() > 1,
                 },
                 f.words.clone(),
             )
         });
-        let (video, stage) = (self.ui.video.frame(), self.ui.stage.frame().size);
+        let (video, mut stage) = (self.ui.video.frame(), self.ui.stage.frame().size);
+        // The thumbnails that came out of the lower edge have the bar above them.
+        let strip = &self.ui.bottom.slide;
+        if strip.open.get() {
+            stage.height = (stage.height - strip.view.frame().size.height).max(0.0);
+        }
         match &state {
             Some((bar, _, words)) => {
                 let lift = crate::ui::film::lift(*bar, video.size.height.min(stage.height));
@@ -1311,7 +1522,7 @@ impl App {
             _ => match self.standing() {
                 Some((part, s)) => {
                     self.ui.film.set(&s);
-                    self.ui.film.place(part, self.ui.stage.frame().size);
+                    self.ui.film.place(part, stage);
                     self.ui.film.view.setHidden(false);
                 }
                 None => self.ui.film.view.setHidden(true),
@@ -1347,6 +1558,7 @@ impl App {
             height: mode == Mode::Height,
             texts: false,
             texts_on: false,
+            voices: false,
         };
         Some((part, state))
     }
@@ -1488,7 +1700,10 @@ impl App {
                 NSNotificationCenter::defaultCenter().removeObserver(end);
             },
             // Its thread ends by itself. The loudness stays for the next video and the next start.
-            Shows::File(_) => after(0.0, |a| a.keep_film_sound()),
+            Shows::File(f) => {
+                self.keep_place(&f);
+                after(0.0, |a| a.keep_film_sound())
+            }
         }
         if let Some(f) = p.copy {
             let _ = std::fs::remove_file(f);
@@ -1541,6 +1756,45 @@ impl App {
             Some(Shows::File(f)) => f.facts.as_ref().is_some_and(|x| x.sound),
             None => false,
         }
+    }
+
+    /// The tracks of sound of what plays, which one plays, whether the bar has their button,
+    /// and the panels that are out: top, left, right, bottom.
+    #[cfg(feature = "selftest")]
+    pub fn tracks_for_test(&self) -> (Vec<String>, Option<usize>, bool, [bool; 4]) {
+        let (voices, voice) = self.film(|f| (f.voices.clone(), f.voice)).unwrap_or_default();
+        let ui = &self.ui;
+        let out = [&ui.top.slide, &ui.left.slide, &ui.right.slide, &ui.bottom.slide].map(|s| s.open.get());
+        (voices, voice, ui.film.voices_for_test(), out)
+    }
+
+    /// Shift+T, a choice in the menu of tracks, and the key that pins a panel.
+    #[cfg(feature = "selftest")]
+    pub fn track_for_test(&'static self, tag: Option<isize>) {
+        match tag {
+            Some(t) => {
+                let serial = self.playing.borrow().as_ref().map_or(0, |p| p.serial);
+                self.track_menu.set(serial);
+                self.choose_track(t)
+            }
+            None => self.next_voice(),
+        }
+    }
+
+    #[cfg(feature = "selftest")]
+    pub fn stir_for_test(&'static self) {
+        self.stir_film();
+    }
+
+    #[cfg(feature = "selftest")]
+    pub fn film_seek_for_test(&self, to: f64) {
+        self.film(|f| f.player.seek(to, true));
+    }
+
+    /// Back to the picture of the video, as when it cannot go on.
+    #[cfg(feature = "selftest")]
+    pub fn end_film_for_test(&'static self) {
+        self.end_video(None);
     }
 
     /// The video runs and its first frame is on screen.

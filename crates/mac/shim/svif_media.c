@@ -103,6 +103,10 @@ struct SvifMedia {
     int a_clock_valid, a_tail_done;
     double a_trim;           /* drop audio before this time; NAN = off */
 
+    /* tracks of sound that can be played, stream indexes */
+    int sounds[SVIF_MAX_SOUNDS];
+    int n_sounds;
+
     /* subtitles as text */
     int texts[SVIF_MAX_TEXTS]; /* stream indexes */
     int n_texts;
@@ -724,6 +728,87 @@ static int open_decoder(AVFormatContext *fmt, int idx, int threads, int thread_t
     return SVIF_OK;
 }
 
+static int sound_usable(const AVStream *s)
+{
+    const AVCodecParameters *p = s->codecpar;
+    return p->codec_type == AVMEDIA_TYPE_AUDIO && s->time_base.num > 0 && s->time_base.den > 0 &&
+           p->sample_rate > 0 && p->sample_rate <= MAX_SAMPLE_RATE && p->ch_layout.nb_channels > 0 &&
+           p->ch_layout.nb_channels <= MAX_CHANNELS && avcodec_find_decoder(p->codec_id);
+}
+
+static void sound_facts(SvifMedia *m)
+{
+    SvifInfo *in = &m->info;
+    AVCodecParameters *ap = m->fmt->streams[m->a.idx]->codecpar;
+    in->src_sample_rate = ap->sample_rate;
+    in->src_channels = ap->ch_layout.nb_channels;
+    copy_name(in->audio_codec, sizeof(in->audio_codec), avcodec_get_name(ap->codec_id));
+}
+
+int svif_sounds(const SvifMedia *m)
+{
+    return m ? m->n_sounds : 0;
+}
+
+int svif_sound_info(const SvifMedia *m, int32_t i, char *lang, size_t langlen,
+                    char *title, size_t titlelen, char *codec, size_t codeclen, int32_t *channels)
+{
+    if (!m || i < 0 || i >= m->n_sounds || !lang || !langlen || !title || !titlelen || !codec || !codeclen)
+        return SVIF_ERR_ARG;
+    const AVStream *s = m->fmt->streams[m->sounds[i]];
+    const AVDictionaryEntry *e = av_dict_get(s->metadata, "language", NULL, 0);
+    copy_name(lang, langlen, e && e->value ? e->value : "");
+    e = av_dict_get(s->metadata, "title", NULL, 0);
+    copy_name(title, titlelen, e && e->value ? e->value : "");
+    copy_name(codec, codeclen, avcodec_get_name(s->codecpar->codec_id));
+    if (channels)
+        *channels = s->codecpar->ch_layout.nb_channels;
+    return SVIF_OK;
+}
+
+int svif_sound_current(const SvifMedia *m)
+{
+    for (int i = 0; m && i < m->n_sounds; i++)
+        if (m->sounds[i] == m->a.idx)
+            return i;
+    return -1;
+}
+
+int svif_sound_choose(SvifMedia *m, int32_t i)
+{
+    /* a sound that was given up for its errors has no index, and another track may be fine */
+    if (!m || i < 0 || i >= m->n_sounds)
+        return SVIF_ERR_ARG;
+    m->err[0] = 0;
+    int idx = m->sounds[i];
+    if (idx == m->a.idx)
+        return SVIF_OK;
+    AVStream *s = m->fmt->streams[idx];
+    AVCodecContext *dec = NULL;
+    /* the old track plays on when the new one cannot */
+    if (open_decoder(m->fmt, idx, 1, 0, 0, &dec, m->err, sizeof(m->err)) != SVIF_OK)
+        return SVIF_ERR;
+    if (m->a.idx >= 0)
+        m->fmt->streams[m->a.idx]->discard = AVDISCARD_ALL;
+    q_clear(&m->a.q);
+    avcodec_free_context(&m->a.dec);
+    av_frame_unref(m->a.head);
+    m->a.has_head = 0;
+    m->a.eof_sent = m->a.drained = 0;
+    m->a.next_pts = NAN;
+    m->a.last_pkt_time = NAN;
+    m->a.errors = 0;
+    m->a.dec = dec;
+    m->a.idx = idx;
+    m->a.tb = s->time_base;
+    s->discard = AVDISCARD_DEFAULT;
+    swr_free(&m->swr);
+    m->a_clock_valid = 0;
+    m->a_tail_done = 0;
+    sound_facts(m);
+    return SVIF_OK;
+}
+
 void svif_close(SvifMedia *m)
 {
     if (!m)
@@ -943,6 +1028,20 @@ sound:;
                 if (m->fmt->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO)
                     audio_dropped = 1; /* audio exists but no decoder */
         }
+        /* the one that was found best cannot be played: any other that can */
+        for (unsigned i = 0; i < m->fmt->nb_streams && m->a.idx < 0 && audio_dropped; i++)
+            if (sound_usable(m->fmt->streams[i]) &&
+                open_decoder(m->fmt, (int)i, 1, 0, 0, &m->a.dec, NULL, 0) == SVIF_OK) {
+                m->a.idx = (int)i;
+                m->a.tb = m->fmt->streams[i]->time_base;
+                audio_dropped = 0;
+            }
+        /* the last place is kept for the one that plays, until it is in */
+        for (unsigned i = 0; i < m->fmt->nb_streams && m->a.idx >= 0 && m->n_sounds < SVIF_MAX_SOUNDS; i++)
+            if ((int)i == m->a.idx ||
+                (sound_usable(m->fmt->streams[i]) &&
+                 (m->n_sounds < SVIF_MAX_SOUNDS - 1 || (int)i > m->a.idx)))
+                m->sounds[m->n_sounds++] = (int)i;
     }
     if (audio_only && m->a.idx < 0) {
         set_err(err, errlen, audio_dropped ? "no decoder for the sound" : "no sound in the file");
@@ -1006,12 +1105,8 @@ sound:;
     in->audio_dropped = audio_dropped;
     in->has_audio = m->a.idx >= 0;
     in->audio_rate = in->has_audio ? m->out_rate : 0;
-    if (in->has_audio) {
-        AVCodecParameters *ap = m->fmt->streams[m->a.idx]->codecpar;
-        in->src_sample_rate = ap->sample_rate;
-        in->src_channels = ap->ch_layout.nb_channels;
-        copy_name(in->audio_codec, sizeof(in->audio_codec), avcodec_get_name(ap->codec_id));
-    }
+    if (in->has_audio)
+        sound_facts(m);
     copy_name(in->format_name, sizeof(in->format_name), m->fmt->iformat ? m->fmt->iformat->name : "");
 
     *out = m;

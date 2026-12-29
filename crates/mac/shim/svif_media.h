@@ -74,6 +74,7 @@ extern "C" {
 
 /* Subtitles kept as text: how many tracks are listed and how many lines wait. */
 #define SVIF_MAX_TEXTS 32
+#define SVIF_MAX_SOUNDS 32
 #define SVIF_CUES      64
 #define SVIF_CUE_BYTES 4096
 
@@ -247,6 +248,24 @@ int svif_text_info(const SvifMedia *m, int32_t i, char *lang, size_t langlen,
  * Lines read already are forgotten, and those of the place where the file is
  * being read are missed; seek to get them. i < 0 reads none. */
 int svif_text_choose(SvifMedia *m, int32_t i);
+
+/* Tracks of sound that can be played, the one that plays among them. Zero
+ * when the file was opened without sound. */
+int svif_sounds(const SvifMedia *m);
+
+/* Language and title of track i as the file says, empty if it does not, the
+ * name of its codec and the number of channels (may be NULL). */
+int svif_sound_info(const SvifMedia *m, int32_t i, char *lang, size_t langlen,
+                    char *title, size_t titlelen, char *codec, size_t codeclen, int32_t *channels);
+
+/* Which of them plays, -1 for none. */
+int svif_sound_current(const SvifMedia *m);
+
+/* Play track i from now on. What was read of the old one is thrown away and
+ * the new one starts where the file is being read, which is ahead of what was
+ * handed out: seek to keep it with the pictures. On failure the old track
+ * stays. */
+int svif_sound_choose(SvifMedia *m, int32_t i);
 
 /* Make a running or future call on this handle return SVIF_ERR_ABORTED as soon
  * as possible. Safe from any thread. Sticky: afterwards only svif_close is

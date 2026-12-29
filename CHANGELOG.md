@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.10.0
+
+- The track of sound of a video can be chosen: a button in the bar lists them, Shift+T goes to the next one. The
+  button of the subtitles lists them too.
+- A video goes on from where it was left the last time. Settings > Continue Videos Where They Were Left.
+- Esc quits from a video file at once, as from a photo. It no longer stops the video first.
+- With a video or a sound on screen the panels at the left, right and lower edge stay away, and the bar of the
+  video stays while the mouse is at the lower edge.
+
 ## 0.9.2
 
 - A picture opened from the data of another application, such as an attachment in Outlook, is shown alone. Its folder,

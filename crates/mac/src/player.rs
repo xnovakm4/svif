@@ -57,6 +57,9 @@ pub enum Event {
     Texts(Vec<String>, Option<usize>, bool),
     /// What the subtitles say now.
     Words(Option<String>),
+    /// The tracks of sound there are, and which of them plays. After the file is opened and
+    /// after every `set_track`.
+    Sounds(Vec<String>, Option<usize>),
 }
 
 /// Which subtitles to read.
@@ -86,6 +89,8 @@ struct Control {
     muted: bool,
     quit: bool,
     text: Option<Text>,
+    /// The track of sound that is wanted.
+    track: Option<usize>,
 }
 
 struct Shared {
@@ -139,6 +144,7 @@ impl Player {
                 muted,
                 quit: false,
                 text: Some(text),
+                track: None,
             }),
             wake: Condvar::new(),
             position: AtomicU64::new(0),
@@ -221,6 +227,12 @@ impl Player {
     /// `Event::Texts` tells which one it came to be.
     pub fn set_text(&self, text: Text) {
         self.shared.control().text = Some(text);
+        self.shared.wake.notify_all();
+    }
+
+    /// `Event::Sounds` tells which track of sound it came to be.
+    pub fn set_track(&self, track: usize) {
+        self.shared.control().track = Some(track);
         self.shared.wake.notify_all();
     }
 
@@ -711,10 +723,14 @@ fn run(shared: &Arc<Shared>, path: &std::path::Path, out: Out, event: &dyn Fn(Ev
             None => now,
         }
     };
+    let voices = voices(&feed.media);
+    if !voices.is_empty() {
+        event(Event::Sounds(voices.clone(), feed.media.sound()));
+    }
     // The jumps of the application that were taken up.
     let mut asked = 0;
     let failed = loop {
-        let (mut seek, playing, level, mut text) = {
+        let (mut seek, playing, level, mut text, track) = {
             let mut c = shared.control();
             if c.quit {
                 break None;
@@ -722,8 +738,27 @@ fn run(shared: &Arc<Shared>, path: &std::path::Path, out: Out, event: &dyn Fn(Ev
             if c.seek.is_some() {
                 asked = c.seeks;
             }
-            (c.seek.take(), c.playing, (c.volume, c.muted), c.text.take())
+            (
+                c.seek.take(),
+                c.playing,
+                (c.volume, c.muted),
+                c.text.take(),
+                c.track.take(),
+            )
         };
+        // The track of sound changed, and what was read of the old one must not be heard.
+        let mut other = false;
+        if let Some(i) = track.filter(|_| audio.is_some()) {
+            // What was read ahead is of the old track, and the new one starts ahead of the
+            // pictures.
+            if feed.media.sound() != Some(i) && feed.media.choose_sound(i) {
+                other = true;
+                if seek.is_none() {
+                    seek = Some((f64::from_bits(shared.position.load(Ordering::Relaxed)), true));
+                }
+            }
+            event(Event::Sounds(voices.clone(), feed.media.sound()));
+        }
         let found = beside.as_ref().map(|rx| rx.try_recv());
         if let Some(found) = found.filter(|f| !matches!(f, Err(std::sync::mpsc::TryRecvError::Empty))) {
             beside = None;
@@ -774,6 +809,10 @@ fn run(shared: &Arc<Shared>, path: &std::path::Path, out: Out, event: &dyn Fn(Ev
             match feed.media.seek(t, exact) {
                 // It cannot jump and goes on from where it was, with what it has decoded.
                 Err(e) if e.is_empty() => {
+                    if let Some(a) = audio.as_deref().filter(|_| other) {
+                        unsafe { a.flush() };
+                        feed.pieces.clear();
+                    }
                     shared.set_position(read(&mut set).max(0.0));
                     // The application took the jump for done. At the end it must hear again
                     // that the video still stands there.
@@ -911,6 +950,30 @@ fn run(shared: &Arc<Shared>, path: &std::path::Path, out: Out, event: &dyn Fn(Ev
     if let Some(e) = failed.filter(|_| !shared.control().quit) {
         event(Event::Failed(e));
     }
+}
+
+/// The names of the tracks of sound, for the user.
+fn voices(media: &Media) -> Vec<String> {
+    let all = media.sounds();
+    all.into_iter()
+        .enumerate()
+        .map(|(i, (language, title, codec, channels))| {
+            let name = match (language.is_empty() || language == "und", title.is_empty()) {
+                (true, true) => format!("{}", i + 1),
+                (true, false) => title,
+                (false, true) => language,
+                (false, false) => format!("{language} – {title}"),
+            };
+            let channels = match channels {
+                1 => "mono".to_string(),
+                2 => "stereo".to_string(),
+                6 => "5.1".to_string(),
+                8 => "7.1".to_string(),
+                n => format!("{n} ch"),
+            };
+            format!("{name} ({}, {channels})", codec.to_uppercase())
+        })
+        .collect()
 }
 
 /// The subtitles kept inside a video.
@@ -1056,7 +1119,7 @@ mod tests {
             let since = Instant::now();
             let shown = loop {
                 match rx.recv_timeout(Duration::from_secs(9)) {
-                    Ok(Event::Texts(..) | Event::Words(_)) => {}
+                    Ok(Event::Texts(..) | Event::Words(_) | Event::Sounds(..)) => {}
                     other => break matches!(other, Ok(Event::Shown)),
                 }
             };
@@ -1118,6 +1181,61 @@ mod tests {
                 "{name}: {a:.2} {b:.2} | {c:.2} {d:.2} | end {e:.2} of {:.2} | {g:.2}",
                 facts.duration
             );
+        }
+    }
+
+    /// `SVIF_CLIPS=folder cargo test -p svif clips_voices -- --ignored --nocapture`: videos and
+    /// sounds with more than one track of sound, each track is played in turn.
+    #[test]
+    #[ignore]
+    fn clips_voices() {
+        let Some(dir) = std::env::var_os("SVIF_CLIPS") else {
+            return;
+        };
+        let mut files: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        files.sort();
+        let wait = |s: f64| std::thread::sleep(Duration::from_secs_f64(s));
+        for f in files {
+            let name = f.file_name().unwrap().to_string_lossy().into_owned();
+            let (tx, rx) = mpsc::channel();
+            let p = Player::new(f.clone(), 1.0, true, Text::None, move |e| drop(tx.send(e)));
+            let mut voices = None;
+            let since = Instant::now();
+            while since.elapsed().as_secs_f64() < 3.0 {
+                match rx.recv_timeout(Duration::from_secs(3)) {
+                    Ok(Event::Sounds(names, chosen)) => voices = Some((names, chosen)),
+                    Ok(Event::Failed(e)) => panic!("{name}: {e}"),
+                    Ok(Event::Shown) => break,
+                    _ => {}
+                }
+            }
+            let (names, first) = voices.unwrap_or_else(|| panic!("{name}: no tracks of sound"));
+            println!("{name}: {names:?}, plays {first:?}");
+            assert!(names.len() > 1 && first.is_some(), "{name}: one track only");
+            for i in (0..names.len()).rev() {
+                wait(0.5);
+                let before = p.position();
+                p.set_track(i);
+                let told = loop {
+                    match rx.recv_timeout(Duration::from_secs(3)) {
+                        Ok(Event::Sounds(_, chosen)) => break chosen,
+                        Ok(Event::Failed(e)) => panic!("{name}: {e}"),
+                        Ok(_) => {}
+                        Err(_) => break None,
+                    }
+                };
+                assert_eq!(told, Some(i), "{name}: track {i} was asked for");
+                wait(0.6);
+                let after = p.position();
+                assert!(
+                    after > before + 0.15 && after < before + 1.5,
+                    "{name}: at {after} after {before} with track {i}"
+                );
+            }
         }
     }
 

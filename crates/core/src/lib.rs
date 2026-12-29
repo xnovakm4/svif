@@ -14,6 +14,7 @@ pub mod look;
 pub mod mark;
 pub mod motion;
 pub mod orientation;
+pub mod places;
 pub mod pointer;
 pub mod retouch;
 pub mod scroll;

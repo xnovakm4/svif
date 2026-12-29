@@ -65,10 +65,11 @@ the whole video, its real size with the present zoom as a number, as wide as the
 | ↑ ↓ | louder and quieter |
 | M | sound off and on |
 | T | the next subtitles, and none after the last ones |
+| Shift+T | the next track of sound |
 | A, B | real size, whole video |
 | X, Y | as wide as the screen, as high as the screen |
 | + − | larger and smaller |
-| Esc | back to the picture of the video |
+| Esc | quit, as with a photo |
 
 Subtitles are shown when the video has them: in a file next to it with the same name (`film.srt` or `film.cs.srt`
 for `film.mkv`; SubRip, WebVTT, SubStation Alpha and MicroDVD, that is `.srt`, `.vtt`, `.ass`, `.ssa` and `.sub`), or
@@ -78,8 +79,16 @@ Settings → **Show Subtitles** turns them on or off for all videos. Old files w
 Czech or another language of Central Europe is among the first languages of the system. Subtitles stored as pictures,
 as on DVD and Blu-ray discs, are not shown, and neither are the colours and places that a file asks for.
 
-While a video is open the arrows belong to it. Page Up and Page Down, the wheel and Esc followed by an arrow go to
-another file. After Esc the video does not start by itself again until it is opened anew. A video can be made larger and
+A video with more than one track of sound has a button for them in its bar, and the button of the subtitles opens
+a list of them too. A video longer than a minute goes on from where it was left the last time, a sound longer than
+twenty minutes too; one that was played to its end starts from the beginning. Settings → **Continue Videos Where They
+Were Left** turns that off and forgets the places. They are kept in `places.txt` next to the settings.
+
+While a video or a sound is on screen, the panels of photos at the left, right and lower edge stay away. The bar of the
+video stays while the mouse is on it or at the lower edge under it.
+
+While a video is open the arrows belong to it. Page Up and Page Down and the wheel go to
+another file. A video can be made larger and
 moved like a photo, and the size chosen with X, Y or V holds for the next files. It cannot be edited. The view menu of
 the window with folders can show only videos. A short `.mov` or `.mp4` that belongs to a photo of the same name is not listed,
 it is the video of that photo. One over 64 MB is a film of its own and is listed.

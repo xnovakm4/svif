@@ -72,6 +72,7 @@ fn settings(parent: &NSMenu, mtm: MainThreadMarker) {
     plain(&s, tr().remember_edits, RememberEdits);
     plain(&s, tr().keep_thumbs, KeepThumbs);
     plain(&s, tr().autoplay, AutoPlay);
+    plain(&s, tr().resume, Resume);
     plain(&s, tr().subtitles, Subtitles);
     plain(&s, tr().sound_continue, SoundContinue);
     rule(&s, mtm);

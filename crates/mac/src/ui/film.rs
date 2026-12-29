@@ -42,6 +42,8 @@ pub struct State {
     /// The video has subtitles, and they are shown.
     pub texts: bool,
     pub texts_on: bool,
+    /// There is more than one track of sound.
+    pub voices: bool,
 }
 
 pub struct FilmBar {
@@ -60,6 +62,7 @@ pub struct FilmBar {
     wide: Retained<Button>,
     high: Retained<Button>,
     texts: Retained<Button>,
+    voices: Retained<Button>,
 }
 
 impl FilmBar {
@@ -78,8 +81,10 @@ impl FilmBar {
         let whole = button(icons::FIT, Command::Fit, &tip(tr().film_whole, "B"));
         let wide = button(icons::WIDTH, Command::FitWidth, &tip(tr().fit_width, "X"));
         let high = button(icons::HEIGHT, Command::FitHeight, &tip(tr().fit_height, "Y"));
-        let texts = button(icons::TEXTS, Command::NextSubtitles, &tip(tr().film_texts, "T"));
+        let texts = button(icons::TEXTS, Command::ChooseSubtitles, &tip(tr().film_texts, "T"));
         texts.setHidden(true);
+        let voices = button(icons::VOICES, Command::ChooseSound, &tip(tr().film_sounds, "⇧T"));
+        voices.setHidden(true);
         let percent = Button::new(
             mtm,
             Look::Text,
@@ -135,6 +140,7 @@ impl FilmBar {
             wide,
             high,
             texts,
+            voices,
         }
     }
 
@@ -153,8 +159,10 @@ impl FilmBar {
         let quiet = self.volume.isHidden() && self.loud.isHidden() && self.silent.isHidden();
         let sizes = if self.whole.isHidden() { 0.0 } else { SIZES };
         let texts = if self.texts.isHidden() { 0.0 } else { 38.0 };
+        let voices = if self.voices.isHidden() { 0.0 } else { 38.0 };
         let right = sizes
             + texts
+            + voices
             + if quiet {
                 12.0
             } else {
@@ -175,7 +183,9 @@ impl FilmBar {
             b.setFrameOrigin(NSPoint::new(w - right + 8.0, 5.0));
         }
         self.volume
-            .setFrame(rect(w - sizes - texts - 12.0 - 70.0, 11.0, 70.0, 24.0));
+            .setFrame(rect(w - sizes - texts - voices - 12.0 - 70.0, 11.0, 70.0, 24.0));
+        self.voices
+            .setFrameOrigin(NSPoint::new(w - sizes - texts - voices - 4.0, 5.0));
         self.texts
             .setFrameOrigin(NSPoint::new(w - sizes - texts - 4.0, 5.0));
         let x = w - 6.0 - SIZES;
@@ -195,6 +205,7 @@ impl FilmBar {
         self.high.set_on(s.height);
         self.texts.setHidden(!s.texts);
         self.texts.set_on(s.texts_on);
+        self.voices.setHidden(!s.voices);
         self.play.setHidden(s.playing);
         self.pause.setHidden(!s.playing);
         set_text(&self.at, &clock(s.at));
@@ -224,6 +235,11 @@ impl FilmBar {
         if (self.volume.doubleValue() - v).abs() > 0.001 {
             self.volume.setDoubleValue(v);
         }
+    }
+
+    #[cfg(feature = "selftest")]
+    pub fn voices_for_test(&self) -> bool {
+        !self.view.isHidden() && !self.voices.isHidden()
     }
 
     #[cfg(feature = "selftest")]

@@ -160,7 +160,7 @@ pub fn displace(dir: &Path, path: &Path) {
 }
 
 /// A whole file or the old one. Nobody else may read it, it can hold texts of the user.
-fn replace(file: &Path, text: &str) -> bool {
+pub fn replace(file: &Path, text: &str) -> bool {
     use std::io::Write;
     let new = file.with_extension(format!("{}.tmp", std::process::id()));
     let write = || {

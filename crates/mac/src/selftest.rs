@@ -248,6 +248,7 @@ pub fn start(a: &'static App) -> bool {
         "preview" => preview(&mut s),
         "sound" => sound(&mut s),
         "subtitles" => subtitles(&mut s),
+        "tracks" => tracks(&mut s),
         "dialogs" => dialogs(&mut s),
         "adjust" => adjust(&mut s),
         "studio" => studio(&mut s),
@@ -1131,7 +1132,7 @@ fn film(s: &mut Vec<Step>) {
             a.video_runs(),
             format!("it plays by itself after {:.0} ms", (now() - T.get()) * 1e3),
         );
-        key(a, 53, "\u{1b}", false, false);
+        a.end_film_for_test();
         0.9
     }));
     s.push(Box::new(|a| {
@@ -1144,7 +1145,7 @@ fn film(s: &mut Vec<Step>) {
         check(seen && !pause, format!("its bar offers to play it, {text}"));
         check(
             !a.video_runs() && a.film_for_test().is_none() && p.visible,
-            "Esc goes back to the picture and it does not start again",
+            "put away it goes back to the picture and does not start again",
         );
         a.set_autoplay_for_test(false);
         WAS.set(shoot(a, "picture"));
@@ -1305,13 +1306,13 @@ fn film(s: &mut Vec<Step>) {
             a.video_runs() && !ended && at < 1.2,
             format!("Space plays it once more, at {at:.2}"),
         );
-        key(a, 53, "\u{1b}", false, false);
+        a.end_film_for_test();
         0.5
     }));
     s.push(Box::new(move |a| {
         check(
             a.film_for_test().is_none() && a.probe().visible,
-            "Esc goes back to the picture",
+            "put away it goes back to the picture",
         );
         let (seen, pause, ..) = bar(a);
         check(seen && !pause, "and to the bar that starts it");
@@ -1357,7 +1358,6 @@ fn film(s: &mut Vec<Step>) {
             a.film_for_test().is_some(),
             "arrows belong to the video while it is open",
         );
-        key(a, 53, "\u{1b}", false, false);
         key(a, 121, "", false, false);
         0.6
     }));
@@ -1410,6 +1410,91 @@ fn film(s: &mut Vec<Step>) {
 
 /// A folder with sounds of three seconds and a photo, opened at the first sound, which has a
 /// cover and says who plays it.
+/// The opened file has to be a video of a minute and a half with two tracks of sound, the
+/// first in its folder, with a photo after it.
+fn tracks(s: &mut Vec<Step>) {
+    s.push(Box::new(|a| {
+        let (voices, voice, ..) = a.tracks_for_test();
+        check(
+            a.video_runs() && voices.len() == 2 && voice == Some(0),
+            format!("the video has two tracks of sound: {voices:?}, {voice:?}"),
+        );
+        // The mouse wakes the bar.
+        a.stir_for_test();
+        a.track_for_test(None);
+        0.8
+    }));
+    s.push(Box::new(|a| {
+        let (_, voice, button, _) = a.tracks_for_test();
+        check(
+            voice == Some(1) && a.video_runs(),
+            format!("Shift+T plays the other one: {voice:?}"),
+        );
+        check(button, "the bar has a button for them");
+        shoot(a, "second");
+        a.track_for_test(Some(1000));
+        0.8
+    }));
+    s.push(Box::new(|a| {
+        let (_, voice, ..) = a.tracks_for_test();
+        let at = a.film_for_test().map_or(0.0, |f| f.0);
+        check(
+            voice == Some(0) && a.video_runs() && at > 1.0 && at < 4.0,
+            format!("the menu chooses the first one again, it plays on at {at:.2}"),
+        );
+        // The key that pins the tools is not for a video.
+        key(a, 19, "2", false, false);
+        // Shift and the right arrow is not a key this test can press: the slider does it.
+        a.film_seek_for_test(40.0);
+        0.8
+    }));
+    s.push(Box::new(|a| {
+        let (.., out) = a.tracks_for_test();
+        let at = a.film_for_test().map_or(0.0, |f| f.0);
+        check(
+            !out[1] && !out[2] && !out[3],
+            format!("no panels of photos over a video: {out:?}"),
+        );
+        check(at > 40.0 && at < 42.0, format!("it plays at {at:.2}"));
+        key(a, 121, "", false, false);
+        1.0
+    }));
+    s.push(Box::new(|a| {
+        let (.., out) = a.tracks_for_test();
+        check(
+            a.probe().index == 1 && !out[1],
+            format!("the key pinned nothing behind the video: {out:?}"),
+        );
+        key(a, 19, "2", false, false);
+        0.6
+    }));
+    s.push(Box::new(|a| {
+        let (.., out) = a.tracks_for_test();
+        check(out[1], format!("the tools are pinned with the photo: {out:?}"));
+        key(a, 116, "", false, false);
+        1.5
+    }));
+    s.push(Box::new(|a| {
+        let (.., out) = a.tracks_for_test();
+        let at = a.film_for_test().map_or(0.0, |f| f.0);
+        check(
+            a.video_runs() && at > 40.0 && at < 45.0,
+            format!("the video goes on from where it was left, at {at:.2}"),
+        );
+        check(!out[1], "and the tools are away again");
+        shoot(a, "resumed");
+        key(a, 53, "\u{1b}", false, false);
+        0.5
+    }));
+    s.push(Box::new(|a| {
+        check(
+            !a.probe().visible,
+            "Esc leaves the video at once, with a panel pinned",
+        );
+        0.0
+    }));
+}
+
 /// The opened file has to be a video with English and Czech subtitles inside, a line every
 /// two seconds from half a second on, followed by one with two files of subtitles next to it.
 fn subtitles(s: &mut Vec<Step>) {
@@ -1512,8 +1597,8 @@ fn subtitles(s: &mut Vec<Step>) {
     s.push(Box::new(|a| {
         let (.., (seen, ..)) = a.subtitles_for_test();
         check(
-            !seen && !a.video_runs(),
-            "Esc takes the subtitles away with the video",
+            !seen && !a.video_runs() && !a.probe().visible,
+            "Esc leaves a video at once, with its subtitles",
         );
         0.0
     }));

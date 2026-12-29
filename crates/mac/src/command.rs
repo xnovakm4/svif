@@ -141,6 +141,10 @@ commands!(
     ShowSupported,
     Subtitles,
     NextSubtitles,
+    NextSound,
+    ChooseSubtitles,
+    ChooseSound,
+    Resume,
 );
 
 impl Command {

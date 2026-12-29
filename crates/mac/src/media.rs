@@ -123,6 +123,21 @@ unsafe extern "C" {
         flags: *mut u32,
     ) -> i32;
     fn svif_text_choose(m: *mut SvifMedia, i: i32) -> i32;
+    fn svif_sounds(m: *const SvifMedia) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    fn svif_sound_info(
+        m: *const SvifMedia,
+        i: i32,
+        lang: *mut c_char,
+        langlen: usize,
+        title: *mut c_char,
+        titlelen: usize,
+        codec: *mut c_char,
+        codeclen: usize,
+        channels: *mut i32,
+    ) -> i32;
+    fn svif_sound_current(m: *const SvifMedia) -> i32;
+    fn svif_sound_choose(m: *mut SvifMedia, i: i32) -> i32;
     fn svif_cover(m: *const SvifMedia, data: *mut *const u8, len: *mut usize) -> i32;
     fn svif_tag(m: *const SvifMedia, key: *const c_char, out: *mut c_char, len: usize) -> i32;
     fn svif_last_error(m: *const SvifMedia) -> *const c_char;
@@ -309,6 +324,44 @@ impl Media {
     pub fn choose_text(&mut self, i: Option<usize>) -> bool {
         let i = i.map_or(-1, |i| i as i32);
         unsafe { svif_text_choose(self.handle.0.as_ptr(), i) == OK }
+    }
+
+    /// Tracks of sound that can be played: the language and the title of each as the file
+    /// says, its codec and the number of channels.
+    pub fn sounds(&self) -> Vec<(String, String, String, i32)> {
+        let n = unsafe { svif_sounds(self.handle.0.as_ptr()) };
+        (0..n)
+            .filter_map(|i| {
+                let (mut lang, mut title, mut codec) =
+                    ([0 as c_char; 32], [0 as c_char; 128], [0 as c_char; 32]);
+                let mut channels = 0;
+                let r = unsafe {
+                    svif_sound_info(
+                        self.handle.0.as_ptr(),
+                        i,
+                        lang.as_mut_ptr(),
+                        lang.len(),
+                        title.as_mut_ptr(),
+                        title.len(),
+                        codec.as_mut_ptr(),
+                        codec.len(),
+                        &mut channels,
+                    )
+                };
+                (r == OK).then(|| (name(&lang), name(&title), name(&codec), channels))
+            })
+            .collect()
+    }
+
+    /// Which of `sounds` plays.
+    pub fn sound(&self) -> Option<usize> {
+        usize::try_from(unsafe { svif_sound_current(self.handle.0.as_ptr()) }).ok()
+    }
+
+    /// From now on `next` gives the sound of this one of `sounds`, from where the file is
+    /// being read: jump to where the pictures are. The old one stays when it cannot.
+    pub fn choose_sound(&mut self, i: usize) -> bool {
+        i32::try_from(i).is_ok_and(|i| unsafe { svif_sound_choose(self.handle.0.as_ptr(), i) == OK })
     }
 
     /// What the file says about itself under this name, like "title" or "artist".

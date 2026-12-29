@@ -319,6 +319,10 @@ pub struct App {
     film_sound_changed: Cell<bool>,
     /// The video file that was started by itself, or is about to be. Once for each coming.
     auto_played: Cell<Option<FileId>>,
+    /// The panels were laid out for a video or a sound, which has only the thumbnails.
+    film_panels: Cell<bool>,
+    /// The video that the menu of tracks was made for.
+    track_menu: Cell<u64>,
     /// The panel for choosing files while it is open, and whether it asks for the start folder.
     choosing: RefCell<Option<(bool, Retained<NSOpenPanel>)>>,
     /// The sound that plays because the one before it ended, whatever the setting for videos.
@@ -390,6 +394,14 @@ fn thumbnails_path(settings: &Path) -> PathBuf {
 fn thumbnail_cache(settings: &Path, cfg: &Config) -> Option<(PathBuf, u64)> {
     let limit = (cfg.thumbnail_cache_gib * (1u64 << 30) as f64) as u64;
     cfg.thumbnail_cache.then(|| (thumbnails_path(settings), limit))
+}
+
+/// Where the places of videos are kept. Next to the settings, as they are a kind of them.
+fn places_path(settings: &Path) -> PathBuf {
+    match std::env::var_os("SVIF_CONFIG") {
+        Some(_) => settings.with_extension("places"),
+        None => settings.with_file_name("places.txt"),
+    }
 }
 
 fn settings_path() -> PathBuf {
@@ -598,6 +610,8 @@ impl App {
             hover: Cell::new(None),
             film_sound_changed: Cell::new(false),
             auto_played: Cell::new(None),
+            film_panels: Cell::new(false),
+            track_menu: Cell::new(0),
             choosing: RefCell::new(None),
             continued: Cell::new(None),
             awake: RefCell::new(None),
@@ -1455,6 +1469,11 @@ impl App {
         } else if changed && other {
             self.tell_outdated();
         }
+        // The panels of photos go away for a video and come back after it.
+        let film = self.m.borrow().film_current();
+        if self.film_panels.replace(film) != film {
+            self.sync_panels();
+        }
         self.sync_autoplay();
     }
 
@@ -1899,8 +1918,18 @@ impl App {
             if adjusting && m.panels.hot() == Some(Edge::Right) {
                 m.panels.close_hot();
             }
+            // A video or a sound has its own bar, and nothing to do with the tools of photos.
+            let film = m.film_current();
+            if film && m.panels.hot().is_some_and(|e| e != Edge::Top) {
+                m.panels.close_hot();
+            }
             (
-                Edge::ALL.map(|e| usable && m.panels.is_open(e) && !(adjusting && e == Edge::Right)),
+                Edge::ALL.map(|e| {
+                    usable
+                        && m.panels.is_open(e)
+                        && !(adjusting && e == Edge::Right)
+                        && !(film && e != Edge::Top)
+                }),
                 Edge::ALL.map(|e| m.panels.is_pinned(e)),
                 if still {
                     (0.0, 0.0)
@@ -2479,10 +2508,23 @@ impl App {
             AutoUpdate => return self.toggle_update_check(),
             Subtitles => return self.toggle_texts(),
             NextSubtitles => return self.next_text(),
+            NextSound => return self.next_voice(),
+            ChooseSubtitles => return self.ask_track(false),
+            ChooseSound => return self.ask_track(true),
             AutoPlay => {
                 let on = !self.cfg(|c| c.video_autoplay);
                 self.configure(move |c| c.video_autoplay = on);
                 return self.sync_autoplay();
+            }
+            Resume => {
+                let on = !self.cfg(|c| c.video_resume);
+                self.configure(move |c| c.video_resume = on);
+                if !on {
+                    // What was watched is nobody's business any more, the video that plays too.
+                    self.forget_place();
+                    let _ = std::fs::remove_file(places_path(&self.settings));
+                }
+                return;
             }
             RememberEdits => return self.toggle_remembering(),
             StartLast => return self.set_start(StartIn::Last),
@@ -2553,11 +2595,23 @@ impl App {
                     .iter()
                     .position(|x| *x == c)
                     .unwrap_or(0)];
+                // Over a video only the thumbnails come out, the other pins are for photos.
+                let film = self.m.borrow().film_current();
+                if film && e != Edge::Top {
+                    return;
+                }
                 self.m.borrow_mut().panels.toggle_pin(e);
                 return self.sync_panels();
             }
             AllPanels => {
-                self.m.borrow_mut().panels.toggle_all();
+                {
+                    let mut m = self.m.borrow_mut();
+                    if m.film_current() {
+                        m.panels.toggle_pin(Edge::Top);
+                    } else {
+                        m.panels.toggle_all();
+                    }
+                }
                 return self.sync_panels();
             }
             Trash => return self.trash(),
@@ -2971,6 +3025,7 @@ impl App {
             FitHeight => Some(m.view.mode() == Mode::Height),
             AutoPlay => Some(m.cfg.video_autoplay),
             Subtitles => Some(m.cfg.video_subtitles),
+            Resume => Some(m.cfg.video_resume),
             Lock => Some(m.view.locked()),
             PinTop => pin(Edge::Top),
             PinLeft => pin(Edge::Left),
@@ -3027,8 +3082,9 @@ impl App {
             Undo => mine && m.can_undo(),
             Redo => mine && m.can_redo(),
             Open | WheelBrowses | WheelZooms | DeviceAuto | DeviceMouse | DeviceTrackpad | Memory2
-            | Memory4 | Memory8 | Blur | AutoUpdate | AutoPlay | Subtitles | RememberEdits | KeepThumbs
-            | StartLast | StartPictures | StartFolder | StartNothing | PhotoText | SettingsFile => true,
+            | Memory4 | Memory8 | Blur | AutoUpdate | AutoPlay | Subtitles | Resume | RememberEdits
+            | KeepThumbs | StartLast | StartPictures | StartFolder | StartNothing | PhotoText
+            | SettingsFile => true,
             SortName | SortDate | SortSize | SortType | SortReverse | ShowAll | ShowPictures | ShowRaw
             | ShowDrawings | ShowVideos | ShowSounds | ShowSupported | SoundContinue => true,
             Window | Grid | Install | Update | FileTypes | Help | Find => m.visible && mine,
@@ -3226,6 +3282,7 @@ impl App {
                     "m" => once(if shift { FlipDown } else { FlipAcross }),
                     "e" => once(if shift { Auto } else { Adjust }),
                     "w" => once(OpenWith),
+                    "t" if shift && self.is_film() => once(NextSound),
                     "t" if self.is_video() => once(NextSubtitles),
                     "t" => once(Slideshow),
                     "g" => once(Grid),
@@ -3254,7 +3311,9 @@ impl App {
             let a = self.m.borrow_mut().pointer.cancel();
             return self.act(a, 0.0);
         }
-        if self.is_playing() {
+        // The short video of a photo was started on purpose and ends first. A video file plays
+        // by itself and is left like a photo.
+        if self.is_playing() && !self.is_film() {
             return self.end_video(None);
         }
         if self.stop_slides() {
@@ -3276,6 +3335,13 @@ impl App {
             // In an ordinary window the thumbnails are a part of it.
             if m.windowed {
                 m.panels.close_hot()
+            } else if m.film_current() {
+                // Only the thumbnails can be on screen, the other panels wait for a photo.
+                let pinned = m.panels.is_pinned(Edge::Top);
+                if pinned {
+                    m.panels.toggle_pin(Edge::Top);
+                }
+                m.panels.close_hot() | pinned
             } else {
                 m.panels.close_all()
             }
@@ -3939,6 +4005,12 @@ define_class!(
             with(|a| a.choose_types(tag));
         }
 
+        #[unsafe(method(svifTrack:))]
+        fn track(&self, sender: &NSMenuItem) {
+            let tag = sender.tag();
+            with(|a| a.choose_track(tag));
+        }
+
         #[unsafe(method(svifOpenWith:))]
         fn open_with(&self, sender: &NSMenuItem) {
             let tag = sender.tag();
@@ -4001,7 +4073,7 @@ define_class!(
 
         #[unsafe(method(validateMenuItem:))]
         fn validate(&self, i: &NSMenuItem) -> bool {
-            if [sel!(svifOpenWith:), sel!(svifAbout:), sel!(svifLicenses:)].iter().any(|s| i.action() == Some(*s)) {
+            if [sel!(svifOpenWith:), sel!(svifTrack:), sel!(svifAbout:), sel!(svifLicenses:)].iter().any(|s| i.action() == Some(*s)) {
                 true
             } else if i.action() == Some(sel!(svifLanguage:)) {
                 menu::mark_language(i);

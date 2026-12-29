@@ -239,6 +239,8 @@ config! {
     video_subtitles: bool = true;
     /// A video starts to play as soon as it is on screen. When off, P or its button starts it.
     video_autoplay: bool = true;
+    /// A long video goes on from where it was left the last time.
+    video_resume: bool = true;
     /// When a sound ends, the next one in the folder plays.
     sound_continue: bool = true;
     /// What a start without a photo opens: last, pictures, folder or nothing.
